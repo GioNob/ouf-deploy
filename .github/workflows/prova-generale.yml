@@ -19,6 +19,9 @@ on:
       - tests/integration/prova*
       - tests/integration/prova-campioni/**
       - tests/integration/TypedColumns.java
+      - tests/integration/DiscoveryPressureTest.java
+      - tests/fixtures/csv-discovery/**
+      - tests/fixtures/catalog-lab.json
       - tests/integration/test_prova*.py
       - tests/integration/test_postgres_generation.py
       - tests/integration/seaweed_generation.py
@@ -111,20 +114,30 @@ jobs:
                          OUF_AUTHORIZATION_SOURCES=os.pathsep.join(str(Path(work)/name)
                              for name in ("onboarding","mcp","gateway")),
                          OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"),
+                         OUF_MCP_SOURCE=str(Path(work)/"mcp"),
+                         OUF_SEMANTIC_SOURCE=str(Path(work)/"semantic"),
                          OUF_ONBOARDING_SOURCE=str(Path(work)/"onboarding"))
               from xml.etree import ElementTree
               # Exercise the producer on an empty DB. Class presence cannot prove discovery.
               suites = {
-                  "semantic": ("SEM", "ReferenceCandidatesTest,ReferenceCandidatesRuntimeTest,ReferenceDefinitionApiTest"),
+                  "semantic": ("SEM", "ReferenceCandidatesTest,ReferenceCandidatesRuntimeTest,ReferenceDefinitionApiTest,"
+                                      "DiscoveryPressureTest,CsvDiscoveryProofTest,"
+                                      "DiscoveryWorkerFetchRecoveryTest#meaningWaitRechecksPersistedReceiptAfterRestart+residualSearchSurvivesWindowRolloverButNotRevocation,"
+                                      "LiveCatalogRuntimeTest#proofSurvivesRestartAnd26HoursButNeverCertifiesMissingPagesOrCancelledJobs+externalColumnKeepsCandidateIdentityAndRequiresHumanPublication"),
                   "udp": ("UDP", "ReferenceKeysTest,ReferenceKeysPostgresTest,ReferenceIngressTest,LotReferencesServingTest,"
                                  "LotReferencesProcessTest,LotCsvVersionScaleTest#frozenReferencePagesRecheckVisibility+governedReferencesResumeAndDecideAtomically"),
                   "onboarding": ("ONB", "ReferenceSaturationTest,ReferenceDiscoveryTest,ReferencePostgresTest,ReferenceDoubtsTest,"
-                                        "ReferenceBindingTest,ReferenceReviewTest,ReferenceThsApiTest"),
+                                        "ReferenceBindingTest,ReferenceReviewTest,ReferenceThsApiTest,"
+                                        "CsvDiscoveryEligibilityTest,CsvDiscoveryOffersTest,CsvDiscoveryThsApiTest,"
+                                        "RowCsvPersistenceTest#discoveryDeliveryCrashAndConcurrentDecisions+discoveryCancellationRollsBackAtomicallyThenStopsVerificationAcrossRestart+publishedLexiconAndServiceAuthorityAfterPause+discoveryOutageIsSharedDurableAndNeverExhausted"),
               }
               # Only the temporary checkout receives the additional deployment test.
               fixture, = (Path(work)/"onboarding/src/test/java").rglob("RowCsvPracticeFixture.java")
               with fixture.with_name("ReferenceSaturationTest.java").open("xb") as test:
                   test.write(Path("tests/integration/ReferenceSaturationTest.java").read_bytes())
+              fixture, = (Path(work)/"semantic/src/test/java").rglob("DiscoveryWorkerFetchRecoveryTest.java")
+              with fixture.with_name("DiscoveryPressureTest.java").open("xb") as test:
+                  test.write(Path("tests/integration/DiscoveryPressureTest.java").read_bytes())
               for service, (prefix, classes) in suites.items():
                   cwd = Path(work)/service
                   db = "OUF_"+prefix+"_DB_"
@@ -137,16 +150,27 @@ jobs:
                                         stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT).returncode:
                           raise SystemExit("Prove collegamenti fallite in "+service+" ("+command[0]+")")
                   for name in classes.split(","):
-                      name = name.split("#")[0]
+                      name, _, methods = name.partition("#")
                       report, = (cwd/"target/surefire-reports").glob("TEST-*."+name+".xml")
                       cases = ElementTree.parse(report).findall("testcase")
+                      executed = {c.get("name").split("(")[0].split("[")[0] for c in cases}
+                      if methods and not set(methods.split("+")) <= executed:
+                          raise SystemExit("Metodi mancanti "+name)
                       if not cases or any(c.find("skipped") is not None for c in cases):
                           raise SystemExit("Prova non eseguita "+name)
                       print(name,len(cases),"OK",flush=True)
-              subprocess.run(["node","--test","tests/browser/references.test.cjs"],cwd=Path(work)/"onboarding",
+              import json
+              result = subprocess.run(["go","test","-json","./internal/analysis","-count=1","-run","^TestExternalV2"],
+                                      cwd=Path(work)/"mcp",check=True,timeout=600,stdout=subprocess.PIPE)
+              passed = {event.get("Test") for event in map(json.loads,result.stdout.splitlines()) if event["Action"]=="pass"}
+              for test in ("Contract","PartialAndPressure","HumanAndTargets","DelegatedDelivery","WaitPollAndRevoke",
+                           "IncompleteEvidence","SharedProviderWait"):
+                  if "TestExternalV2"+test not in passed:
+                      raise SystemExit("Prova MCP mancante "+test)
+              subprocess.run(["node","--test","tests/browser/references.test.cjs","tests/browser/csv-execution.test.cjs"],cwd=Path(work)/"onboarding",
                              check=True,stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
               subprocess.run([sys.executable,"-B","-m","unittest","test_prova_generale.ReferenceInstallation",
-                              "test_prova_generale.FirstReference"],env=env,check=True)
+                              "test_prova_generale.FirstReference","test_prova_generale.ExternalDiscovery"],env=env,check=True)
 
               subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
                               "test_site_authorization.Authorization.test_bootstrap",
@@ -212,6 +236,10 @@ jobs:
           bash tests/integration/proxy_statico.sh
           sudo unshare --mount --propagation private true
           sudo install -d -m 700 /lab
+          if [[ $PROVA == funzionale ]]; then
+            command -v google-chrome
+            sudo /usr/bin/python3 -m pip install --target /lab/browser playwright==1.52.0
+          fi
           sudo python3 - <<'PY'
           import json, pathlib
           path = pathlib.Path("/etc/docker/daemon.json")

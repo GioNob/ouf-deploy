@@ -44,7 +44,9 @@ def bundle(site, folder, checkout):
         resources = load(out/"bundle.json")["resources"]
         from tools.site_profile import human, surfaces
         routes = {r["id"]: r["body"] for r in resources if r["kind"] == "routes"}
-        require(routes.keys() == surfaces.ROUTES.keys()
+        from tools.privileged_executor.gateway_policy import route_inventory
+        inventory, _ = route_inventory(first_features, live=first_features.live_catalog(site))
+        require(routes.keys() == inventory.keys()
                 and routes[human.REVIEW].get("uris", [routes[human.REVIEW].get("uri")]) == first_features.review_paths(), "Gateway route inventory")
         surfaces.check_review_routes(routes, {"$installation": "iam.thsClientId"})
         scopes = access.published(resources, source=True)

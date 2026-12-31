@@ -634,8 +634,18 @@ def reference_routes_valid(resources, private, ths, enabled):
     return seen == (REFERENCE_ROUTES.keys() if enabled else set())
 
 
-def route_inventory(features):
+def discovery_routes(features):
+    return {
+        "row-model-meaning-current": Route(APERTO, INTERNAL, "POST", (features.CURRENT_PATH,), "ouf-onboarding"),
+        "row-model-discovery-proof": Route(APERTO, INTERNAL, "POST", (features.PROOF_PATH,), "ouf-semantic-registry"),
+        "semantic-human-proposal-adopt": Route(APERTO, None, "POST", (features.ADOPT_PATH,), "ouf-semantic-registry"),
+    }
+
+
+def route_inventory(features, *, live=False):
     routes = dict(_BASE_ROUTES)
+    if features.discovery_v2(live):
+        routes.update(discovery_routes(features))
     routes["public-open-data"] = Route(APERTO if features.enabled("openData") else None,
                                        PUBLIC, "GET HEAD", ("/opendata/*",), "ouf-udp-object-resolution")
     if features.enabled("csvPublicLinks"):

@@ -1,0 +1,500 @@
+"""Catalogo effimero della prova generale. Nessuna risoluzione tramite il DNS pubblico."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socketserver
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from tools.ontopia_egress import fence
+from tools.row_model_profiles import require, load, fields
+
+# Only this /32 is routed. The host never owns the address (the relay crosses FORWARD).
+IP = "93.184.216.119"
+NET = IP+"/32"
+UPLINK = "ouf-cat-lab"
+PEER = "lab-peer"
+DNS = "192.0.2.53"
+HOST = "192.0.2.54"
+CA = "/ca/rehearsal.pem"
+run = fence.run
+
+
+def guard(root, name, labels):
+    require(re.fullmatch("[a-z][a-z0-9]{2,10}",name)
+            and root == Path("/var/lib")/("ouf-lab-"+name) == root.resolve()
+            and "ouf.rehearsal="+name in labels and os.geteuid()==0
+            and root.stat().st_uid==0 and not root.stat().st_mode & 0o077
+            and re.fullmatch("[a-f0-9]{32}",load(root/"owner")), "Serve un runner usa e getta dedicato")
+
+
+def check_routes(rows, selected):
+    require(len(rows)==2 and all(r.get("dst") in (NET,IP) for r in rows)
+            and sum(r.get("type")=="blackhole" and r.get("metric")==32000 for r in rows)==1
+            and sum(r.get("dev")==UPLINK and r.get("metric")==20 and "gateway" not in r for r in rows)==1
+            and selected and all(r.get("dev")==UPLINK and "gateway" not in r for r in selected),
+            "Catalogo raggiungibile fuori dal laboratorio")
+
+
+def namespace(root):
+    return "ouf-"+load(root/"owner")[:12]
+
+
+def process(root):
+    pid, inode = load(root/"catalog-ready")
+    require(type(pid) is int and pid>1 and Path(f"/proc/{pid}/ns/net").stat().st_ino==inode
+            and inode!=Path("/proc/self/ns/net").stat().st_ino
+            and Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[-2]==os.fsencode(root),
+            "Processo del laboratorio cambiato")
+    return str(pid)
+
+
+def check(root, config):
+    pid = process(root)
+    ns = namespace(root)
+    def inside(*args):
+        return json.loads(run("nsenter","-t",pid,"-n","ip","-j",*args))
+    def ip(*args):
+        return json.loads(run("ip","-j",*args))
+    check_routes(ip("route","show","table","all","exact",NET),ip("route","get",IP))
+    require(not inside("route","show","default")
+            and {r["ifname"] for r in inside("link")} == {"lo",PEER,"vocab"}
+            and inside("-d","link","show","vocab")[0]["linkinfo"]["info_kind"]=="dummy"
+            and inside("addr","show","vocab")[0]["addr_info"][0]["local"]==IP
+            and ip("route","get",DNS)[0]["dev"]==UPLINK, "Isolamento del catalogo")
+    table = run("nft","-s","list","table","inet",ns.replace("-","_"))
+    require(table==load(root/"catalog-fence.json"),"Recinto del laboratorio cambiato")
+    addresses, _, status = fence.destinations(config)
+    require(set(addresses)=={IP} and set(status.values())=={"ok"},"DNS laboratorio")
+
+
+def prepare(root, name, labels, config):
+    guard(root,name,labels)
+    ns = namespace(root)
+    table = ns.replace("-","_")
+    entry, = config["catalogs"]
+    host = urlsplit(entry["baseUrl"]).hostname
+    require(config["control"]=="local" and config["resolver"]==DNS and config["uplink"]==UPLINK
+            and entry["ca"]==CA and host.endswith(".example"),"Destinazione sintetica")
+    if (root/"catalog-fence.json").exists():
+        check(root,config)
+        return
+    require(not Path("/sys/class/net",UPLINK).exists() and not Path("/run/netns",ns).exists()
+            and not run("ip","route","show","table","all","exact",NET)
+            and not run("ip","route","show","table","all","exact",DNS+"/32"),
+            "Indirizzi o interfacce gia occupati")
+    # Keep both barriers until the disposable VM is destroyed, even on failure.
+    run("ip","route","add","blackhole",NET,"metric","32000")
+    run("nft","-f","-",data=f"""table inet {table} {{
+ chain contain {{
+  type filter hook postrouting priority 110; policy accept;
+  ip daddr {{ {IP}, {DNS} }} oifname != "{UPLINK}" drop
+  ip saddr {IP} oifname != "{fence.BRIDGE}" drop
+ }}
+}}""")
+    run("ip","netns","add",ns)
+    run("ip","link","add",UPLINK,"type","veth","peer","name",PEER,"netns",ns)
+    run("ip","addr","add",HOST+"/30","dev",UPLINK)
+    run("ip","link","set",UPLINK,"up")
+    def inside(*args):
+        run("ip","-n",ns,*args)
+    inside("addr","add",DNS+"/30","dev",PEER)
+    inside("link","set",PEER,"up")
+    inside("link","add","vocab","type","dummy")
+    inside("addr","add",NET,"dev","vocab")
+    inside("link","set","vocab","up")
+    # On a veth the peer answers ARP for its dummy. No gateway or default route.
+    run("ip","route","add",NET,"dev",UPLINK,"metric","20")
+    ca = Path("/etc/"+fence.UNIT+CA)
+    ca.parent.parent.mkdir(mode=0o700)
+    ca.parent.mkdir(mode=0o700)
+    require(not os.path.lexists(ca),"CA sintetica gia presente")
+    run("openssl","req","-newkey","rsa:2048","-nodes","-x509","-days","3","-subj","/CN="+host,
+        "-addext","subjectAltName=DNS:"+host,"-keyout",str(root/"catalog.key"),"-out",str(ca))
+    ca.chmod(0o444)
+    (root/"catalog-fence.json").write_text(json.dumps(run("nft","-s","list","table","inet",table)))
+    # This process is confined to the point-to-point namespace and serves only the lab.
+    child = subprocess.Popen([shutil.which("ip"),"netns","exec",ns,sys.executable,"-B",str(Path(__file__).resolve()),str(root)],
+        env={"PYTHONPATH":str(Path(__file__).resolve().parents[2]),"PATH":os.defpath},
+        start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        require(child.poll() is None,"Catalogo sintetico non avviato")
+        if (root/"catalog-ready").exists():
+            break
+        time.sleep(.1)
+    check(root,config)
+    # prova_step uses a private mount namespace per phase. Hold the netns by PID only.
+    run("ip","netns","del",ns)
+
+
+def stop(root):
+    if (root/"catalog-ready").exists():
+        try:
+            os.kill(int(process(root)),15)
+        except (ProcessLookupError,FileNotFoundError):
+            pass
+
+
+def answer(entry, query, record, domain):
+    uri = entry["namespaces"][0]+record["term"]
+    label = record["label"]
+    if query.startswith("CONSTRUCT"):
+        require(query.count("<"+uri+">")==2,"Risorsa non prevista")
+        body = f"""@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<{uri}> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
+ rdfs:domain <{domain}> ; rdfs:range <http://www.w3.org/2001/XMLSchema#string> ;
+ rdfs:label {json.dumps(label)}@it ; rdfs:comment {json.dumps(record['definition'])}@it ;
+ <http://purl.org/dc/terms/publisher> <{entry['namespaces'][0]}publisher> .
+"""
+        return "text/turtle", body.encode()
+    rows = []
+    if "SELECT" in query and "?resource" in query and record["word"] in query.casefold():
+        rows.append(dict(resource=dict(type="uri",value=uri),label={"type":"literal","xml:lang":"it","value":label}))
+    return "application/sparql-results+json",json.dumps(dict(head=dict(vars=["resource","label"]),
+                                                            results=dict(bindings=rows))).encode()
+
+
+def serve(root):
+    from tools.site_profile.catalogues import configuration
+    from prova_percorso import ADDRESS
+    require(os.path.samefile("/proc/self/ns/net","/run/netns/"+namespace(root)), "Namespace del laboratorio")
+    config = configuration(load(root/"new/inbox/sito.json"))
+    entry, = config["fence"]["catalogs"]
+    probe = config["semantic"][entry["id"]]["probe-term"]
+    hostname = urlsplit(entry["baseUrl"]).hostname
+    question = b"".join(bytes([len(s)])+s.encode() for s in hostname.split("."))+b"\0\0\1\0\1"
+
+    class Resolver(socketserver.BaseRequestHandler):
+        def handle(self):
+            data, sock = self.request
+            if self.client_address[0]==HOST and data[4:6]==b"\0\1" and data[12:]==question:
+                reply = data[:2]+struct.pack("!5H",0x8180,1,1,0,0)+question
+                sock.sendto(reply+struct.pack("!HHHIH",0xc00c,1,1,30,4)+ipaddress.ip_address(IP).packed,
+                            self.client_address)
+
+    class Catalog(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length",0))
+            require(0<length<=entry["maxRequestBytes"] and self.path==entry["queryPath"]
+                    and self.headers["Host"]==hostname,"Richiesta al catalogo")
+            query, = parse_qs(self.rfile.read(length).decode(),strict_parsing=True)["query"]
+            # The journal is private to the disposable owner. Never copy queries to CI logs.
+            with (root/"catalog-requests").open("a") as out:
+                out.write(json.dumps([time.time_ns(),query])+"\n")
+            records = load(root/"catalog-terms.json") if (root/"catalog-terms.json").exists() else []
+            records.append(dict(term=probe,word=probe,label=probe.capitalize(),definition="Sonda sintetica"))
+            word = next((r for r in records if r["word"] in query.casefold() or
+                         "<"+entry["namespaces"][0]+r["term"]+">" in query),None)
+            if not word:
+                self.send_response(503)
+                self.send_header("Retry-After","15")
+                self.end_headers()
+                return
+            media, data = answer(entry,query,word,ADDRESS)
+            self.send_response(200)
+            self.send_header("Content-Type",media)
+            self.send_header("Content-Length",str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    dns = socketserver.UDPServer((DNS,53),Resolver)
+    server = ThreadingHTTPServer((IP,443),Catalog)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("/etc/"+fence.UNIT+CA,root/"catalog.key")
+    server.socket = tls.wrap_socket(server.socket,server_side=True)
+    threading.Thread(target=dns.serve_forever,daemon=True).start()
+    (root/"catalog-ready").write_text(json.dumps([os.getpid(),Path("/proc/self/ns/net").stat().st_ino]))
+    server.serve_forever()
+
+
+def decision(view, visible, command, receipt):
+    """Bind the on-screen text and enabled controls to the action and its owner receipt."""
+    fields(view,"contract challengeId revision practiceVersion discoveryVersion hasMore pollAfterSeconds columns")
+    fields(command,"contract commandKey challengeId expectedVersion configurationHash expectedDiscoveryVersion ordinal offerId action")
+    require(view["contract"]=="ouf.csv.discovery-view.v1" and not view["hasMore"]
+            and command["challengeId"]==view["challengeId"]
+            and command["expectedVersion"]==view["practiceVersion"]
+            and command["expectedDiscoveryVersion"]==view["discoveryVersion"]
+            and command["contract"]==receipt["contract"]=="ouf.csv.discovery-decision.v1"
+            and command["action"] in ("DISMISS","REQUEST_OFFER"),"Versione decisione THS")
+    options = [c for c in view["columns"] if c["ordinal"]==command["ordinal"]]
+    require(len(options)==1,"Colonna non visibile")
+    col, = options
+    fields(col,"ordinal state offerId label definition providerName requiresPublication actions")
+    request = command["action"]=="REQUEST_OFFER"
+    fields(receipt,"contract state ordinal practiceVersion selectionChanged"+(" requestId" if request else ""))
+    require(col["state"]=="CANDIDATE_AVAILABLE" and col["offerId"]==command["offerId"]
+            and set(col["actions"])=={"REQUEST_OFFER","DISMISS"} and col["requiresPublication"] is True
+            and visible==dict(label=col["label"],definition=col["definition"],provider=col["providerName"],
+                              request=True,dismiss=True) and all(visible.values())
+            and receipt["state"]==("TERM_REVIEW_REQUIRED" if request else "DISMISSED")
+            and receipt["ordinal"]==col["ordinal"] and receipt["practiceVersion"]==view["practiceVersion"]
+            and receipt["selectionChanged"] is False, "Alternativa o decisione non provata nella pagina THS")
+
+
+class Search:
+    """Observe incremental THS snapshots. A candidate alone cannot prove recovery."""
+    waiting = {"RETRY_WAIT","PARTIAL"}
+    before = {"QUEUED","SEARCHING","WAIT_CLASSIFICATION","WAIT_HUMAN"}
+    transitions = {
+        "START": before | waiting,
+        "WORKING": before | waiting,
+        "WAIT": waiting | {"QUEUED","SEARCHING","CANDIDATE_AVAILABLE"},
+        "OFFER": {"DISMISSED","TERM_REVIEW_REQUIRED"},
+        "DONE": set(),
+    }
+
+    def __init__(self):
+        self.position = -1
+        self.columns = {}
+        self.states = {}
+
+    def read(self, view):
+        require(view["discoveryVersion"] > self.position, "Versione THS arretrata")
+        for col in view["columns"]:
+            ordinal, state = col["ordinal"], col["state"]
+            previous = self.states.get(ordinal,"START")
+            require(state in self.transitions[previous], "Transizione discovery inattesa")
+            if state in self.before:
+                stage = "WAIT" if previous=="WAIT" else "WORKING"
+            elif state in self.waiting:
+                stage = "WAIT"
+            elif state=="CANDIDATE_AVAILABLE":
+                stage = "OFFER"
+            else:
+                stage = "DONE"
+            self.states[ordinal] = stage
+            self.columns[ordinal] = col
+        self.position = view["discoveryVersion"]
+
+    def visible(self, view, ordinal):
+        require(self.states.get(ordinal)=="OFFER" and self.position==view["discoveryVersion"],
+                "Manca la ripresa nella scheda corrente")
+        return dict(view,columns=[self.columns[ordinal]])
+
+
+def traffic(root, sample, records, since, probe=None):
+    queries = [(stamp,query) for stamp,query in map(json.loads,(root/"catalog-requests").read_text().splitlines())
+               if stamp>=since]
+    forbidden = [sample.filename,*sample.header,*(v for row in sample.rows for v in row if v)]
+    seen, fetched = set(), set()
+    for stamp,query in queries:
+        allowed = [r for r in records if r["confirmed"]<=stamp]
+        folded = query.casefold()
+        require(not any(value.casefold() in folded for value in forbidden), "Dati della fonte verso il catalogo")
+        if query.startswith("CONSTRUCT"):
+            terms = set(re.findall(r"<https://[^>]+/([^/>]+)>",query.split(" FROM ")[0]))
+            if probe and terms=={probe}:
+                continue
+            require(len(terms)==1 and terms <= {r["term"] for r in allowed if r["word"] in seen},
+                    "Lettura RDF estranea")
+            fetched.update(terms)
+        else:
+            # The relay validates the complete SPARQL grammar. Match the intent
+            # literals of both standaloneBody variants against the actual THS choice.
+            terms = set(re.findall(r'CONTAINS\(\?search(?:Label|Description),"([^"]*)"',query))
+            terms.update(re.findall(r'CONTAINS\(LCASE\(STR\((?:COALESCE\(\?label,\?resource\)|\?description)\)\),LCASE\("([^"]*)"',query))
+            words = {term.casefold() for term in terms}
+            if probe and words=={probe}:
+                continue
+            require("SELECT" in query and len(words)==1 and words <= {r["word"] for r in allowed},
+                    "Ricerca fuori lessico")
+            seen.update(words)
+    require(fetched=={r["term"] for r in records} and seen=={r["word"] for r in records},
+            "Ricerca o descrizione RDF assente")
+
+
+def restore(root, records):
+    from prova_percorso import save_private
+    # The server only gets vocabulary data. Nanosecond timing stays in the observer.
+    save_private(root/"catalog-terms.json", [{k:r[k] for k in ("term","word","label","definition")}
+                                             for r in records])
+
+
+def review(pilot, ref, card, scenarios, lab, since):
+    """Drive the installed page. Every resource goes through the same verified Lab session."""
+    from playwright.sync_api import sync_playwright
+    from prova_percorso import REVIEW, LABEL_PROPERTY
+    from tools.site_profile.catalogues import configuration
+    from uuid import UUID
+    root = pilot.ths.root
+    cfg = configuration(pilot.ths.site)["fence"]
+    check(root,cfg)
+    challenge = str(UUID(ref))
+    url = pilot.base+REVIEW+"api/"+challenge+"/discovery"
+    pin = card["configuration_hash"]
+    rows = card["meaningReview"]["columns"]
+    lexicon = card["discoveryLexicon"]
+    offered = {c["ordinal"]:c["lexiconEntryIds"] for c in lexicon["columns"]}
+    generic, missing, personal, reserved = [pilot.sample.header.index(h) for h in scenarios["headings"]]
+    require(any(opt["propertyIri"]==LABEL_PROPERTY for opt in rows[1]["options"])
+            and rows[generic]["options"] and not rows[missing]["options"]
+            and all(o["label"].casefold() in scenarios["generic"] for o in rows[generic]["options"])
+            and personal not in offered and card["personalWarnings"].get(rows[personal]["title"]),
+            "Campione privo delle condizioni locali richieste")
+    records, versions = [], {}
+    feed = Search()
+    def forward(route):
+        req = route.request
+        require(req.url.startswith(pilot.base+"/") and req.method in ("GET","POST"), "Origine THS laboratorio")
+        headers = {k:v for k,v in req.headers.items() if k not in ("cookie","host","content-length","accept-encoding")}
+        res = pilot.ths.send(req.url,req.method,headers=headers,data=req.post_data_buffer,expected=range(400,600))
+        if req.frame.page == page and req.url.startswith(url+"?after=") and res.status_code==200:
+            view = res.json()
+            require(view["challengeId"]==ref and view["practiceVersion"]==card["lockVersion"]
+                    and view["revision"]==card["rowModel"]["revision"], "Scheda sostituita durante la ricerca")
+            feed.read(view)
+            versions[feed.position] = view
+        route.fulfill(status=res.status_code,headers={k:v for k,v in res.headers.items()
+            if k.lower() not in ("content-length","transfer-encoding","content-encoding","connection","set-cookie")},
+            body=res.content)
+        return res
+
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    require(chrome,"Manca Chromium sul runner")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=chrome,headless=True)
+        page = browser.new_page(service_workers="block")
+        page.route("**/*",forward)
+        page.set_default_timeout(120000)
+        page.goto(pilot.base+REVIEW+"?challenge="+ref)
+        def area(n, window=page):
+            return window.locator('[aria-labelledby="column-'+str(n)+'"] .discovery-offer')
+        def submit(button,suffix):
+            with page.expect_response(lambda r:r.url==url+suffix and r.request.method=="POST") as pending:
+                button.click()
+            response = pending.value
+            require(response.status==200,"Decisione discovery non registrata")
+            command = response.request.post_data_json
+            require(command["configurationHash"]==pin and command["challengeId"]==ref,
+                    "Decisione su una scheda diversa")
+            return command,response.json()
+
+        # A deliberate exclusion differs from the compiler's empty provisional leaf.
+        with page.expect_response(lambda r:r.url.endswith("/meanings") and r.request.method=="POST") as saved:
+            page.locator("#exclude-"+str(reserved)).check()
+        require(saved.value.status==200 and saved.value.json()["state"]=="SAVED","Riservatezza non registrata")
+        card = pilot.card(ref)["card"]
+        require(card["configuration_hash"]==pin and card["meaningReview"]["columns"][reserved]["choice"]["action"]=="EXCLUDE",
+                "Scelta riservata non conservata")
+        for ordinal in (generic,missing):
+            box = area(ordinal)
+            confirmed = time.time_ns()
+            command, receipt = submit(box.get_by_role("button",name=re.compile("^Cerca ")).first,"-meaning")
+            key = command["lexiconEntryId"]
+            require(command["action"]=="CONFIRM_MEANING" and command["ordinal"]==ordinal
+                    and command["lexiconVersion"]==lexicon["lexiconVersion"] and key in offered[ordinal]
+                    and receipt["state"]=="RECORDED" and receipt["searchState"]=="QUEUED",
+                    "Conferma del lessico non registrata")
+            word, = lexicon["entries"][key]
+            require(re.fullmatch("[a-z]{2,32}",word.casefold()),"Parola non semplice nel campione")
+            records.append(dict(word=word.casefold(),term="p"+str(ordinal),confirmed=confirmed,
+                                label=word.capitalize()+" lunare",definition="Misura sintetica "+str(ordinal)))
+            box.get_by_text(re.compile("temporaneamente indisponibile|Attendo gli altri cataloghi")).wait_for()
+            require(page.locator("#exclude-"+str(ordinal)).is_enabled(), "Pagina bloccata dal catalogo")
+            # Check the WAIT against the immutable owner journal before restoring the provider.
+            operation = lab.lab_query(root,"onboarding",f"""
+                SELECT DISTINCT operation_id FROM ouf_onboarding.csv_discovery_offer
+                 WHERE challenge_id='{challenge}' AND ordinal={ordinal} AND state IN ('RETRY_WAIT','PARTIAL')
+            """)
+            operation = str(UUID(operation))
+            require(len({r["word"] for r in records})==len(records) and word.casefold()!=scenarios["probe"],
+                    "Lessico del campione ambiguo")
+            restore(root,records)
+            request = box.get_by_role("button",name="Chiedi questa proposta",exact=True)
+            dismiss = box.get_by_role("button",name="Ignora",exact=True)
+            request.wait_for()
+            request.scroll_into_view_if_needed()
+            require(box.locator("h5").is_visible() and box.locator("p").nth(0).is_visible()
+                    and box.locator("p").nth(1).is_visible() and request.is_visible() and dismiss.is_visible()
+                    and not box.locator("a,script,img").count(),"Proposta non leggibile")
+            visible = dict(label=box.locator("h5").inner_text(),definition=box.locator("p").nth(0).inner_text(),
+                           provider=box.locator("p").nth(1).inner_text().split(" · ")[0],
+                           request=request.is_enabled(),dismiss=dismiss.is_enabled())
+            require(visible["label"]==records[-1]["label"] and visible["definition"]==records[-1]["definition"],
+                    "Testo estraneo al vocabolario sintetico")
+            if ordinal==generic:
+                # The second window submits against the same snapshot. Hold its actual
+                # POST in flight until the first commit, without altering the command.
+                other = browser.new_page(service_workers="block")
+                delayed = []
+                def interleave(route):
+                    if route.request.url==url+"-decision":
+                        delayed.append(route)
+                    else:
+                        forward(route)
+                other.route("**/*",interleave)
+                other.goto(page.url)
+                with other.expect_request(url+"-decision"):
+                    area(ordinal,other).get_by_role("button",name="Chiedi questa proposta",exact=True).click()
+                page.bring_to_front()
+            view = feed.visible(versions[feed.position],ordinal)
+            command, receipt = submit(dismiss if ordinal==generic else request,"-decision")
+            require(command["ordinal"]==ordinal and command["action"]==("DISMISS" if ordinal==generic else "REQUEST_OFFER"),
+                    "Scelta diversa dal pulsante")
+            decision(view,visible,command,receipt)
+            if ordinal==generic:
+                held, = delayed
+                competing = held.request.post_data_json
+                require(competing["action"]=="REQUEST_OFFER" and competing["commandKey"]!=command["commandKey"]
+                        and all(competing[key]==command[key] for key in ("offerId","ordinal","challengeId",
+                                     "expectedDiscoveryVersion","configurationHash","expectedVersion")),
+                        "Finestre non concorrenti")
+                denied = forward(held)
+                require(denied.status_code==409 and denied.json()["code"]=="DISCOVERY_CARD_STALE",
+                        "Seconda decisione non respinta")
+                other.close()
+            offer = str(UUID(command["offerId"]))
+            require(lab.lab_query(root,"onboarding",f"""
+                SELECT count(*) FILTER (WHERE state='CANDIDATE_AVAILABLE')=1
+                   AND count(*) FILTER (WHERE request ? 'action')=1 AND bool_and(offer_id='{offer}')
+                  FROM ouf_onboarding.csv_discovery_offer WHERE operation_id='{operation}'
+            """)=="t","Consegna o decisione non unica")
+
+        publish = page.get_by_role("button",name="Approva e pubblica tutti i significati",exact=True)
+        publish.wait_for()
+        plan_url = url.removesuffix("discovery")+"term-plan"
+        plan = pilot.get(plan_url.removeprefix(pilot.base))
+        require(plan["state"]=="READY" and plan["itemCount"]==1 and plan["canPublish"]
+                and plan["canDecide"] and plan["originalChallenge"]==ref, "Adozione non pronta")
+        page.get_by_label("Dopo la pubblicazione, aggiorna le scelte per queste colonne.").check()
+        with page.expect_response(lambda r:r.url==plan_url+"/decision") as approved:
+            publish.click()
+        result = approved.value.json()
+        require(result["choice"]=="APPROVED" and result["hash"]==plan["hash"],"Pubblicazione non decisa")
+        page.locator("#meaning-"+str(missing)+"-0").wait_for()
+        done = pilot.get(plan_url.removeprefix(pilot.base))
+        require(done["state"]=="DONE" and done["published"] and done["replacementChallengeId"]!=ref,
+                "Revisione pubblicata assente")
+        new = pilot.card(done["replacementChallengeId"],new_catalog=True)["card"]
+        column = new["meaningReview"]["columns"][missing]
+        iri = cfg["catalogs"][0]["namespaces"][0]+records[-1]["term"]
+        require(sum(o["propertyIri"]==iri for o in column["options"])==1 and not column.get("choice")
+                and new["termVerification"]=="COMPLETE" and new["meaningReview"]["columns"][reserved]["choice"]["action"]=="EXCLUDE",
+                "Offerta pubblicata non verificata o scelta sovrascritta")
+        browser.close()
+    require(lab.lab_query(root,"onboarding",f"""
+        SELECT NOT EXISTS (SELECT FROM ouf_onboarding.csv_discovery_offer
+          WHERE challenge_id='{challenge}' AND ordinal IN (1,{personal},{reserved}))
+    """)=="t","Attivita su una colonna locale")
+    traffic(root,pilot.sample,records,since,scenarios["probe"])
+    check(root,cfg)
+    return {"esterna","attesa","due_finestre","ripresa_catalogo","alternativa_visibile","decisione_esterna","adozione",
+            "offerta_verificata","pagina_attiva","generica","senza_proprieta","lessico","recinto_catalogo",
+            "personale","riservata","specifica"}
+
+
+if __name__=="__main__":
+    serve(Path(sys.argv[1]))

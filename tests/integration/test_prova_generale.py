@@ -14,6 +14,232 @@ import prova_generale as lab
 ONBOARDING = Path(os.environ.get("OUF_ONBOARDING_SOURCE", lab.REPO.parent/"wt-1273"))
 
 
+class ExternalDiscovery(unittest.TestCase):
+    fixtures = lab.REPO / "tests/fixtures/csv-discovery"
+
+    def doc(self, name):
+        return json.loads((self.fixtures / (name+".json")).read_bytes())
+
+    def test_contract(self):
+        import hashlib
+        def digest(value):
+            raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            return "sha256:"+hashlib.sha256(raw).hexdigest()
+        for name, pin in self.doc("hashes").items():
+            self.assertEqual(digest(self.doc(name)), pin)
+        mcp = self.doc("d-delivery-v2")
+        for key in ("delivery","recorded","unknown","reconcile","targets","noMatch"):
+            self.assertEqual(mcp[key], self.doc("offers-v2")[key])
+        if source := os.getenv("OUF_MCP_SOURCE"):
+            from tools.site_profile import catalogues
+            catalogues.check_mcp(Path(source))
+            for name in ("d-external-v2","d-delivery-v2"):
+                self.assertEqual(self.doc(name),json.loads(
+                    (Path(source)/"internal/analysis/testdata"/(name+".json")).read_bytes()))
+        metadata = self.doc("external-v2")["metadata"]
+        authority = self.doc("authority")
+        identity = {k:metadata[k] for k in ("operationId","classificationGeneration","evidenceHash")}
+        identity.update(contract="MeaningAuthorityV1")
+        self.assertEqual(authority["query"],dict(identity,tenantId=metadata["tenant"]))
+        for state in ("CURRENT","REVOKED","STALE"):
+            self.assertEqual(authority[state],dict(identity,state=state))
+        self.assertEqual(metadata.pop("evidenceHash"),digest(metadata))
+        proof = self.doc("owner-proof-proposal")
+        for key, result in (("query","verified"), ("completeQuery","complete")):
+            self.assertEqual(digest(proof[key]), proof[result]["requestHash"])
+        self.assertEqual(proof["verified"]["assessment"], self.doc("offers-v2")["assessmentResponse"])
+        self.assertEqual(proof["query"]["evidenceHash"], self.doc("external-v2")["metadata"]["evidenceHash"])
+        for role, files in (("ONBOARDING", ("external-v2","offers-v2","owner-proof-proposal")),
+                            ("SEMANTIC", ("owner-proof-proposal",))):
+            if source := os.getenv("OUF_"+role+"_SOURCE"):
+                for name in files:
+                    self.assertEqual(self.doc(name), json.loads(
+                        (Path(source)/"src/test/resources/discovery"/(name+".json")).read_bytes()))
+
+    def test_switch_and_mismatch(self):
+        f = lab.first_features
+        flag = "--csv-external-discovery-v2"
+        for enabled in (True, False):
+            with patch.dict(f.FEATURES, discoveryV2=(enabled,*f.FEATURES["discoveryV2"][1:])):
+                for site in ({}, {"liveCatalog":"configured"}):
+                    active = enabled and bool(site)
+                    flags = f.gateway_options([flag,flag],live=f.live_catalog(site))
+                    self.assertEqual(flags.count(flag), int(active))
+                    env = f.discovery_environment(site,"onboarding","https://private.test:8443")
+                    self.assertEqual(env, dict(OUF_ONB_ROW_MODEL_DISCOVERY_V2_ENABLED="true",
+                        OUF_ONB_ROW_MODEL_DISCOVERY_PROOF_URL="https://private.test:8443/api/internal/v2/semantic/csv-discovery/proof")
+                        if active else {})
+                    self.assertEqual(f.discovery_environment(site,"semantic",""),
+                        {"OUF_SEM_CSV_EXTERNAL_DISCOVERY_V2_ENABLED":"true"} if active else {})
+                    self.assertEqual(f.mcp_switches(site).get("OUF_CSV_EXTERNAL_DISCOVERY_V2_ENABLED",False),active)
+                    for role in ("onboarding","semantic","mcp"):
+                        with self.assertRaisesRegex(ValueError,role):
+                            f.check_discovery_environment(site,role,{} if active else
+                                {f.DISCOVERY_ENV[role]:"true"},"https://private.test:8443")
+
+    def test_old_modules(self):
+        from tools.site_profile import catalogues
+        with tempfile.TemporaryDirectory() as work:
+            with self.assertRaisesRegex(ValueError,"MCP"):
+                catalogues.check_mcp(Path(work))
+        for role in ("onboarding","semantic"):
+            with self.assertRaisesRegex(ValueError,role):
+                catalogues.check_jar(role,Mock(namelist=lambda:[]))
+        with self.assertRaisesRegex(ValueError,"Gateway"):
+            lab.access.check_private_verification({},True)
+
+    def test_real_gateway(self):
+        if not os.getenv("OUF_GATEWAY_SOURCE"):
+            self.skipTest("Richiede il produttore Gateway")
+        from test_gateway_release import publisher_zip
+        f = lab.first_features
+        with patch.dict(f.FEATURES, discoveryV2=(False,*f.FEATURES["discoveryV2"][1:])):
+            legacy, _ = publisher_zip.__wrapped__(True)
+            lab.artifacts.gateway_inventory(legacy,live=True)
+        with self.assertRaisesRegex(ValueError,"Gateway"):
+            lab.artifacts.gateway_inventory(legacy,live=True)
+        for active in (True,False):
+            bundle, _ = publisher_zip(active)
+            if not active:
+                lab.artifacts.gateway_inventory(bundle,live=False)
+            else:
+                from tools.site_profile import human, surfaces
+                page, = [r["body"] for r in bundle["resources"] if r["id"]==human.REVIEW]
+                path = "/trusted-human/onboarding/api/"+self.doc("offers-v2")["view"]["challengeId"]+"/discovery"
+                # A partially upgraded publisher must be rejected even with all service routes.
+                expected = (("GET",""),("POST","-meaning"),("POST","-decision"))
+                missing = [s for verb,s in expected if not surfaces.covers(page,verb,path+s)]
+                if missing:
+                    with self.assertRaisesRegex(ValueError,"Gateway senza percorsi THS") as err:
+                        lab.artifacts.gateway_inventory(bundle,live=True)
+                    for suffix in missing:
+                        self.assertIn("/discovery"+suffix,str(err.exception))
+                else:
+                    lab.artifacts.gateway_inventory(bundle,live=True)
+                with self.assertRaisesRegex(ValueError,"Gateway"):
+                    surfaces.discovery_page(dict(page,methods=["GET"]))
+                for rid in ("row-model-meaning-current","row-model-discovery-proof","semantic-human-proposal-adopt"):
+                    bad = dict(bundle, resources=[r for r in bundle["resources"] if r["id"]!=rid])
+                    with self.assertRaisesRegex(ValueError,"Gateway"):
+                        lab.artifacts.gateway_inventory(bad,live=True)
+
+    def test_no_external_route(self):
+        import prova_catalogo as cat
+        route = dict(dst=cat.IP, type="blackhole", metric=32000)
+        link = dict(dst=cat.NET,dev=cat.UPLINK,metric=20)
+        cat.check_routes([route, link], [{"dev":cat.UPLINK}])
+        for rows, selected in (([link],cat.UPLINK),([route,link],"eth0"),
+                               ([route,link,dict(link,dev="eth0")],cat.UPLINK)):
+            with self.assertRaises(ValueError):
+                cat.check_routes(rows, [{"dev":selected}])
+        with self.assertRaises(ValueError):
+            cat.guard(Path("/tmp"),"test",[])
+        from tools.ontopia_egress import fence
+        with patch.object(fence.dns,"resolve_type",return_value=dict(addresses=["192.0.2.9"],ttls=[60])):
+            self.assertFalse(fence.lookup(lab.catalog_parameters(),"one.example")[0])
+
+        from tools.ontopia_egress import live
+        config = live.read(lab.REPO/"ops/live-catalog.example.json")["fence"]
+        params = lab.catalog_parameters()
+        config.update({k:params[k] for k in ("resolver","uplink","catalogs")})
+        with patch.object(fence.dns,"resolve_type",return_value=dict(addresses=[cat.IP],ttls=[30])):
+            addresses,hosts,status = fence.destinations(config)
+        self.assertEqual(list(addresses),[cat.IP])
+        self.assertEqual(hosts,cat.IP+" one.example\n")
+        self.assertEqual(status,{"one":"ok"})
+
+    def test_decision_requires_page(self):
+        import prova_catalogo as cat
+        doc = self.doc("offers-v2")
+        col = doc["view"]["columns"][0]
+        visible = dict(label=col["label"], definition=col["definition"], provider=col["providerName"],
+                       request=True,dismiss=True)
+        cat.decision(doc["view"],visible,doc["decision"],doc["requested"])
+        for bad in ({},dict(visible,request=False),dict(visible,label="")):
+            with self.assertRaises(ValueError):
+                cat.decision(doc["view"],bad,doc["decision"],doc["requested"])
+        for key in ("offerId","ordinal","expectedDiscoveryVersion","challengeId"):
+            with self.assertRaises(ValueError):
+                cat.decision(doc["view"],visible,dict(doc["decision"],**{key:None}),doc["requested"])
+
+    def test_incremental_wait_and_decision(self):
+        import prova_catalogo as cat
+        doc = self.doc("offers-v2")
+        view = doc["view"]
+        offer, = view["columns"]
+        ordinal = offer["ordinal"]
+        self.assertNotIn("offerId",doc["cancel"])
+        self.assertEqual(doc["dismiss"]["offerId"],offer["offerId"])
+        feed = cat.Search()
+        with self.assertRaises(ValueError):
+            feed.visible(view,ordinal)
+        feed.read(dict(view,discoveryVersion=9,columns=[dict(ordinal=ordinal,state="RETRY_WAIT")]))
+        with self.assertRaises(ValueError):
+            feed.read(dict(view,columns=[dict(ordinal=ordinal,state="PAUSED_EXHAUSTED")]))
+        feed.read(view)
+        following = dict(view,discoveryVersion=13,columns=[dict(ordinal=2,state="QUEUED")])
+        feed.read(following)
+        self.assertEqual(feed.visible(following,ordinal)["columns"],[offer])
+        with self.assertRaises(ValueError):
+            feed.read(view)
+        feed.read(dict(view,discoveryVersion=14,columns=[dict(ordinal=ordinal,state="DISMISSED")]))
+        with self.assertRaises(ValueError):
+            feed.read(dict(view,discoveryVersion=15))
+
+    def test_page_and_race_required(self):
+        def qualify(items):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    lab.qualify(items)
+                except ValueError:
+                    if items:
+                        raise
+            return {line.split()[1] for line in output.getvalue().splitlines() if line.startswith("D245 ")}
+        all_checks = qualify(set())
+        qualify(all_checks)
+        for key in ("alternativa_visibile","decisione_esterna","due_finestre","offerta_verificata","recinto_catalogo"):
+            with self.assertRaises(ValueError):
+                qualify(all_checks-{key})
+
+    def test_term_projection(self):
+        import prova_catalogo as cat
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            row = dict(term="p9",word="sfera",label="Sfera lunare",definition="Sintetica")
+            cat.restore(root,[dict(row,confirmed=10**18)])
+            self.assertEqual(lab.load(root/"catalog-terms.json"),[row])
+
+    def test_synthetic_publisher(self):
+        import prova_catalogo as cat
+        entry, = lab.catalog_parameters()["catalogs"]
+        uri = entry["namespaces"][0]+"p1"
+        media, body = cat.answer(entry, "CONSTRUCT <"+uri+"> WHERE <"+uri+">",
+            dict(term="p1",label="Lunare",definition="Sintetica"),"https://v.example/C")
+        self.assertEqual(media,"text/turtle")
+        self.assertIn(b"<http://purl.org/dc/terms/publisher>",body)
+        self.assertIn(b"DatatypeProperty",body)
+
+    def test_traffic(self):
+        import prova_catalogo as cat
+        from types import SimpleNamespace
+        sample = SimpleNamespace(filename="f.csv",header=["privata"],rows=[["segreto"]])
+        records = [dict(word="alfa",term="p2",confirmed=3)]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            def run(extra):
+                rows = [(4,'SELECT IF(CONTAINS(?searchLabel,"alfa"),1,0)'),
+                        (5,"CONSTRUCT <https://v.example/p2>"),*extra]
+                (root/"catalog-requests").write_text("".join(json.dumps(r)+"\n" for r in rows))
+                cat.traffic(root,sample,records,1)
+            run([])
+            for row in ((2,'SELECT "alfa"'),(4,'SELECT "alfa" "privata"'),
+                        (4,'SELECT "alfa" "segreto"'),(5,'SELECT "ignota"'),
+                        (5,'SELECT IF(CONTAINS(?searchLabel,"alfa"),1,0) + IF(CONTAINS(?searchLabel,"extra"),1,0)')):
+                with self.assertRaises(ValueError):
+                    run([row])
+
+
 class FirstReference(unittest.TestCase):
     fixtures = lab.REPO / "tests/fixtures/reference-discovery"
 

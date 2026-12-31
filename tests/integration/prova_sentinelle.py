@@ -19,6 +19,7 @@ def observe_versions(pilot):
     # representation, an error, a response header or the chatbot.
     sample = pilot.sample
     indexes = [sample.header.index(k) for k in (path.KEY,path.PRIVATE) if k in sample.header] + [-1]
+    indexes.extend(getattr(sample,"sensitive_columns",()))
     markers = {str(n):value for n,value in enumerate(dict.fromkeys(
         row[i] for row in sample.rows for i in indexes if row[i]))}
     private = Finder(markers)
@@ -32,6 +33,11 @@ def observe_versions(pilot):
         selection = route == path.REVIEW and any(
             action in ("destinations","rename") for action in parse_qs(page.query).get("view",()))
         require(not private.find(json.dumps(dict(response.headers))), "Intestazione riservata")
+        if "/discovery" in route:
+            require(not private.find(response.content) and not citations.find(response.content),
+                    "Dati della fonte nella discovery")
+            if response.status_code in (200,204):
+                require("no-store" in response.headers.get("Cache-Control","").lower(), "Cache discovery")
         if "/references" in route or "/reference-doubts/" in route:
             require(not citations.find(json.dumps(dict(response.headers))), "Intestazione con citazione")
             if not (route.endswith("/references/preview") and response.status_code == 200):

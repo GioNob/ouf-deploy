@@ -171,6 +171,9 @@ class Delivery(unittest.TestCase):
         self.test_generation()
 
     def test_live_generation(self):
+        # The legacy profile has no control service and carries the V1 bundle.
+        from tools.site_profile import first_features as f
+        self.enterContext(patch.dict(f.FEATURES, discoveryV2=(False,*f.FEATURES["discoveryV2"][1:])))
         self.policy["weekly"] = dict(repository="group/example", branch="stable")
         self.test_generation(mixed=True)
 

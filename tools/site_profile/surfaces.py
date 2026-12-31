@@ -218,8 +218,23 @@ def tool_pages(result):
     wait["pages"] = sorted({p for tool in wait["boundRead"] for p in result[tool]["pages"]})
 
 
+def discovery_page(page):
+    card = "/trusted-human/onboarding/api/00000000-0000-4000-8000-000000000002/discovery"
+    paths = (("GET",card), ("POST",card+"-meaning"), ("POST",card+"-decision"))
+    missing = [method+" "+path for method,path in paths if not page or not covers(page,method,path)]
+    require(not missing, "Gateway senza percorsi THS CSV_EXTERNAL_DISCOVERY_V2 — "+", ".join(missing))
+    return paths
+
+
 def check(site, staging, plan, routes, handlers, service, result, env):
     tool_pages(result)
+    if first_features.discovery_v2(first_features.live_catalog(site)):
+        from tools.privileged_executor.gateway_policy import discovery_routes
+        for rid, spec in discovery_routes(first_features).items():
+            role = access.SERVICES[spec.service]
+            require(endpoint(handlers, role, "POST", spec.paths[0]), role+" senza endpoint "+rid)
+        for verb, path in discovery_page(routes[h.REVIEW]):
+            require(endpoint(handlers,"onboarding",verb,path), "Onboarding senza percorso THS "+path)
     if first_features.enabled("references"):
         for rid in REFERENCE_SCOPES:
             spec = ROUTES[rid]

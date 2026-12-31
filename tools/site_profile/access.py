@@ -100,7 +100,11 @@ def check_private_verification(routes, live, site=None):
     verify = {k:v for k,v in labels.items() if k.startswith("ouf-verify-")}
     path, scope = first_features.MEANING_PATH, first_features.MEANING_SCOPE
     require(not any(path in body.get("uris", [body.get("uri")]) for body in routes.values()), MEANING_ERROR)
-    metadata = any("MEANING_METADATA_V1" in hook for hook in hooks(read))
+    v2 = first_features.discovery_v2(live)
+    from .catalogues import check_gateway
+    check_gateway(routes, v2, site)
+    marker = "MEANING_METADATA_V2" if v2 else "MEANING_METADATA_V1"
+    metadata = any(marker in hook for hook in hooks(read))
     if live:
         owner = binding("gateway.sourceApi.onboardingReceiptKeyEnv", "ONBOARDING_OWNER_KEY")
         row = site["modules"]["onboarding"] if site else {}
@@ -310,7 +314,8 @@ def transport(site, bundle):
     destinations = {(row["container"], row["port"]): name for name, row in site["modules"].items()}
     ctrl = site["access"].get("control")
     require(isinstance(ctrl, dict) and {"container", "port"} <= ctrl.keys(), "Gateway control required")
-    from tools.privileged_executor.gateway_policy import ROUTES
+    from tools.privileged_executor.gateway_policy import route_inventory
+    ROUTES, _ = route_inventory(first_features, live=first_features.live_catalog(site))
     require("enabled" not in ctrl, "Gateway control required")
     managed = "sources" in ctrl or "control" in site["access"].get("pins", {})
     if managed:
@@ -631,6 +636,8 @@ def tokens(site, index, routes, exchange):
     if first_features.enabled("references"):
         # OAuth admits the THS request. Only a scoped policy grant can authorize it at UDP.
         scopes["ths"].add("authority.override")
+    if first_features.discovery_v2(first_features.live_catalog(site)):
+        scopes["ths"].add("ouf.semantic.discovery")
     scopes["ths"].discard(MANAGE)
     require(not any({READ, MANAGE} & values for values in scopes.values()), "Reserved certificate scopes")
     if "certificateSettings" in a:

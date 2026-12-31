@@ -764,11 +764,14 @@ class PublishedGateway(unittest.TestCase):
         schema = "row-control-routes.schema.json"
         self.assertEqual(json.loads((gateway_source()/"contracts"/schema).read_bytes()),
                          json.loads((ROOT/"profiles/row-model"/schema).read_bytes()))
-        for live in (False, True):
-            doc, _ = publisher_zip(live)
-            artifacts.gateway_inventory(doc, live=live)
-            with self.assertRaisesRegex(ValueError, "liveCatalog"):
-                artifacts.gateway_inventory(doc, live=not live)
+        # References also have to work on a V1 delivery. The separate ExternalDiscovery
+        # suite checks the complete V2 bundle including the three review routes.
+        with patch.dict(first_features.FEATURES, discoveryV2=(False,*first_features.FEATURES["discoveryV2"][1:])):
+            for live in (False, True):
+                doc, _ = publisher_zip.__wrapped__(live)
+                artifacts.gateway_inventory(doc, live=live)
+                with self.assertRaisesRegex(ValueError, "liveCatalog"):
+                    artifacts.gateway_inventory(doc, live=not live)
         with patch.dict(first_features.FEATURES, references=(False, *first_features.FEATURES["references"][1:])):
             off, _ = publisher_zip.__wrapped__()
             self.assertTrue(policy.reference_routes_valid(off["resources"], None, None, False))

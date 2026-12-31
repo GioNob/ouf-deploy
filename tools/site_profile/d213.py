@@ -136,7 +136,7 @@ def inputs(site, folder, inbox=None):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 137, "140"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 140, "143"),
         "udp": ("UDP", "ouf_udp", 98, "99"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
         "semantic": ("SEM", "ouf_sem", 63, "63")}
@@ -295,6 +295,9 @@ def application(site, module, row, staging, binds, ctx=None):
     if ctx:
         props.update(csv_config.properties(site, ctx, module))
         env.update(ctx["env"][module])
+        if first_features.discovery_v2(first_features.live_catalog(site)):
+            private = ctx["urls"]["private"] if module == "onboarding" else ""
+            env.update(first_features.discovery_environment(site, module, private))
         if module == "semantic":
             for member in ("csv-semantic", "client-semantic", "semantic-proposal"):
                 mount(member, "/private/" + member)
@@ -602,6 +605,8 @@ def _compose(site, folder, staging, original_access, authorization_sources, onto
     profiles, databases, inventories = {}, {}, {}
     from . import evidence, endpoints
     managed = ctx is not None and bool(evidence.profiles(site))
+    require(not first_features.discovery_v2(first_features.live_catalog(site)) or managed and authorization_sources,
+            "CSV_EXTERNAL_DISCOVERY_V2 richiede gli inventari dei moduli e i sorgenti di autorizzazione")
     channel = site.get("access", {}).get("quarantineChannel", False)
     require(not channel or managed, "QuarantineChannel richiede la verifica del JAR Onboarding")
     mains, handlers = {}, set()

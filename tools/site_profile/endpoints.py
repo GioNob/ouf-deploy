@@ -226,6 +226,9 @@ def inventory(module, content, mains, *, quarantine=False, live=False):
     reader = next((p for p in PROFILES.values() if p.module == module), None)
     root = "BOOT-INF/classes/"
     with ZipFile(BytesIO(content)) as jar:
+        if first_features.discovery_v2(live) and module in ("semantic", "onboarding"):
+            from .catalogues import check_jar
+            check_jar(module, jar)
         if module == "onboarding" and live:
             files = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/MeaningMetadata.class")]
             require(len(files) == 1, "liveCatalog richiede MeaningMetadata in Onboarding")

@@ -34,7 +34,9 @@ def publisher(folder, site, *, live=False):
     def ref(name, kind="string"):
         types[name] = kind
         return {"$installation": name}
-    for name, spec in sorted(ROUTES.items()):
+    from tools.privileged_executor.gateway_policy import route_inventory
+    inventory, _ = route_inventory(kit.first_features,live=live)
+    for name, spec in sorted(inventory.items()):
         # The Gateway catalogue declares this on every route. The ingress refuses a silent one.
         body = dict(methods=spec.methods.split(), plugins={}, labels={"ouf-exposure":
                     "internal" if spec.host not in (None, "gateway.publicApiHost") or any(p.startswith(("/internal/","/api/internal/")) for p in spec.paths)
@@ -84,6 +86,28 @@ def publisher(folder, site, *, live=False):
                                        "ouf-verify-key-env":owner})
                 body["plugins"]["serverless-post-function"] = dict(functions=[
                     kit.first_features.MEANING_SCOPE+" "+kit.first_features.MEANING_PATH])
+        if kit.first_features.discovery_v2(live):
+            plugins, labels = body["plugins"], body["labels"]
+            if name=="row-model-read":
+                plugins["serverless-post-function"]["functions"]=["MEANING_METADATA_V2"]
+            if name=="mcp-semantic-discovery-request":
+                labels["ouf-discovery-v2"]="CSV_EXTERNAL_DISCOVERY_V2"
+                plugins["serverless-pre-function"]=dict(functions=["MeaningEvidenceV2"])
+            if name in ("row-model-propose","row-model-reconcile"):
+                plugins["serverless-post-function"]=dict(functions=["discoveryUpdate RECORDED UNKNOWN"])
+            if name not in ROUTES:
+                labels["ouf-exposure"]="internal"
+                if name=="semantic-human-proposal-adopt":
+                    scope, marker="ouf.semantic.discovery","ouf.semantic.discovery.adopt"
+                    labels.update({"ouf-ths-client-id":ref("iam.thsClientId"),"ouf-capability":marker})
+                elif name=="row-model-discovery-proof":
+                    scope, marker="ouf.semantic.row-model.read","CsvDiscoveryProofV1"
+                    labels.update({"ouf-caller":"onboarding","ouf-owner-response-limit":"65536"})
+                else:
+                    scope, marker="ouf.onboarding.row-model.evidence.read","MeaningAuthorityV1"
+                    labels.update({"ouf-caller":"semantic","ouf-owner-response-limit":"1024"})
+                plugins["openid-connect"]=dict(required_scopes=[scope])
+                plugins["serverless-post-function"]=dict(functions=[marker+" HUMAN assessRef"])
         versioned(name, body)
         if name.startswith(("row-model-udp-onboarding-references", "row-model-reference-", "ths-reference-", "trusted-human-reference-")):
             reference(name, body, ref("iam.thsClientId"),
@@ -92,6 +116,9 @@ def publisher(folder, site, *, live=False):
         if name == "trusted-human-onboarding-review":
             prefix = "onboarding/certificate-settings/"
             paths = [prefix+s for s in ("", "settings.js", "settings.css", "api/settings", "api/preview")]
+            if kit.first_features.discovery_v2(live):
+                paths.extend("onboarding/api/[0-9a-f-]{36}/discovery"+suffix
+                             for suffix in ("","-meaning","-decision"))
             body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]
             body["plugins"]["serverless-pre-function"] = dict(functions=[
                 p.replace("-", "%-").replace(".", "%.")+"$" for p in paths])
@@ -166,7 +193,7 @@ def fixture(folder, tmp, *, live=False):
     commit = "d"*40
     put("codice.bundle", ("# v2 git bundle\n"+commit+" HEAD\n\nPACK").encode())
     put("sorgenti/avvio.tar")
-    for role, parts in kit.SOURCES.items():
+    for role, parts in kit.sources(live).items():
         for part in parts:
             put("sorgenti/"+role+"/"+part)
     put("sorgenti/gateway/contracts/ouf.codelist-exchange.v1/routes.json",

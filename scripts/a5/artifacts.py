@@ -142,6 +142,10 @@ def gateway_inventory(bundle, *, live=False):
 
 def collect(root, source, cfg, run=run, *, inspect_onboarding=None):
     shared_contracts.check(cfg["sources"], LOCK["runs"])
+    discovery = first_features.discovery_v2(cfg.get("meaningVerification",False))
+    if discovery:
+        from tools.site_profile import catalogues
+        catalogues.check_mcp(Path(cfg["sources"]["mcp"]))
     inbox = root/"new/inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     rows = cfg["modules"]
@@ -176,6 +180,13 @@ def collect(root, source, cfg, run=run, *, inspect_onboarding=None):
                 inspect = inspect_onboarding if name == "onboarding" else None
                 if name+"-acquisition-reader" in evidence.PROFILES:
                     inspect = lambda content: reader_inventory(name, content)
+                if discovery and name in ("semantic","onboarding"):
+                    def inspect(content, previous=inspect):
+                        from io import BytesIO
+                        with zipfile.ZipFile(BytesIO(content)) as jar_file:
+                            catalogues.check_jar(name, jar_file)
+                        if previous:
+                            previous(content)
                 history = d213.java_rows(archive, jar, loc, facts.get("migrations"), inspect, module=name)
                 save(root/(name+"-history.json"), history)
             else:
@@ -420,6 +431,10 @@ def publisher(cfg, role, repo, commit, run, prefix, *extra):
 def bundle(cfg):
     src = Path(cfg["sources"]["gateway"])
     ci = cfg["gateway"]["ci"]
+    if first_features.discovery_v2(cfg.get("meaningVerification",False)):
+        publisher = src/"tools/gateway_release_bundle.py"
+        require(publisher.is_file() and "--csv-external-discovery-v2" in publisher.read_text(encoding="utf-8"),
+                "Gateway senza CSV_EXTERNAL_DISCOVERY_V2, aggiornare la distinta")
     with tempfile.TemporaryDirectory() as work:
         run(sys.executable, "-B", "-m", "tools.gateway_release_bundle", "--output", work,
                 "--workflow-path", ".github/workflows/ci.yml", "--run-id", str(ci["runId"]),
@@ -586,7 +601,7 @@ def control_image(cfg):
     print("Immagine control completa", flush=True)
 
 
-def selected_sql(role, commit, get):
+def selected_sql(role, commit, get, *, live=False):
     """Read the selected Git tree, including both UDP locations, before checkout."""
     from tools.module_release import bootstrap, flyway
     roots = sql_directories(dict(sources=dict.fromkeys(MODULES, "")))[role]
@@ -633,6 +648,12 @@ def selected_sql(role, commit, get):
     d213.required_migrations(role, names)
     versions = [flyway.migration_version(name) for name in names]
     count, last = d213.JAVA[role][2:]
+    if role == "onboarding":
+        from tools.site_profile.catalogues import DISCOVERY_MIGRATIONS
+        if not first_features.discovery_v2(live) and not DISCOVERY_MIGRATIONS.intersection(names):
+            count, last = 137, "140"
+        elif not DISCOVERY_MIGRATIONS.issubset(names):
+            return False
     return (len(versions) == len(set(map(flyway.version_key, versions))) == count
             and max(versions,key=flyway.version_key) == last)
 
@@ -644,7 +665,7 @@ def preflight(*, hosted=True, live=False):
         get = repository_reader(first_site_owner()+"/"+repo)
         if role in MODULES:
             try:
-                valid = selected_sql(role, commit, get)
+                valid = selected_sql(role, commit, get, live=live)
             except (ValueError, contract.Held, KeyError, TypeError, AttributeError):
                 valid = False
             if not valid:

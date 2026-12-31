@@ -258,9 +258,11 @@ class Readers(unittest.TestCase):
         a = site["access"]
         decisions = {key: features.enabled(key) for key in features.FEATURES}
         decisions["external"] = features.live_catalog(site)
+        decisions["discoveryV2"] = features.discovery_v2(decisions["external"])
         observed = {
             "openData": all(a["openData"]["switches"].values()),
             "territory": all(a["openData"][k] for k in ("stableRowIds", "includeTerritorial")),
+            "discoveryV2": env.get(features.DISCOVERY_ENV["mcp"]) == "true",
             "external": sem["ouf.semantic.providers.schema-gov.enabled"] == "true" or "r3" in site,
             "mirror": sem["ouf.semantic.providers.ontopia-mirror.enabled"] == "true"
                       and sem["ouf.semantic.providers.source-policy"] == "MIRROR_ONLY",

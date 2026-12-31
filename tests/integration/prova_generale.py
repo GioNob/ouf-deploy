@@ -252,7 +252,14 @@ def catalog_parameters():
     # Only the synthetic inventory, never the default national destinations.
     from tools.ontopia_egress import live
     config = live.read(REPO/"ops/live-catalog.example.json")
+    import prova_catalogo as cat
     params = {k:config["fence"][k] for k in ("resolver","uplink","exclude_cidrs","catalogs")}
+    params.update(resolver=cat.DNS,uplink=cat.UPLINK)
+    entry, = params["catalogs"]
+    entry.update(ca=cat.CA,authority="HIGH")
+    probe = load(REPO/"tests/fixtures/catalog-lab.json")["probe"]
+    config["semantic"][entry["id"]].update({"min-matched-words":1, "probe-term":probe,
+                                           "probe-resource":entry["namespaces"][0]+probe})
     return dict(params, bridge=config["bridge"], semantic=config["semantic"], settings=config["settings"],
                 scope=config["gateway"]["scope"],quota=config["gateway"]["quota"])
 
@@ -1241,6 +1248,8 @@ def stop(root, label):
         require(load(root/"porta.json") == contract.digest(site), "Porta estranea")
         if live.REQUEST.exists():
             catalog_command(root,configuration(site),"remove")
+        import prova_catalogo
+        prova_catalogo.stop(root)
     draft = root/"draft/d213.json"
     if draft.exists():
         producers = foundation.token_units(load(draft)["access"]["files"])
@@ -2009,6 +2018,10 @@ def qualify(observed):
         "MCP": "locale porta_spenta riavvio_porta esterna attesa ripresa_catalogo riapertura",
         "A5": "memoria memoria_porta ritiro sentinelle revoche",
     }
+    if first_features.discovery_v2(True):
+        required["THS"] += " alternativa_visibile decisione_esterna due_finestre adozione offerta_verificata pagina_attiva"
+        required["MCP"] += " generica senza_proprieta lessico"
+        required["A5"] += " recinto_catalogo personale riservata specifica"
     if first_features.enabled("references"):
         required["THS"] += " catalogo_relazioni senza_regole proposta anteprima_regola conferma_regola consegna riuso_regola diniego_dubbio dubbio"
         if os.environ.get("OUF_REFERENCE_ORDER","source") == "source":
@@ -2051,7 +2064,8 @@ def main():
                 collect(root,args.input,load(args.input/"ci.json"))
             return
         cfg = load(root/"lock.json")
-        require("ouf.rehearsal="+args.name in (json.loads(docker("info","-f","{{json .Labels}}")) or []),
+        labels = json.loads(docker("info","-f","{{json .Labels}}")) or []
+        require("ouf.rehearsal="+args.name in labels,
                 "Serve Docker Engine dedicato con etichetta ouf.rehearsal="+args.name)
         if not (root/"owner").exists():
             save(root/"owner",secrets.token_hex(16))
@@ -2135,6 +2149,9 @@ def main():
                             "Porta estranea")
                     save(root/"porta.json",contract.digest(site))
                 require(load(root/"porta.json") == contract.digest(site),"Porta cambiata")
+                import prova_catalogo
+                from tools.site_profile.catalogues import configuration
+                prova_catalogo.prepare(root,args.name,labels,configuration(site)["fence"])
                 services.catalog_timer(service.h)
 
         elif args.step == "rinnova":
@@ -2159,6 +2176,9 @@ def main():
             if first_features.live_catalog(site):
                 batch = load(root/"live/d213.json")
                 require("liveFiles" in batch["ontopia"],"LIVE_CATALOG_CONFIGURATION_INVALID")
+                import prova_catalogo
+                from tools.site_profile.catalogues import configuration
+                prova_catalogo.check(root,configuration(site)["fence"])
                 measured_memory(root,batch)
                 proof = load(root/"funzioni.json")
                 require(proof["binding"] == ontopia.hash_json(batch), "Distinta cambiata")
@@ -2207,7 +2227,7 @@ def position(exc):
     if sys.argv[1:2] in (["percorso"], ["sentinelle"], ["estensioni"]):
         for frame in reversed(frames):
             name = Path(frame.filename).name
-            if name in ("prova_generale.py","prova_percorso.py","prova_sentinelle.py","public_objects.py"):
+            if name in ("prova_generale.py","prova_percorso.py","prova_sentinelle.py","prova_catalogo.py","public_objects.py"):
                 if frame.name == "qualify":
                     return
                 code = "SERVICE_UNAVAILABLE" if isinstance(exc,(OSError,subprocess.TimeoutExpired)) else "NON_VERIFICATO"

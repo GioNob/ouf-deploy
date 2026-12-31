@@ -40,6 +40,7 @@ fi
 # Only fixed milestones and source locations may leave the private process.
 retry sudo --preserve-env=OUF_REFERENCE_ORDER unshare --mount --propagation private bash -ec '
   mount --bind /usr/lib/postgresql/17/bin/psql "$(readlink -f /usr/bin/psql)"
+  if [[ -d /lab/browser ]]; then export PYTHONPATH=/lab/browser; fi
   exec /usr/bin/python3 -B -u "$@"
 ' lab \
   tests/integration/prova_generale.py "$step" --name csv732 "${args[@]}" 2>&1 |

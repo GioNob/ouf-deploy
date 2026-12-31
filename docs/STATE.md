@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 · [Task 1294, cataloghi esterni nella THS](OUF_CSV_EXTERNAL_DISCOVERY_1294.md).
+La composizione V2 richiede i quattro moduli e i percorsi della pagina. Il pacchetto prodotto
+dalla worktree Gateway 1302 durante la verifica manca dei tre percorsi THS della discovery.
+Aggiornare il produttore Gateway e la distinta prima della prova funzionale. Solo verifiche offline.
+
 31 dicembre 2026 · Task 1281, secondo giro. A5 conserva il contesto pubblico
 del Gateway nel `.held` e riporta il motivo anche alla ripresa. Il primo
 AVVIO dopo Onboarding arriva ad APPLIED [nella prova offline](../tests/test_a5_consegna.py).

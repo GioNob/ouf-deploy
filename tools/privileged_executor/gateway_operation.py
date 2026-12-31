@@ -136,6 +136,7 @@ def check_retirement(entry, before, desired, governed):
 def chatbot_routes(projection, values, state, uninstalled=()):
     need(state in Stage.__members__, "GATEWAY_STAGE")
     stage = Stage[state]
+    inventory, _ = route_inventory(first_features, live="gateway.rowModel.meaningTokenFile" in values)
     need(version_routes_valid(projection["resources"], values[INTERNAL], first_features.enabled("csvVersion")),
          "GATEWAY_CSV_VERSION")
     need(object_routes_valid(projection["resources"], values[PUBLIC], first_features.enabled("csvPublicLinks")),
@@ -149,7 +150,7 @@ def chatbot_routes(projection, values, state, uninstalled=()):
         if item["kind"] != "routes":
             continue
         body = item["body"]
-        route = ROUTES.get(item["id"])
+        route = inventory.get(item["id"])
         code = "GATEWAY_UNKNOWN_ROUTE"
         need(route and not {"service_id", "upstream_id"}.intersection(body)
              and "hosts" not in body and ("host" in body) == bool(route.host)
@@ -190,6 +191,7 @@ def chatbot_routes(projection, values, state, uninstalled=()):
           "trusted-human-authorization-put", "trusted-human-authorization-delete",
           "mcp-authorization-policy-bundle-read"} <= active, "GATEWAY_BOOTSTRAP_INCOMPLETE")
     if stage != AVVIO:
+        need(inventory.keys() - ROUTES.keys() <= active, "GATEWAY_OPENING_INCOMPLETE")
         if first_features.enabled("openData"):
             need("public-open-data" in active, "GATEWAY_OPENING_INCOMPLETE")
         need({"public-mcp-endpoint", "public-mcp-oauth-protected-resource", "mcp-permissions-propose",
@@ -250,9 +252,10 @@ def window_matches(kind, live, expected):
 
 
 def private_projection(resources):
+    inventory, _ = route_inventory(first_features, live=True)
     for row in resources:
         if row["kind"] == "routes":
-            need(row["id"] in ROUTES and (ROUTES[row["id"]].minimum == AVVIO
+            need(row["id"] in inventory and (inventory[row["id"]].minimum == AVVIO
                  or row["body"].get("status") == 0), "GATEWAY_WINDOW_OPENING")
     return digest(resources)
 

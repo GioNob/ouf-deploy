@@ -52,7 +52,13 @@ CATALOG_SOURCES = [
 
 
 def sources(live):
-    return dict(SOURCES, gateway=SOURCES["gateway"] + CATALOG_SOURCES) if live else SOURCES
+    if not live:
+        return SOURCES
+    files = dict(SOURCES, gateway=SOURCES["gateway"] + CATALOG_SOURCES)
+    if first_features.discovery_v2(live):
+        files["mcp"] = SOURCES["mcp"] + ["internal/manifest/csv.go","internal/analysis/meaning_metadata.go",
+                                         "internal/analysis/csv_live_delivery.go"]
+    return files
 
 
 README = """# Consegna OUF per il server

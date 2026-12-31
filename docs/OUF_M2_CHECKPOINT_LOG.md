@@ -1890,3 +1890,12 @@ alle attese oltre soglia, alla saturazione e alle riprese distinte. Allineati gl
 Verifica locale con 232 test Python superati, 2 saltati e 15 test della pagina superati. Test Java aggiuntivo compilato.
 Restano la copia della domanda in MCP, la scelta sul singolo dubbio e la verifica su macchina con distinta aggiornata.
 Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.
+
+## 31 dicembre 2026 · Cataloghi esterni e pagina HUMAN, task 1294
+
+[Interruttore unico e prova 3b](OUF_CSV_EXTERNAL_DISCOVERY_1294.md).
+Confrontati i documenti dei moduli e il pacchetto Gateway generato localmente.
+Le rotte fra servizi sono presenti nella 1302. Il selettore della pagina esclude i tre percorsi THS.
+Preparati il laboratorio isolato e i controlli sulla proposta, sulle decisioni e sulla ripresa.
+Compilata la prova Java. PostgreSQL e percorso su macchina restano da eseguire.
+Nessuna modifica alla distinta, al filtro o ai siti.

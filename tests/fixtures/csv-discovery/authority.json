@@ -1,0 +1,30 @@
+{
+  "query": {
+    "tenantId": "t1",
+    "operationId": "00000000-0000-4000-8000-000000000010",
+    "classificationGeneration": 3,
+    "evidenceHash": "sha256:5c1cbacff19fb665bba09b5d5481d9150eba6f97c107b99d23403b6fd34ba202",
+    "contract": "MeaningAuthorityV1"
+  },
+  "CURRENT": {
+    "operationId": "00000000-0000-4000-8000-000000000010",
+    "classificationGeneration": 3,
+    "evidenceHash": "sha256:5c1cbacff19fb665bba09b5d5481d9150eba6f97c107b99d23403b6fd34ba202",
+    "contract": "MeaningAuthorityV1",
+    "state": "CURRENT"
+  },
+  "REVOKED": {
+    "operationId": "00000000-0000-4000-8000-000000000010",
+    "classificationGeneration": 3,
+    "evidenceHash": "sha256:5c1cbacff19fb665bba09b5d5481d9150eba6f97c107b99d23403b6fd34ba202",
+    "contract": "MeaningAuthorityV1",
+    "state": "REVOKED"
+  },
+  "STALE": {
+    "operationId": "00000000-0000-4000-8000-000000000010",
+    "classificationGeneration": 3,
+    "evidenceHash": "sha256:5c1cbacff19fb665bba09b5d5481d9150eba6f97c107b99d23403b6fd34ba202",
+    "contract": "MeaningAuthorityV1",
+    "state": "STALE"
+  }
+}

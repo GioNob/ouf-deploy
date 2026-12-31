@@ -1858,6 +1858,50 @@ def extended(root, site, lab):
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
 
 
+def external_review(root, site, refresh, lab, deadline, catalog):
+    """Reuse the ordinary handoff and stop at the newly verified, unselected offer."""
+    import prova_catalogo
+    from prova_sentinelle import observe_versions, version_logs
+    scenarios = load(lab.REPO/"tests/fixtures/catalog-lab.json")
+    sample = Sample(single=True, tag=sample_tag(root,"discovery"))
+    sample.header = [*sample.header,*scenarios["headings"]]
+    sample.sensitive_columns = [-2]
+    for i, row in enumerate(sample.rows):
+        row.extend(["serie"+str(314000+i),"luna"+str(i),"p"+str(i)+scenarios["emailSuffix"],"cifra"+str(i)])
+    sample.freeze()
+
+    class Reviewed(Exception):
+        pass
+
+    class DiscoveryPilot(Pilot):
+        def review(self, ref):
+            view = self.card(ref)
+            self.proof = prova_catalogo.review(self,ref,view["card"],scenarios,lab,started)
+            raise Reviewed
+
+    pilot = DiscoveryPilot(root,site,refresh,sample=sample,deadline=deadline)
+    pilot.catalog = catalog
+    pilot.resume(root,"discovery")
+    if pilot.finished:
+        return set(pilot.observed)
+    since = int(time.time())-1
+    started = time.time_ns()
+    markers = observe_versions(pilot)
+    pilot.discover()
+    try:
+        pilot.follow()
+    except Reviewed:
+        version_logs(lab,pilot,markers,since)
+        pin = dict(publicationSetId=pilot.catalog["publicationSetId"],
+                   catalogHash=hash_ref(pilot.catalog["catalogHash"]))
+        save_private(root/"catalogo-collegamenti.json",dict(binding=ontopia.hash_json(pilot.batch),pin=pin))
+        pilot.observed = sorted(pilot.proof)
+        pilot.finished = True
+        pilot.remember()
+        return pilot.proof
+    raise ValueError("Manca la revisione nella pagina THS")
+
+
 def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
@@ -1927,6 +1971,8 @@ def run(root, site, refresh, phase, *, lab=None):
             checked.add("continuita")
         if "pubblicazione" in update.observed:
             checked.add("ripubblicazione")
+        if first_features.discovery_v2(first_features.live_catalog(site)):
+            checked.update(external_review(root,site,refresh,lab,pilot.end,update.catalog))
         lab.save(root/"funzioni.json",dict(binding=ontopia.hash_json(pilot.batch),checks=sorted(checked)))
     # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
     return first

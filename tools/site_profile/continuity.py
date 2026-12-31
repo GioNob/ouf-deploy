@@ -109,6 +109,13 @@ def check(site, staging, mcp, artifact, handlers, profiles, extra):
     from . import surfaces
     result, plan, routes, service = check_tools(site, staging, mcp, artifact, handlers, profiles, extra)
     from . import first_features as features
+    for role in features.DISCOVERY_ENV:
+        env = {r["name"]:r["value"] for r in profiles[role]["install"]["env"]}
+        features.check_discovery_environment(site,role,env,access.origins(site)["private"])
+    if features.discovery_v2(features.live_catalog(site)):
+        from .catalogues import check_mcp
+        check_mcp(mcp)
+        require("ouf.semantic.discovery" in plan["scopes"]["ths"], "Gateway: scope THS adozione assente")
     if features.live_catalog(site):
         from tools.ontopia_egress import projection
         token(site, staging, plan, "meaning", "verify", features.MEANING_SCOPE, site["root"]+"/meaning-tokens")

@@ -18,6 +18,8 @@ FEATURES = {
                  "udp.deferred-visibility.periodic-enabled ingestion.mapping-bundle.periodic-enabled"),
     "external": (True, "D-245", "Termini nazionali verificati alla fonte tramite la porta privata.",
                  "liveCatalog OUF_ANALYSIS_LIVE_CATALOGS_ENABLED ouf.onboarding.row-model.meaning-metadata-enabled"),
+    "discoveryV2": (True, "D-235", "Proposta dei cataloghi esterni nella scheda HUMAN con liveCatalog.",
+                    "CSV_EXTERNAL_DISCOVERY_V2"),
     "mirror": (True, "D-233", "Ricerca su snapshot locale verificato.", "OntoPiA MIRROR_ONLY"),
     "csvPublicLinks": (True, "D-245", "Indirizzi pubblici stabili per le sole righe approvate.",
                        "OUF_ANALYSIS_CSV_PUBLIC_LINKS_ENABLED"),
@@ -83,7 +85,7 @@ def lines(site=None):
     for group, (state, decision, reason, members) in FEATURES.items():
         if group == "mirror" and live_catalog(site):
             members = "OntoPiA MIRROR_THEN_LIVE"
-        if group == "external" and not live_catalog(site):
+        if group in ("external", "discoveryV2") and not live_catalog(site):
             state = False
             reason = ("Parametro liveCatalog assente, ricerca solo locale." if not site or "liveCatalog" not in site
                       else "Verifica esterna disabilitata.")
@@ -108,6 +110,8 @@ def switches(name, site=None):
     state, _, _, members = FEATURES[name]
     if name == "external":
         state = live_catalog(site)
+    if name == "discoveryV2":
+        state = discovery_v2(live_catalog(site))
     return dict.fromkeys(members.split(), state)
 
 
@@ -123,10 +127,42 @@ MEANING_TOKEN = "/tokens/meaning/verify"
 MEANING_ENV = "OUF_ANALYSIS_LIVE_CATALOGS_ENABLED"
 
 
+DISCOVERY_ENV = {"mcp":"OUF_CSV_EXTERNAL_DISCOVERY_V2_ENABLED",
+                 "onboarding":"OUF_ONB_ROW_MODEL_DISCOVERY_V2_ENABLED",
+                 "semantic":"OUF_SEM_CSV_EXTERNAL_DISCOVERY_V2_ENABLED"}
+PROOF_ENV = "OUF_ONB_ROW_MODEL_DISCOVERY_PROOF_URL"
+PROOF_PATH = "/api/internal/v2/semantic/csv-discovery/proof"
+CURRENT_PATH = "/api/internal/v2/onboarding/row-model/meaning-metadata/current"
+ADOPT_PATH = "/api/semantic/v1/proposal-commands/adopt"
+
+
+def discovery_v2(live):
+    return live and enabled("external") and enabled("discoveryV2")
+
+
+def discovery_environment(site, role, private):
+    if role not in DISCOVERY_ENV or not discovery_v2(live_catalog(site)):
+        return {}
+    values = {DISCOVERY_ENV[role]:"true"}
+    if role == "onboarding":
+        values[PROOF_ENV] = private + PROOF_PATH
+    return values
+
+
+def check_discovery_environment(site, role, env, private):
+    expected = discovery_environment(site, role, private)
+    keys = {*DISCOVERY_ENV.values(), PROOF_ENV}
+    if {k:v for k,v in env.items() if k in keys} != expected:
+        raise ValueError("CSV_EXTERNAL_DISCOVERY_V2: configurazione discordante "+role)
+
+
 def mcp_switches(site=None):
     refs = {"OUF_ANALYSIS_REFERENCES_ENABLED": True} if enabled("references") else {}
-    if live_catalog(site):
+    live = live_catalog(site)
+    if live:
         refs[MEANING_ENV] = True
+    if discovery_v2(live):
+        refs[DISCOVERY_ENV["mcp"]] = True
     return {**refs, **switches("run"), **switches("tableReview"), **switches("csvPublicLinks"),
             "OUF_ANALYSIS_CSV_VERSION_ENABLED": enabled("csvVersion")}
 
@@ -149,7 +185,10 @@ def gateway_options(options=(), *, live=False):
              "--open-data-object-url": "csvPublicLinks", "--references": "references",
              "--verified-meaning-terms": "external", "--table-review": "tableReview"}
     selected = [arg for arg, key in flags.items() if enabled(key) and (key != "external" or live)]
-    return selected + [arg for arg in options if arg not in flags]
+    option = "--csv-external-discovery-v2"
+    if discovery_v2(live):
+        selected.append(option)
+    return selected + [arg for arg in options if arg not in flags and arg != option]
 
 
 def open_data(template):
