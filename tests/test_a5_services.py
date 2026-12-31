@@ -154,6 +154,29 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.expect({"status":"HELD","reason":"INVALID"}, "READY")
 
+    def test_private_gateway_wait_resumes_owner_before_other_modules(self):
+        host = s.Host.__new__(s.Host)
+        host.created = Path("created")
+        host.inputs = dict(routes={})
+        host.state = dict(done=dict(banche=s.contract.digest({})), pending='moduli')
+        host.compile = lambda path: {}
+        flow = dict(steps=[dict(done=False)]*5, next=dict(workflow="gateway-release.yml", phase="apply"))
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(s,"A2",Path(tmp)),
+              patch.object(endpoints,"Services"), patch.object(s.window,"window",return_value=flow),
+              patch.object(s.recovery,"resume_modules",side_effect=s.recovery.GatewayWait),
+              patch.object(host,"next_job") as job):
+            state = Path(tmp)/"state"
+            state.mkdir()
+            (state/"gateway-head").touch()
+            (state/"module-onboarding.installed").touch()
+            with self.assertRaises(TimeoutError):
+                host.reconcile("moduli",None)
+            job.assert_called_once_with({}, flow=flow)
+            flow["next"]["phase"] = "return"
+            with self.assertRaises(TimeoutError):
+                host.reconcile("moduli",None)
+            job.assert_called_once()
+
     def test_interrupted_before_launcher(self):
         for last in ("moduli","lettori","apertura"):
             host = s.Host.__new__(s.Host)

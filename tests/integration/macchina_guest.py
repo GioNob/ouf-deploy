@@ -494,13 +494,12 @@ def check(small, restart, root, nonce, updating=False):
 POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
 CODE = "Codice [A-Z][A-Z0-9_]{2,59}(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}([.]py)?:[0-9]{1,5})?"
-# Same source: resource, HTTP status and field names of a refused Gateway write.
-CONTEXT = ("Contesto stage=[a-z-]{1,40} resource=[a-z_]{1,30}/[A-Za-z0-9._-]{1,120}( http=[0-9]{3})?"
-           r"( fields=[A-Za-z0-9_.$,\[\]-]{1,340})?")
 # From diagnostics.stop: names and lines of the distributed code, never values.
 if __name__ != "__main__":
     from scripts.a5.diagnostics import POINT as SOURCE_POINT, MESSAGES, UNIT, STOP_LINE
+    from scripts.a5.local_a2 import CONTEXT as SOURCE_CONTEXT
 # Eseguito via stdin, il guest riceve queste costanti dal motore prima del codice.
+CONTEXT = "Contesto "+SOURCE_CONTEXT
 POINT = "Punto "+SOURCE_POINT
 STOP_CAUSES = ("OutOfMemoryError", "Permission denied", "Connection refused", "SSLHandshakeException",
                "FlywayException", "PSQLException", "BeanCreationException", "FATAL", "ERROR", "corrupt")

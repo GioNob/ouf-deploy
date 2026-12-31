@@ -109,6 +109,90 @@ class FirstInstall(unittest.TestCase):
     def test_semantic_bad_archive_stays_closed_and_returns(self):
         self.first_install("semantic-bad-backup")
 
+    def test_native_install_resumes_under_applied_gateway(self):
+        self.first_install("resume")
+
+    def resume_native(self, p, rt, install):
+        import module_release
+        import module_operation
+        import mandate
+        import store
+        from test_gateway_release import Phases
+        from test_platform_restart import Engine
+        from tools.platform_restart import identity, profile
+        from tools.site_profile import recovery
+
+        root = Path(p["journal"])
+        state = root/"state"
+        state.mkdir()
+        gateway = Phases()
+        self.addCleanup(gateway.doCleanups)
+        gateway.setUp()
+        gateway.root = state
+        module, name = p["module"], p["container"]
+        cfg = dict(modules={module:p})
+        store.save(root/"profile.json", cfg)
+        req = dict(run="42", phase="plan", operation="module-install", module=module, commit="a"*40)
+        req["digest"] = mandate.intent(req)
+        store.begin_plan(state/"42")
+        # Use the same package instance as the native database/Engine bench.
+        with (install.public_output.scope(p), patch.object(module_release, "install_operation", install, create=True),
+              patch.object(install, "engine", return_value=rt)):
+            plan = module_operation.ModuleInstall(cfg, state, req).execute("a"*64)
+            store.consume_approval(state/"42", "apply", 1)
+            req.update(phase="apply", digest=plan["digest"])
+            result = module_operation.ModuleInstall(cfg, state, req).execute("b"*64)
+        self.assertEqual(result["status"], "READY")
+        db = store.read(root/("bootstrap-"+p["generation"]["bootstrapSha256"])/"receipt.json")
+        batch = dict(cfg, receipts={module:db}, instance=dict(dockerSocket=p["dockerSocket"]),
+                     recovery=dict(reserveMiB=1, services={module:dict(name=name, memoryBytes=512<<20)}))
+        doc = rt.inspect(result["receipt"]["cid"])
+        engine = Engine(dict(levels=[dict(containers=[dict(containerName=name)])], governedElsewhere=[]))
+        engine.rows[name].update(cid=doc["Id"], running=True, status="running", memory=512<<20)
+        engine.release_launch = rt.inspect
+        engine.install_frame = lambda cid: (cid, doc["Config"]["Labels"][install.LABEL],
+                                            doc["Mounts"], doc["NetworkSettings"]["Networks"])
+        engine.java_started = lambda *_: True
+        def docker(cfg):
+            engine.cfg = cfg
+            return engine
+        with (patch.object(recovery, "STATE", root/"platform"), patch.object(recovery, "Docker", docker),
+              patch.object(recovery.install, "filehash", return_value="a"*64),
+              patch.object(profile, "custody"), patch.object(profile, "private_dir"),
+              patch.object(identity, "custody"), patch.object(identity, "maintenance_lock"),
+              patch("os.sysconf", create=True, return_value=1<<20),
+              patch("tools.platform_restart.controller.application_ready", return_value=True)):
+            from tools.platform_restart.docker import GateHeld
+            from unittest.mock import Mock
+            request = gateway.plan()
+            gateway.admin.on_write = Mock(side_effect=[RuntimeError("lost reply"), None])
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_WRITE_FAILED_RESTORED"):
+                gateway.phase(request)
+            self.assertIsNone(store.read(state/"gateway-head"))
+            with self.assertRaises(recovery.GatewayWait):
+                recovery.resume_modules(batch, state, roles={module})
+            gateway.admin.on_write = lambda *_: None
+            successor = gateway.new_plan_request("72")
+            gateway.phase(dict(successor, phase="apply", digest=gateway.phase(successor)["digest"]))
+
+            def unavailable(*args):
+                raise GateHeld("PROCESS_UNAVAILABLE")
+            engine.gate_state = unavailable
+            with self.assertRaises(TimeoutError):
+                recovery.resume_modules(batch, state, roles={module})
+            for status in ("arming", "restarting", "armed"):
+                engine.gate_state = lambda *_: (("generation-0", 22), status)
+                with self.assertRaises(profile.Held if status == "armed" else TimeoutError):
+                    recovery.resume_modules(batch, state, roles={module})
+            engine.gate_state = lambda *_: (("generation-0", 22), "application")
+            recovery.resume_modules(batch, state, roles={module})
+            self.assertEqual(engine.changes, [])
+            (root/plan["digest"]/"signal.json").unlink()
+            with self.assertRaisesRegex(profile.Held, "RELEASE_JOURNAL_UNVERIFIED") as missing:
+                recovery.resume_modules(batch, state, roles={module})
+            self.assertEqual(missing.exception.missing, "signal.json")
+            self.assertRegex(missing.exception.refused, r"^FileNotFoundError identity.py:[0-9]+$")
+
     def first_install(self, cut, boundary=None):
         import test_module_install as first
         from tools.module_release import install_operation as install
@@ -144,8 +228,15 @@ class FirstInstall(unittest.TestCase):
                     self.assertIn("pg_restore", args)
                     return Mock(returncode=int(cut == "semantic-bad-backup"))
                 effects.enter_context(patch("subprocess.run", side_effect=backup))
+            if cut == "resume":
+                p["module"] = "onboarding"
+                p["gate"]["command"] = ["java", "-jar", "/app/app.jar"]
+                p["migration"]["flyway"].update(urlEnv="OUF_ONB_DB_URL", userEnv="OUF_ONB_DB_USER",
+                                                 passwordEnv="OUF_ONB_DB_PASSWORD")
+                p["generation"]["environment"] = dict(OUF_ONB_DB_URL="jdbc:postgresql://nextpg/fresh",
+                                                       OUF_ONB_DB_USER="writer")
             provision(p, facts)
-            if cut == "functions":
+            if cut in ("functions", "resume"):
                 p["readiness"]["functionsPath"] = "/actuator/health/functions"
             rt = first.Engine(p, previous.blob)
             pg = PG
@@ -159,13 +250,18 @@ class FirstInstall(unittest.TestCase):
                 facts["empty"] = False
                 if p["module"] == "semantic":
                     facts["extensions"].update(pgcrypto="public", pg_trgm="public")
-                else:
+                elif p["module"] == "udp":
                     facts["extensions"]["pgcrypto"] = "ouf_udp"
-                if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow", "functions"):
+                if not cut.endswith(".json") and ":" not in cut and cut not in ("transient", "slow", "functions", "resume"):
                     raise KeyboardInterrupt
 
             rt.signal = launch
             rt.cut = cut if cut in ("uncertain", "lost-create") else None
+            if cut == "resume":
+                p["resilience"] = dict(restart=True, memory=dict(limitBytes=512<<20, maxRamPercentage=70))
+                probe = rt.probe
+                rt.probe = lambda doc, path=None: probe(doc)
+                return self.resume_native(p, rt, install)
             if cut == "rw":
                 p["install"]["binds"] = first.setup_profile(p["journal"])["install"]["binds"]
                 with patch.object(install.frame_spec, "bind_facts", return_value=({}, {"ino": 42})):

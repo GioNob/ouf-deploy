@@ -97,6 +97,34 @@ def limits(spec):
 TRANSIENT = {"OPERATION_BUSY", "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT"}
 
 
+class GatewayWait(TimeoutError):
+    """Only the Gateway owner can complete the transition before module recovery."""
+
+
+def check_resume_plan(plan):
+    """Never send work to the Gateway while another check denies the plan."""
+    if not plan["reasons"]:
+        return
+    releases = {s["containerName"]:s.get("release", {}) for s in plan["steps"]}
+    wait = TimeoutError
+    for code, name, *_ in plan["reasons"]:
+        release = releases.get(name, {})
+        if code == "RELEASE_TRANSACTION_OPEN":
+            if release.get("residual") == "gateway-head":
+                wait = GatewayWait
+                continue
+            if release.get("residual") in ("generation", "arming", "restarting"):
+                continue
+        if code in TRANSIENT:
+            continue
+        error = profile.Held(code)
+        if code == "RELEASE_JOURNAL_UNVERIFIED":
+            error.refused = release.get("refused")
+            error.missing = release.get("missing")
+        raise error
+    raise wait
+
+
 def resume_modules(batch, state, *, roles):
     """Riaccende soltanto i moduli della fase già ammessi da A2."""
     from tools.platform_restart import controller, identity
@@ -133,8 +161,7 @@ def resume_modules(batch, state, *, roles):
         # Entrambi i lock sono già esclusivi. Non riaprirli passando da run().
         ctl.allow_start()
         plan = ctl.plan("start")
-        if plan["reasons"]:
-            raise profile.Held(plan["reasons"][0][0])
+        check_resume_plan(plan)
         report = dict(schema="ouf.platform-restart-receipt.v1", mode="apply", action="start",
                       startedAt=controller.stamp(), profileSha256=ctl.profile_hash, plan=plan,
                       planSha256=profile.sha(profile.canonical(plan)), recovery=True, events=[])

@@ -70,6 +70,9 @@ class ReleaseError(Held):
             "ready-pointer": "puntatore READY non aggiornato, verificare la pubblicazione A2",
             "cid": "CID diverso dalla generazione attesa, riconciliare il rilascio e la fotografia",
             "generation": "processo cambiato, verificare la generazione del modulo",
+            "gateway-head": "attendere il completamento del Gateway con A2",
+            "gateway-status": "verificare lo stato del Gateway con A2",
+            "restarting": "applicazione in ripartenza, attendere",
             "gate": "applicazione ferma al cancello, verificare la migrazione con A2",
             "stage.json": "GATED, completare la migrazione o il ritorno con A2",
             "receipt.json": "ricevuta assente o HELD, riconciliare il rilascio con A2",
@@ -137,6 +140,10 @@ def maintenance_lock(*, site=False):
 
 def read_head(path):
     head = read(path)
+    # GatewayRelease.finish_restoration publishes the parent, including JSON null
+    # when the first transition was compensated. It never authorizes a start.
+    if head is None and path.name == "gateway-head":
+        raise OpenTransaction(path.name)
     if head.get("status") == "PENDING" or head.get("state") == "PENDING":
         raise OpenTransaction(path.name, head.get("planSha256"), head.get("run"))
     return head
@@ -458,8 +465,8 @@ def current_generation(cfg):
         require(len(ids) == len(set(ids)), "GENERATION_IDENTITY")
         result["governedElsewhere"] = sorted(set(cfg["governedElsewhere"]) | parked.keys())
         return result
-    except (history.Held, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError):
-        raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
+    except (history.Held, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as error:
+        raise journal_error(error) from None
 
 
 def check_publication(profile, plan, terminal, state, module, cid, context):
@@ -524,7 +531,13 @@ def check_application(docker, row, gate, deadline, module, context, *, owned=Fal
     if not row["running"]:
         return
     step = dict(containerName=row["name"], observation=row)
-    generation, status = docker.gate_state(step, gate, deadline)
+    from .docker import GateHeld
+    try:
+        generation, status = docker.gate_state(step, gate, deadline)
+    except GateHeld as error:
+        if error.detail in ("PROCESS_UNAVAILABLE", "RUNNING_GENERATION_UNVERIFIED"):
+            raise OpenTransaction("generation") from None
+        raise
     if generation[0] != row["startedAt"] or "pid" in row and generation[1] != row["pid"]:
         raise OpenTransaction("generation").describe(module, context.get("planSha256"), row["name"])
     if status == "restarting" and module == "semantic" and context.get("recovering") and callable(owned):
@@ -534,8 +547,12 @@ def check_application(docker, row, gate, deadline, module, context, *, owned=Fal
         if HEX.fullmatch(stamp) and read(Path(docker.cfg["receipts"])/("restart-"+stamp+".json")) == dict(
                 cid=row["cid"], planSha256=stamp, startedAt=generation[0], pid=generation[1]):
             return
+    if status == "restarting":
+        raise OpenTransaction("restarting").describe(module, context.get("planSha256"), row["name"])
     if status in ("armed", "arming") and callable(owned):
         owned = owned(gate, generation)
+    if status == "arming" and not owned:
+        raise OpenTransaction("arming").describe(module, context.get("planSha256"), row["name"])
     if status != "application" and not (owned and status in ("armed", "arming")):
         raise OpenTransaction("gate").describe(module, context.get("planSha256"), row["name"])
 
@@ -552,6 +569,25 @@ def resolve(gate, name, row, docker, context, *, locked=False, resume=None):
         raise error.describe(owner, context.get("planSha256")) from None
 
 
+def journal_error(error, context=None):
+    """Keep only the innermost project frame and a safe leaf, never exception text."""
+    held = Held("RELEASE_JOURNAL_UNVERIFIED")
+    frame = error.__traceback__
+    root = Path(__file__).parent.parent
+    while frame:
+        source = Path(frame.tb_frame.f_code.co_filename)
+        if source.is_relative_to(root) and re.fullmatch(r"[a-z0-9_]{1,40}[.]py", source.name):
+            held.refused = f"{type(error).__name__} {source.name}:{frame.tb_lineno}"
+        frame = frame.tb_next
+    if isinstance(error, FileNotFoundError) and isinstance(error.filename, str):
+        leaf = Path(error.filename).name
+        if re.fullmatch(r"(?![a-f0-9]{12,})[a-z][a-z0-9_.-]{0,47}", leaf):
+            held.missing = leaf
+    if context is not None:
+        context.update(vars(held))
+    return held
+
+
 def resolve_locked(gate, name, row, docker, context, resume=None):
     identity = gate["identity"]
     root = Path(identity["executorRoot"])
@@ -561,7 +597,7 @@ def resolve_locked(gate, name, row, docker, context, resume=None):
         if "recovery" in docker.cfg:
             gateway = read_head(state / "gateway-head")
             if not gateway or gateway.get("status") != "APPLIED":
-                raise OpenTransaction("gateway-head")
+                raise OpenTransaction("gateway-status")
         module = identity["source"] in ("module-release", "module-install")
         installing = identity["source"] == "module-install"
         if module and not installing:
@@ -601,5 +637,5 @@ def resolve_locked(gate, name, row, docker, context, resume=None):
         check_application(docker, row, launch, time.monotonic() + 30, identity.get("module", "semantic"), context,
                           owned=resume)
         return launch
-    except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, RecursionError):
-        raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, RecursionError) as error:
+        raise journal_error(error, context) from None
