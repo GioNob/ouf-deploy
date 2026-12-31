@@ -383,7 +383,7 @@ def site_checks(root, targets=None):
                 lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module,
                            expected_image=(targets or {}).get(module, {}).get("image"))
             point = 29
-            lab.site_access.live(site, root, internet=False)
+            lab.site_access.live(site, root)
             from tools.cert_autorenew import runtime
             from tools.storage import generation
             from prova_iam import Lab

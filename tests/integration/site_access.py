@@ -85,7 +85,7 @@ def empty_catalogue(raw):
                     for key in ("dataset", "Dataset", "Distribution")), "Catalogo iniziale assente o non vuoto")
 
 
-def live(site, folder, *, successor=None, internet=True, initial=False):
+def live(site, folder, *, successor=None, initial=False):
     urls = access.origins(site)
     ca = folder / "ca.pem"
     require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
@@ -115,7 +115,7 @@ def live(site, folder, *, successor=None, internet=True, initial=False):
     # The Gateway checks the message shape before the identity. An empty POST only proves the first check.
     request(public+"/mcp", "POST", (401,), dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
         protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="prova", version="1"))))
-    request(public+site["access"]["openData"]["path"]+"/", "HEAD", (200,) if internet else (404,))
+    request(public+site["access"]["openData"]["path"]+"/", "HEAD")
     if initial:
         empty_catalogue(request(public+site["access"]["openData"]["path"]+"/catalogo.rdf"))
         from tools.privileged_executor.gateway_policy import CSV_ROUTES
