@@ -216,6 +216,24 @@ def gateway_retry(directory, req, review, index):
     prefix = "gateway." + phase
     pending = directory / (prefix + ".retry")
     record = directory / (prefix + ".review")
+    if "opening" in req and (phase == "plan" and record.is_file() or
+                             phase == "apply" and not record.exists() and (directory / "gateway.snapshot").is_file()):
+        # A cut between immutable publications need not leave a .retry.
+        applying = phase == "apply"
+        need(index == int(applying) and read(directory / "approvals") == (["apply"] if applying else [])
+             and not any(directory.glob("gateway.*.held")) and not (directory / "gateway.apply.review").exists()
+             and not any(directory.glob("gateway.apply.*.intent")), "GATEWAY_RETRY_DRIFT")
+        if applying:
+            plan = read(directory / "gateway.snapshot")
+            need(plan == read(directory / "gateway.plan") and plan["stage"] == "APERTO"
+                 and plan["scope"] == intent(req) and digest(plan) == req["digest"]
+                 and read(directory.parent / "gateway-head") == plan["parent"], "GATEWAY_RETRY_DRIFT")
+        else:
+            need(read(record) == dict(request=req, review=review)
+                 and not (directory / "gateway.snapshot").exists(), "GATEWAY_RETRY_DRIFT")
+        if pending.exists():
+            need(read(pending) == dict(status="RETRY", request=req, review=review), "GATEWAY_RETRY_DRIFT")
+        return True
     if phase in ("apply", "return") and record.is_file():
         head = directory.parent / "gateway-head"
         current = read(head) if head.is_file() else None
@@ -227,7 +245,8 @@ def gateway_retry(directory, req, review, index):
                            and not (directory / "gateway.apply.held").exists() and not result.exists())
             completed = (current is not None and current["status"] == "APPLIED" and current["run"] == req["run"]
                          and result.is_file() and read(result) == current)
-            resumable = ("returnBaseline" in snapshot and "beforeRaw" in snapshot
+            resumable = (("returnBaseline" in snapshot and "beforeRaw" in snapshot
+                          or "opening" in req and snapshot.get("stage") == "APERTO")
                          and digest(snapshot) == req["digest"] and (not_started or completed)
                          and not (directory / "gateway.apply.failure").exists())
         need(read(record) == dict(request=req, review=review)
@@ -306,6 +325,7 @@ def authorize(req, policy, get, state):
              or derived and installing and phase == "plan"
              and (state / req["windowRun"] / (req["module"] + ".run")).is_file()
              or gateway and derived and (state / req["windowRun"] / "gateway-AVVIO.run").is_file()
+             or gateway and "opening" in req and phase == "apply" and (directory / "gateway.snapshot").is_file()
              or gateway and (directory / f"gateway.{phase}.review").is_file()),
              "RUN_NOT_AUTHORIZED")
     need(str(run["id"]) == req["run"]

@@ -1890,3 +1890,9 @@ alle attese oltre soglia, alla saturazione e alle riprese distinte. Allineati gl
 Verifica locale con 232 test Python superati, 2 saltati e 15 test della pagina superati. Test Java aggiuntivo compilato.
 Restano la copia della domanda in MCP, la scelta sul singolo dubbio e la verifica su macchina con distinta aggiornata.
 Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.
+
+## 31 dicembre 2026 · Ripresa di APERTO, task 1305
+
+[Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
+A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
+Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.

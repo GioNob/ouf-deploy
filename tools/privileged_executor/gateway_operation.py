@@ -292,6 +292,7 @@ def private_gateway(root, cfg, head):
 
 
 def installed_semantic(root, cfg, head):
+    from pathlib import Path
     from d213 import gateway_descendant, previous_steps, verify_retirement
     from module_release import install_operation as install, public_output
     window = read(root / "d213-active")
@@ -323,8 +324,22 @@ def installed_semantic(root, cfg, head):
         rt = install.engine(profile)
         def checked():
             live = rt.inspect(result["cid"])
-            need(live["Id"] == result["cid"] and live["State"]["Running"]
-                 and install.snapshot(live) == result["frameSha256"], "WORKER_PROOF_DRIFT")
+            need(live["Id"] == result["cid"] and live["State"]["Running"], "WORKER_PROOF_DRIFT")
+            if install.snapshot(live) != result["frameSha256"]:
+                # The READY receipt describes the first process. A later one
+                # needs both the platform witness and the original CREATE frame.
+                stamp = digest(plan)
+                journal = Path(profile["journal"]) / stamp
+                need(tip["planSha256"] == result["planSha256"] == stamp
+                     and result == read(journal / "receipt.json") and (journal / "gate-run.json").is_file(),
+                     "WORKER_PROOF_DRIFT")
+                original = read(journal / "gate-run.json")
+                need(original["frameSha256"] == result["frameSha256"]
+                     and install.restarted(journal, live, install.park_proof(live), original, rt, profile["container"]),
+                     "WORKER_PROOF_DRIFT")
+                defaults = rt.image_defaults(result["imageId"])
+                request = install.approved_create(profile, journal, plan, defaults)
+                install.verify_frame(profile, live, request, defaults, plan["preconditions"]["networks"], result["cid"])
             return live
         confirm_available(profile, rt, checked)
     return plan
@@ -456,7 +471,7 @@ def ingress_selection(rows, side, values, port):
     return public_routes(resources, values[PUBLIC], values[INTERNAL], port)
 
 
-def publish_ingress(binding, routes, domain):
+def publish_ingress(binding, routes, domain, *, allowed=None):
     """Update the standalone file under the same directory lock as certificate renewal."""
     import fcntl
     import os
@@ -477,6 +492,8 @@ def publish_ingress(binding, routes, domain):
              and listener["snis"] == [domain], "GATEWAY_INGRESS_LISTENER")
         if doc["routes"] == routes:
             return
+        if allowed is not None:
+            need(doc["routes"] in allowed, WINDOW_DRIFT)
         doc["routes"] = routes
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
             tmp = Path(out.name)
@@ -786,7 +803,11 @@ class GatewayRelease:
             stamp = digest(raw[row["kind"]].get(row["id"]))
             stamps.append(stamp)
             attempt = RowAttempt(directory or self.path, "apply", snapshot, index, row, plan["beforeRaw"][index])
-            side = attempt.resolve(body, stamp)
+            try:
+                side = attempt.resolve(body, stamp)
+            except Held:
+                self.diagnose_raw(admin, row)
+                raise
             if not recovering:
                 target = "before" if restored or row["action"] in ("unchanged", "absent") else "after"
                 need(side == target and not attempt.pending, WINDOW_DRIFT)
@@ -838,6 +859,35 @@ class GatewayRelease:
              and original["onboarding"] == gateway_onboarding(self.root, self.cfg, recovery=True), WINDOW_DRIFT)
         return self.check_window_state(admin, chain[0], recovering=True, directory=self.root / current["run"])
 
+    def opening_snapshot(self, review, *, reviewed=True):
+        """Bind an interrupted opening to the approved plan, including its private parent."""
+        from store import bound
+        req = self.req
+        plan = read(self.path / "gateway.snapshot")
+        planned = dict(req, phase="plan", digest=intent(req))
+        need(req["phase"] == "apply" and req.get("opening") == "chatbot"
+             and read(self.path / "approvals") == ["apply"]
+             and read(self.path / "gateway.plan.review")["request"] == planned
+             and (not reviewed or read(self.path / "gateway.apply.review") == dict(request=req, review=review))
+             and not any(self.path.glob("gateway.*.held"))
+             and plan == read(self.path / "gateway.plan") and digest(plan) == req["digest"]
+             and plan["scope"] == planned["digest"] and plan["stage"] == "APERTO"
+             and plan["profile"] == digest(self.profile)
+             and plan["projectionSha256"] == self.projection["sha256"]
+             and plan.get("ingress") == self.projection.get("ingress"), "GATEWAY_RETRY_DRIFT")
+        bound(self.projection)
+        prior = private_gateway(self.root, self.cfg, plan["parent"])
+        need(same_gateway(prior["generation"], plan["generation"]), "GATEWAY_GENERATION_CHANGED")
+        return plan
+
+    def close_ingress(self, plan):
+        values = self.profile["values"]
+        binding = plan["ingress"]
+        before, after = (ingress_selection(plan["rows"], side, values, binding["port"])
+                         for side in ("before", "after"))
+        publish_ingress(binding, [], values[PUBLIC],
+                        allowed=(before, after, [r for r in before if r in after]))
+
     def resume_transition(self, review, current):
         req = self.req
         phase = req["phase"]
@@ -845,13 +895,14 @@ class GatewayRelease:
         need(read(self.path / (prefix + ".review")) == dict(request=req, review=review), "GATEWAY_RETRY_DRIFT")
         pending = dict(status="PENDING", phase=phase, run=req["run"])
         plan = read(self.path / "gateway.snapshot") if phase == "apply" else {}
-        if "windowRun" in req or "beforeRaw" in plan:
+        opening = "opening" in req
+        if opening or "windowRun" in req or "beforeRaw" in plan:
             need(plan == read(self.path / "gateway.plan") and digest(plan) == req["digest"]
                  and plan["profile"] == digest(self.profile) and plan["projectionSha256"] == self.projection["sha256"],
                  WINDOW_DRIFT)
             if "windowRun" in req:
                 need(plan["windowSnapshot"] == digest(self.check_window()), WINDOW_DRIFT)
-            if current == plan["parent"] and not any(self.path.glob("gateway.apply.*.intent")):
+            if not opening and current == plan["parent"] and not any(self.path.glob("gateway.apply.*.intent")):
                 with connect(self.profile) as (admin, identity):
                     need(same_gateway(plan["generation"], identity), WINDOW_DRIFT)
                     self.check_window_state(admin, plan, restored=True)
@@ -861,7 +912,11 @@ class GatewayRelease:
                 need(read(self.path / "gateway.apply.result") == current, WINDOW_DRIFT)
                 with connect(self.profile) as (admin, identity):
                     need(same_gateway(plan["generation"], identity), WINDOW_DRIFT)
-                    self.check_window_state(admin, plan)
+                    if opening:
+                        need(plan["opening"] == self.proof(plan["parent"]), "WORKER_PROOF_DRIFT")
+                        self.check_state(admin, plan["rows"], "after")
+                    else:
+                        self.check_window_state(admin, plan)
                 return dict(status="APPLIED", digest=current["digest"])
         need(current == pending, "GATEWAY_RETRY_DRIFT")
         with connect(self.profile) as (admin, identity):
@@ -898,7 +953,20 @@ class GatewayRelease:
         current = self.current()
         need("opening" not in req or self.projection, "D213_GATEWAY_REQUIRED")
         if self.projection:
-            if phase != "plan" and (self.path / f"gateway.{phase}.review").is_file():
+            if "opening" in req and phase == "apply":
+                # Until PENDING no effect is legal. Rebuild the complete approved
+                # plan against the live parent, exactly as on the first apply.
+                reviewed = (self.path / "gateway.apply.review").is_file()
+                if reviewed or (self.path / "gateway.snapshot").is_file():
+                    snapshot = self.opening_snapshot(review, reviewed=reviewed)
+                    if reviewed and current != snapshot["parent"]:
+                        return self.resume_transition(review, current)
+                    need(current == snapshot["parent"], "GATEWAY_RETRY_DRIFT")
+                need(not any(self.path.glob("gateway.apply.*.intent"))
+                     and not any(self.path.glob("gateway.apply.*.receipt"))
+                     and not any((self.path / ("gateway.apply." + k)).exists()
+                                 for k in ("result", "failure", "held")), "GATEWAY_RETRY_DRIFT")
+            elif phase != "plan" and (self.path / f"gateway.{phase}.review").is_file():
                 return self.resume_transition(review, current)
             if current and current["status"] == "PENDING":
                 need(current["phase"] == "apply" and phase in ("plan", "apply")
@@ -925,9 +993,10 @@ class GatewayRelease:
                 self.transition(admin, original, review, current, original["parent"])
             return {"status": "RETURNED", "digest": req["digest"]}
 
+        repeatable = "windowRun" in req or "opening" in req
         if phase == "plan":
             nonce = (read(self.path / "gateway.plan")["nonce"]
-                     if "windowRun" in req and (self.path / "gateway.plan").exists() else secrets.token_hex(32))
+                     if repeatable and (self.path / "gateway.plan").exists() else secrets.token_hex(32))
         else:
             approved = read(self.path / "gateway.plan.review")["request"]
             prepared = read(self.path / "gateway.plan")
@@ -1022,7 +1091,7 @@ class GatewayRelease:
             stamp = digest(plan)
             if phase == "plan":
                 for name, value in (("gateway.plan.review", dict(request=req, review=review)), ("gateway.plan", plan)):
-                    if photo and (self.path / name).exists():
+                    if repeatable and (self.path / name).exists():
                         need(read(self.path / name) == value, WINDOW_DRIFT)
                     else:
                         save(self.path / name, value)
@@ -1049,7 +1118,7 @@ class GatewayRelease:
                         if paths:
                             self.diagnose("approved-get", row, paths)
                 raise Held("GATEWAY_PLAN_DRIFT")
-            if "beforeRaw" in plan and (self.path / "gateway.snapshot").exists():
+            if ("beforeRaw" in plan or "opening" in req) and (self.path / "gateway.snapshot").exists():
                 need(read(self.path / "gateway.snapshot") == plan, WINDOW_DRIFT)
             else:
                 save(self.path / "gateway.snapshot", plan)
@@ -1076,6 +1145,24 @@ class GatewayRelease:
     def check_destinations(self, plan, identity, side):
         resources = [dict(kind=r["kind"], id=r["id"], body=r[side]) for r in plan["rows"] if r[side] is not None]
         check_upstreams(self.profile, self.semantic_profile, identity, resources, deferred=[])
+
+    def diagnose_raw(self, admin, row):
+        # A fresh pair can distinguish an Admin representation difference
+        # from a stale stamp. Never weaken the original denial on a probe error.
+        try:
+            listed = admin.list_resources(row["kind"]).get(row["id"])
+            fetched = admin.get_raw(row)
+            if digest(listed) != digest(fetched):
+                paths = []
+                if isinstance(listed, dict) and isinstance(fetched, dict):
+                    for key in ("id", "create_time", "update_time"):
+                        if (key in listed) != (key in fetched) or canonical(listed.get(key)) != canonical(fetched.get(key)):
+                            paths.append(key + ": changed")
+                if digest(body_of(listed)) != digest(body_of(fetched)):
+                    paths.append("$: changed")
+                self.diagnose("list-get", row, paths)
+        except Exception:
+            return
 
     def row_observation(self, admin, stage, row, raw):
         value = self.observe(stage, row, admin.get_raw if raw else admin.get)
@@ -1110,7 +1197,12 @@ class GatewayRelease:
         phase = req["phase"]
         prefix = "gateway." + phase
         if not resuming:
-            save(self.path / (prefix + ".review"), {"request": req, "review": review})
+            path = self.path / (prefix + ".review")
+            claim = dict(request=req, review=review)
+            if "opening" in req and path.exists():
+                need(read(path) == claim and self.current() == parent, "GATEWAY_RETRY_DRIFT")
+            else:
+                save(path, claim)
             save(self.head, {"status": "PENDING", "run": req["run"], "phase": phase}, replace=True)
         forward = phase == "apply"
         raw = forward and "beforeRaw" in plan
@@ -1140,7 +1232,12 @@ class GatewayRelease:
                 if self.strict:
                     attempt = RowAttempt(self.path, phase, snapshot, index, row,
                                          plan["beforeRaw"][index] if raw else None)
-                    side = attempt.resolve(live, stamp)
+                    try:
+                        side = attempt.resolve(live, stamp)
+                    except Held:
+                        if raw:
+                            self.diagnose_raw(admin, row)
+                        raise
                     attempt.close(side, stamp)
                     if side == new:
                         attempted.append((attempt, row, live))

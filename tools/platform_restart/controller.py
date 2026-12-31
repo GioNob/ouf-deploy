@@ -278,7 +278,7 @@ class Controller:
         if "recovery" in self.installed and "generation" in self.installed:
             self.cfg = identity.current_generation(self.installed)
 
-    def plan(self, action, *, recovering=None):
+    def plan(self, action, *, recovering=None, private_opening=None):
         self.refresh_generation()
         if action == "start" and "ontopia" in self.cfg.get("recovery", {}):
             # A restarting JVM still needs the exact D-229 witness in identity.
@@ -363,6 +363,9 @@ class Controller:
                             if action == "start" and op == "skip":
                                 def resume(launch, generation):
                                     return self.owns_start(step, launch, generation)
+                            if private_opening is not None and action == "start":
+                                # Ephemeral A5 admission, never part of a boot profile or gate witness.
+                                gate = dict(gate, privateOpening=private_opening)
                             gate = identity.resolve(gate, name, target, self.docker, context, locked=True, resume=resume)
                         except Held as error:
                             if isinstance(error, identity.OpenTransaction):

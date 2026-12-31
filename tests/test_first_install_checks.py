@@ -71,6 +71,43 @@ class FirstInstall(unittest.TestCase):
     def test_semantic_from_gateway(self):
         gateway_operation.installed_semantic(self.root, self.cfg, None)
 
+    def test_gateway_accepts_only_the_attested_semantic_restart(self):
+        cid = "1"*64
+        profile = self.cfg["modules"]["semantic"]
+        doc = self.docs[cid]
+        doc["Config"].update(Image=doc["Image"], Entrypoint=[doc["Path"]], Cmd=[])
+        doc["HostConfig"].update(RestartPolicy=dict(Name="no"), Mounts=[], GroupAdd=[], Tmpfs={})
+        request = dict(doc["Config"], HostConfig=doc["HostConfig"], NetworkingConfig=dict(EndpointsConfig={}))
+        plan = store.read(self.root/"1/plan")["plan"]
+        plan.update(preconditions=dict(networks={}))
+        stamp = mandate.digest(plan)
+        journal = self.root/stamp
+        journal.mkdir()
+        with public_output.scope(profile, key_path=self.cfg["fingerprintKeyFile"]):
+            public_output.use_plan(plan)
+            original = install.park_proof(doc)
+        store.save(journal/"gate-run.json", original)
+        receipt = dict(store.read(self.root/"1/apply.result"), planSha256=stamp, frameSha256=original["frameSha256"])
+        store.save(journal/"receipt.json", receipt)
+        store.save(self.root/"1/apply.result", receipt, replace=True)
+        store.save(self.root/"1/plan", dict(plan=plan), replace=True)
+        store.save(self.root/"module-semantic.installed", dict(run="1", phase="apply", planSha256=stamp), replace=True)
+        doc["State"].update(StartedAt="next", Pid=123)
+        self.rt.image_defaults.return_value = {}
+        self.enterContext(patch.object(install, "approved_create", return_value=request))
+        self.enterContext(patch.object(install, "RESTART_RECEIPTS", self.root))
+        self.enterContext(patch.object(install, "restart_custody"))
+        def verify():
+            return gateway_operation.installed_semantic(self.root, self.cfg, None)
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            verify()
+        store.save(self.root/("restart-"+stamp+".json"), dict(cid=cid, planSha256=stamp, startedAt="next", pid=123))
+        self.assertEqual(verify(), plan)
+        for change in (dict(Id="2"*64), dict(Image="other"), dict(Args=["other"]),
+                       dict(State=dict(doc["State"], Pid=124))):
+            with patch.dict(doc, change), self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+                verify()
+
     def test_child_unavailable_under_live_pid1(self):
         from module_release.generation import Retry
         self.rt.probe.side_effect = lambda doc: (503, b"")

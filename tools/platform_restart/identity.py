@@ -594,7 +594,12 @@ def resolve_locked(gate, name, row, docker, context, resume=None):
     state = root / "state"
     try:
         custody(state, stat.S_ISDIR)
-        if "recovery" in docker.cfg:
+        if "privateOpening" in gate:
+            require(identity["source"] == "module-install" and "generation" in docker.cfg
+                    and "recovery" in docker.cfg and RUN.fullmatch(gate["privateOpening"])
+                    and read(state / "gateway-head") == dict(status="PENDING", phase="apply",
+                                                             run=gate["privateOpening"]), "GATEWAY_RETRY_DRIFT")
+        elif "recovery" in docker.cfg:
             gateway = read_head(state / "gateway-head")
             if not gateway or gateway.get("status") != "APPLIED":
                 raise OpenTransaction("gateway-status")
