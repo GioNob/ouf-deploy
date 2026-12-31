@@ -44,13 +44,13 @@ class ExternalDiscovery(unittest.TestCase):
         for state in ("CURRENT","REVOKED","STALE"):
             self.assertEqual(authority[state],dict(identity,state=state))
         self.assertEqual(metadata.pop("evidenceHash"),digest(metadata))
-        proof = self.doc("owner-proof-proposal")
+        proof = self.doc("owner-proof-tenant")
         for key, result in (("query","verified"), ("completeQuery","complete")):
             self.assertEqual(digest(proof[key]), proof[result]["requestHash"])
         self.assertEqual(proof["verified"]["assessment"], self.doc("offers-v2")["assessmentResponse"])
         self.assertEqual(proof["query"]["evidenceHash"], self.doc("external-v2")["metadata"]["evidenceHash"])
-        for role, files in (("ONBOARDING", ("external-v2","offers-v2","owner-proof-proposal")),
-                            ("SEMANTIC", ("owner-proof-proposal",))):
+        for role, files in (("ONBOARDING", ("external-v2","offers-v2","owner-proof-tenant")),
+                            ("SEMANTIC", ("owner-proof-tenant",))):
             if source := os.getenv("OUF_"+role+"_SOURCE"):
                 for name in files:
                     self.assertEqual(self.doc(name), json.loads(

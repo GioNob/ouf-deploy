@@ -34,7 +34,7 @@ def check_jar(role, jar):
         found = [n for n in names if n.endswith("/"+name)]
         require(len(found)==1, error+" ("+name+")")
         return jar.read(found[0])
-    config = component("application.yml")
+    config = component("classes/application.yml")
     require(("${"+f.DISCOVERY_ENV[role]+":false}").encode() in config, error)
     if role == "onboarding":
         require(("${"+f.PROOF_ENV+":}").encode() in config, error)

@@ -269,7 +269,11 @@ class Readers(unittest.TestCase):
                 endpoints.inventory("onboarding", buf.getvalue(), {})
             with patch.dict(f.FEATURES, references=(False, *f.FEATURES["references"][1:])):
                 endpoints.inventory("onboarding", buf.getvalue(), {})
-                with self.assertRaisesRegex(ValueError, "MeaningMetadata"):
+                # The package check speaks first; without it the missing class must still be named.
+                with self.assertRaisesRegex(ValueError, "CSV_EXTERNAL_DISCOVERY_V2"):
+                    endpoints.inventory("onboarding", buf.getvalue(), {}, live=True)
+                with patch("tools.site_profile.catalogues.check_jar"), \
+                        self.assertRaisesRegex(ValueError, "MeaningMetadata"):
                     endpoints.inventory("onboarding", buf.getvalue(), {}, live=True)
 
     def test_missing_lot_reader(self):

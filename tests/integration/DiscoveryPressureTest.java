@@ -111,6 +111,11 @@ class DiscoveryPressureTest extends DiscoveryInstallation {
         """).param(id).update();
     db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
         .param(actor).update();
+    // A wait beyond the daily window suspends the catalog. Its next probe counts from the last failure.
+    db.sql("""
+        update ouf_sem.discovery_incident set first_seen_at=first_seen_at-interval '26 hours',
+          last_seen_at=last_seen_at-interval '26 hours' where incident_id=?
+        """).param(incident).update();
     var resumed=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
     resumed.meaningAuthority((scope,c)->{
       assertThat(c.origin()).isEqualTo(context.origin());
@@ -118,7 +123,7 @@ class DiscoveryPressureTest extends DiscoveryInstallation {
     });
     assertThat(resumed.executeOne()).isOne();
     assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED");
-    catalog.verifySearches(2);
+    catalog.verifySearches(3); // The outage, one health probe, then the real search.
     catalog.verifyFetches(VALID,1);
     assertThat(db.sql("""
         select count(*)=1 and bool_and(incident_id=? and state='RESOLVED' and resolved_at is not null)

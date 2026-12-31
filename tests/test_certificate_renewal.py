@@ -90,7 +90,9 @@ class Rotation(unittest.TestCase):
 
     def tick(self, now, request=None):
         self.now = now
-        manager.cycle(self.fixture.table, self.fixture.home, request, now=now)
+        # The certificate check reads the clock itself: both must live in the simulated time.
+        with patch.object(ca.time, "time", return_value=now):
+            manager.cycle(self.fixture.table, self.fixture.home, request, now=now)
         return json.loads(expiry.read(self.fixture.home/"giornale.json"))["items"]["ca"]
 
     def test_short_successor_in_ack(self):
