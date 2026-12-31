@@ -219,6 +219,9 @@ jobs:
           # Hosted images leave /opt open to everyone. A server does not, and A5 refuses it.
           sudo chown root:root /opt
           sudo chmod 0755 /opt
+          # The A2 installer checks every sudoers file. The hosted one has its own loose mode.
+          sudo find /etc/sudoers.d -type f -exec chmod 0440 {} +
+          sudo /usr/sbin/visudo -c
           sudo test ! -e /opt/ouf-rehearsal
           sudo cp -R --no-preserve=ownership "$GITHUB_WORKSPACE" /opt/ouf-rehearsal
           sudo chmod -R go-w /opt/ouf-rehearsal

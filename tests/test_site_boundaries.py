@@ -12,7 +12,7 @@ from tools.collaudo import prove_network, readers
 from tools.collaudo.report import BAD, OK, UNKNOWN, Report
 from tools.module_release import instance
 from tools.module_release.contract import Held
-from tools.site_profile import first_site, foundation
+from tools.site_profile import foundation
 
 SITE = dict(domain="api.invalid", access=dict(privateHost="private.invalid", privatePort=8443,
                                              exchangeHost="exchange.invalid"))
@@ -91,16 +91,22 @@ class Boundaries(unittest.TestCase):
         public = foundation.ingress_rows(SITE, rows)
         admin = Mock()
         admin.list_routes.return_value = {r["id"]: dict(r["body"], id=r["id"]) for r in rows}
-        profile = dict(dockerSocket="/fixture")
+        profile = dict(dockerSocket="/fixture", values={})
+        src.out, src.files = Path("fixture/live"), {"gateway.json": "a"*64}
+        current = dict(gateway=profile, d213Gateway=dict(sha256="a"*64))
         with patch.object(readers.runtime, "apisix_document", return_value=(None, dict(routes=public, ssls=[]), None)), \
-                patch.object(first_site, "gateway_admin", return_value=profile), \
+                patch.object(readers, "read", side_effect=lambda path: json.dumps(current).encode()), \
                 patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]/"tools/privileged_executor"), *sys.path]), \
                 patch("gateway_policy.valid_profile", return_value=True), \
+                patch("gateway_operation.chatbot_routes"), \
                 patch("gateway_admin.connect", return_value=nullcontext((admin, {}))):
             self.assertEqual(dict(src.routes(dict(resources=rows))), {r["id"]: r["body"] for r in rows})
             admin.list_routes.assert_called_once()
             public[0]["uri"] = "/*"
             with self.assertRaises(readers.Drift):
+                src.routes(dict(resources=rows))
+            current["d213Gateway"]["sha256"] = "b"*64
+            with self.assertRaisesRegex(readers.Drift, "profilo Gateway"):
                 src.routes(dict(resources=rows))
 
     def test_closed(self):
