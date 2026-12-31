@@ -29,6 +29,8 @@ class Fixture:
             return marker() if seed is None else "Ouf"+uuid5(UUID(seed),str(next(counter))).hex[:24]
 
         self.markers = m = {k: probe() for k in sorted(ALL - {"foglio"})}
+        # Digits in another format would keep the date column as text, by design.
+        m["cella"] = m["cella"].translate(str.maketrans("0123456789", "ghijklmnop"))
         self.name = "prova-" + (uuid4().hex if seed is None else uuid5(UUID(seed),"slug").hex)  # slug pubblico indipendente dal file
         self.filename = m["file"] + "." + fmt
         self.header = ["codice_lotto", "indirizzo", "comune", "data_inizio", "cap", m["intestazione"]]

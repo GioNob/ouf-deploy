@@ -927,8 +927,9 @@ class PathTest(unittest.TestCase):
     def test_a_moved_draft_is_read_again(self):
         step = dict(action="CALL_TOOL",reasonCode="ANALYSIS_CURSOR_EXPIRED",tool=pilot.READ,
                     arguments=dict(analysisId="a",view="TABLE_DRAFT"))
-        self.assertTrue(pilot.reopened_draft(pilot.WAIT,step,step))
-        for name, change in ((pilot.READ,{}),(pilot.WAIT,dict(reasonCode="ALTRO")),(pilot.WAIT,dict(tool=pilot.DECIDE)),
+        for name in (pilot.WAIT,pilot.READ):
+            self.assertTrue(pilot.reopened_draft(name,step,step))
+        for name, change in ((pilot.DECIDE,{}),(pilot.WAIT,dict(reasonCode="ALTRO")),(pilot.WAIT,dict(tool=pilot.DECIDE)),
                              (pilot.WAIT,dict(arguments=dict(analysisId="a",view="ROW_MODEL"))),
                              (pilot.WAIT,dict(arguments=dict(analysisId="a",view="TABLE_DRAFT",cursor="c")))):
             other = dict(step,**change)
@@ -1178,7 +1179,11 @@ class PathTest(unittest.TestCase):
         p = self.pilot()
         p.approved = p.noted = False
         p.asset = "asset"
-        p.unit = dict(unitRef="table:0")
+        p.unit = dict(profileId="p",profileVersion=1,unitRef="table:0",schemaHash="sha256:"+"a"*64)
+        private = dict(p.unit,schemaHash="sha256:"+"b"*64)
+        self.assertTrue(pilot.same_unit(private,p.unit))
+        for change in (dict(profileId="q"),dict(profileVersion=2),dict(unitRef="table:1"),dict(schemaHash="b"),dict(extra=1)):
+            self.assertFalse(pilot.same_unit(dict(private,**change),p.unit))
         p.batch = dict(ontopia=dict(catalogHash="catalog"))
         p.catalog = p.batch["ontopia"]
         columns, leaves = [], []
@@ -1192,7 +1197,7 @@ class PathTest(unittest.TestCase):
                                reader="DATE_DMY_V1",codelist=True,
                                dataAccessLabel="OPEN" if field in pilot.PUBLIC else "RESTRICTED"))
         source = dict(observed=dict(fileHash=p.sample.digest,rowCount=26),projection=dict(header=pilot.HEADER),
-                      unitProfileRef=p.unit)
+                      unitProfileRef=private)
         model = dict(plan=dict(roots=dict(record=pilot.ADDRESS),leaves=leaves),source=source,
                      catalog=dict(hash="catalog"),result=dict(status="PASS"))
         refs = [str(pilot.uuid4()) for _ in range(3)]

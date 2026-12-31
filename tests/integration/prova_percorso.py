@@ -368,8 +368,15 @@ def feedback(obs, omitted=OMIT):
 
 def reopened_draft(name, nxt, step):
     args = step["arguments"]
-    return (name == WAIT and nxt.get("action") == "CALL_TOOL" and nxt.get("reasonCode") == "ANALYSIS_CURSOR_EXPIRED"
+    return (name in (WAIT, READ) and nxt.get("action") == "CALL_TOOL" and nxt.get("reasonCode") == "ANALYSIS_CURSOR_EXPIRED"
             and step["tool"] == READ and args.get("view") == "TABLE_DRAFT" and set(args) == {"analysisId", "view"})
+
+
+def same_unit(card, chat):
+    """The chatbot gets its own schema fingerprint. The card keeps the private one."""
+    names = {"profileId", "profileVersion", "unitRef", "schemaHash"}
+    return (set(card) == set(chat) == names and all(card[k] == chat[k] for k in names-{"schemaHash"})
+            and all(re.fullmatch("sha256:[0-9a-f]{64}", unit["schemaHash"]) for unit in (card, chat)))
 
 
 def cited(args):
@@ -1042,7 +1049,7 @@ class Pilot:
                 and card["configuration_hash"] == progress["configurationHash"]
                 and card["lockVersion"] == progress["lockVersion"], "Sfida THS")
         require(card["reviewSnapshot"]["file"]["assetId"] == self.asset
-                and source["unitProfileRef"] == self.unit
+                and same_unit(source["unitProfileRef"], self.unit)
                 and source["observed"]["fileHash"] == self.sample.table_hash
                 and source["observed"]["rowCount"] == len(self.sample.rows)
                 and source["projection"]["header"] == self.sample.header, "Profilo CSV")
@@ -1363,7 +1370,7 @@ class Pilot:
             if result.get("isError") and step["tool"] == DECIDE:
                 require(step["arguments"] != args and nxt.get("alternatives"), "Ripetizione comando rifiutato")
             elif reopened_draft(name,nxt,step):
-                pass  # The draft moved during the wait. MCP asks to read it again from the start.
+                pass  # The draft moved during a read. MCP asks to read it again from the start.
             elif result.get("isError"):
                 require(body.get("retryable") and step["tool"] == WAIT, "Rifiuto MCP")
                 if name not in (WAIT, READ, SEARCH):

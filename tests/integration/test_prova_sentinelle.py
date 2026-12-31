@@ -108,6 +108,8 @@ class FinderTests(unittest.TestCase):
 
     def test_complete_run_and_missing_positive(self):
         sample = Fixture("csv")
+        self.assertRegex(sample.rows[0][3], r"\A[A-Za-z]{27}\Z")
+        self.assertEqual(sample.rows[0][3], sample.markers["cella"])
         audit = Audit("csv", sample.markers)
         for stage in STAGES:
             audit.stage = stage
