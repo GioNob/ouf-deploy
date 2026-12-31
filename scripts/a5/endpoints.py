@@ -13,7 +13,7 @@ from scripts.a5.machine import require
 from tools.cert_autorenew import runtime
 from tools.module_release.contract import digest, matches
 from tools.row_model_profiles import load
-from tools.site_profile import access, foundation as base
+from tools.site_profile import access, authorization_step, foundation as base
 from tools.platform_restart import profile
 
 
@@ -26,10 +26,12 @@ def ready(action, *, retry=(TimeoutError,)):
     while True:
         try:
             return action()
-        except retry:
-            if time.monotonic() >= deadline:
+        except retry as exc:
+            after = getattr(exc, "retry_after", None)
+            pause = 1 if after is None else authorization_step.delay(after, time.time())
+            if time.monotonic() + pause > deadline:
                 raise
-            time.sleep(1)
+            time.sleep(pause)
 
 
 def request(address, port, path, context=None, hostname=None, method="GET"):
@@ -41,10 +43,9 @@ def request(address, port, path, context=None, hostname=None, method="GET"):
                 channel.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{media}Content-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
                 with http.client.HTTPResponse(channel) as response:
                     response.begin()
-                    if response.status >= 500 or response.status in (408, 425, 429):
-                        raise TimeoutError
+                    authorization_step.http_result(response.status, response.getheader("Retry-After"))
                     return response.status, response.read(1 << 20)
-    except ssl.SSLCertVerificationError:
+    except (ssl.SSLCertVerificationError, TimeoutError):
         raise
     except (OSError, http.client.HTTPException):
         raise TimeoutError from None

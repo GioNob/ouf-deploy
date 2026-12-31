@@ -13,8 +13,8 @@ from tools.site_profile import access
 from tools.site_profile.authorization import ADMIN
 from . import gateway, samples
 from .readers import decode
-from .report import OK, UNKNOWN, expect
-from .wire import ADMITTED, REFUSED, UNCLEAR, entitled, outsider, twin
+from .report import Drift, OK, UNKNOWN, expect
+from .wire import ADMITTED, REFUSED, UNCLEAR, ResumeLater, entitled, outsider, twin
 
 PROTOCOL = "2026-07-28"
 READING = ("READ", "SEARCH")
@@ -55,8 +55,12 @@ def refusal(result):
     for row in rows:
         if row.get("authorizationPhase") == "MCP_PRE_ADMISSION":
             return 403, row
-    if any(row.get("retryable") is True for row in rows):
-        raise TimeoutError
+    for row in rows:
+        step = row.get("next")
+        if row.get("retryable") is True or isinstance(step, dict) and (
+                step.get("action") == "POLL" or
+                step.get("action") == "BLOCKED" and step.get("reasonCode") == "WAIT_BACKGROUND"):
+            raise ResumeLater
     if any("authorizationPhase" in row or row.get("code") == "INVALID_TOOL_ARGUMENTS" for row in rows):
         return None, {}
     return 200, {}
@@ -224,9 +228,18 @@ class Access:
         reply = self.patience(self.public.call, "POST", "/mcp", headers, json.dumps(body).encode())
         if reply.status != 200:
             return reply.status, {}
-        text = reply.body.decode()
-        document = json.loads("".join(s[5:] for s in text.splitlines() if s.startswith("data:")) or text)
-        return (200, document["result"]) if "result" in document else (None, {})
+        try:
+            text = reply.body.decode()
+            document = json.loads("".join(s[5:] for s in text.splitlines() if s.startswith("data:")) or text)
+        except ValueError:
+            raise Drift("risposta MCP non decodificabile") from None
+        expect(isinstance(document, dict) and document.get("jsonrpc") == "2.0"
+               and document.get("id") == body["id"] and ("result" in document) != ("error" in document),
+               "risposta JSON-RPC incompatibile con la richiesta MCP")
+        if "error" in document:
+            return None, {}
+        expect(isinstance(document["result"], dict), "risultato MCP non valido")
+        return 200, document["result"]
 
     def list_tools(self, token):
         rows, seen, args = [], set(), {}
@@ -240,29 +253,39 @@ class Access:
             seen.add(page["nextCursor"])
             args = dict(cursor=page["nextCursor"])
 
+    def tool_map(self):
+        """Only a refusal naming the required capability identifies a read."""
+        tools = {}
+        token = self.connector_token(NOBODY)
+        rows = self.list_tools(token)
+        if "nativeMode" in self.src.site.get("access", {}).get("control", {}):
+            self.report.compare(1, "strumenti pubblicati e pagine",
+                                sorted(row["name"] for row in rows) == sorted(self.src.document("strumenti.json")),
+                                "strumento assente, duplicato o senza censimento")
+        for row in rows:
+            given = samples.instance(row["inputSchema"]) if (
+                row.get("annotations", {}).get("readOnlyHint") is True) else None
+            if given is None:
+                continue
+            status, denial = self.patience(self.invoke, token, row["name"], given)
+            if denial.get("requiredCapability"):
+                tools.setdefault(denial["requiredCapability"], (row["name"], given))
+        self.report.coverage.update(strumentiMCP=len(rows), strumentiProvati=len(tools))
+        return tools
+
+    tools_pending = False
+
     def tool(self, cap):
-        """Read-only tools. The refusal to a user without roles names the capability that the tool requires."""
+        if self.tools_pending:
+            raise ResumeLater
         scopes = self.scopes("human", reading=True)
         if self.tools is None:
-            self.tools = {}
-            token = self.connector_token(NOBODY)
-            rows = self.list_tools(token)
-            if "nativeMode" in self.src.site.get("access", {}).get("control", {}):
-                self.report.compare(1, "strumenti pubblicati e pagine",
-                                    sorted(row["name"] for row in rows) == sorted(self.src.document("strumenti.json")),
-                                    "strumento assente, duplicato o senza censimento")
-            for row in rows:
-                given = samples.instance(row["inputSchema"]) if (
-                    row.get("annotations", {}).get("readOnlyHint") is True) else None
-                if given is None:
-                    continue
-                try:
-                    status, denial = self.patience(self.invoke, token, row["name"], given)
-                except TimeoutError:
-                    continue  # Left out of the map, so its capability stays unverified.
-                if denial.get("requiredCapability"):
-                    self.tools.setdefault(denial["requiredCapability"], (row["name"], given))
-            self.report.coverage.update(strumentiMCP=len(rows), strumentiProvati=len(self.tools))
+            try:
+                self.tools = self.tool_map()
+            except TimeoutError:
+                # The matrix iterates over capabilities. Resume the census on a new run.
+                self.tools_pending = True
+                raise
         if cap in self.tools:
             name, given = self.tools[cap]
             yield Probe("MCP", "human", scopes, lambda token: self.patience(self.invoke, token, name, given)[0])

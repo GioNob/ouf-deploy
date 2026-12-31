@@ -190,7 +190,7 @@ def pinned(path, expected):
     return None
 
 
-def describe(profile, member, *, fault=None):
+def describe(profile, member, *, fault=None, with_state=False):
     """Render only fixed labels and numeric dates, even if a record is damaged."""
     def date(seconds):
         return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
@@ -203,7 +203,8 @@ def describe(profile, member, *, fault=None):
     left = remaining(row, now)
     healthy = state == CURRENT and row["exp"] > now[0] and left >= -60
     reason = REASONS[row["reason"]] if state != CURRENT or healthy else "rinnovo in ritardo"
-    return healthy, f"{state} · {reason} dal {date(row['since'])} · prossimo tentativo {date(now[0]+left)}"
+    detail = f"{state} · {reason} dal {date(row['since'])} · prossimo tentativo {date(now[0]+left)}"
+    return (healthy, detail, state) if with_state else (healthy, detail)
 
 
 def reason(path):
@@ -213,27 +214,27 @@ def reason(path):
         return None
 
 
-def summaries(profile, name):
+def summaries(profile, name, *, with_state=False):
     """Report one shared refusal for the client and independent per-scope outcomes."""
     root = Path(profile["credential"]).parent.parent
     fault = root/"renewals"/name
     role = name[7:-5]
     if fault.exists():
-        yield role, *describe(profile, None, fault=fault)
+        yield role, *describe(profile, None, fault=fault, with_state=with_state)
         return
     members = sorted(profile["files"])
     for member in members:
         if reason(record(profile, member)) == "CLIENT":
-            yield role, *describe(profile, member)
+            yield role, *describe(profile, member, with_state=with_state)
             return
     for member in members:
         title = role+"/"+member
         if member == profile.get("keeper", {}).get("member"):
             title += " e chiave IAM"
         try:
-            yield title, *describe(profile, member)
+            yield title, *describe(profile, member, with_state=with_state)
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            yield title, False, "stato non disponibile"
+            yield (title, False, "stato non disponibile") + ((None,) if with_state else ())
 
 
 MIRROR_REASONS = {

@@ -1018,14 +1018,16 @@ class Phases(unittest.TestCase):
         self.enterContext(patch("module_operation.installed_worker", return_value="b"*64))
         reader = queue.Queue({}, "fixture")
         self.enterContext(patch("queue_inventory.Queue", return_value=reader))
-        live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED"]
+        # Semantic LiveCatalog.java:201-226, RowModelOutbox.java:134-139,210-212,259-263.
+        manifest = mandate.canonical(dict(publicationSetId="new", version="1", turtle="", valueMaps=[])).decode()
+        live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED", None, manifest]
         frame = dict(oid="42", generation=0, digest="a"*64)
         rows = []
         def query(sql, **kwargs):
             if "discovery_request" in sql:
                 return rows
             if "discovery_frame" in sql:
-                return [frame.copy()]
+                return [dict(frame, state="ACTIVE", quiet=True)]
             return [live]
         reader.query = query
         def observe():
@@ -1033,6 +1035,15 @@ class Phases(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
             observe()
         rows.append(["SUCCEEDED", "new", 1, 1, True, "f"*64, True])
+        for state in ("READY", "CLAIMED", "BLOCKED", "EXHAUSTED"):
+            live[3:5] = [state, "REJECTED_BY_RECIPIENT"]
+            with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+                observe()
+        for state in ("BLOCKED", "UNKNOWN", "BASELINE"):
+            live[3:5] = [state, "HELD_VETO"]
+            with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+                observe()
+        live[3:5] = ["ACKED", None]
         proof = observe()
         self.assertEqual(proof["maintenance"], "b"*64)
         with patch.dict(frame, generation=1):

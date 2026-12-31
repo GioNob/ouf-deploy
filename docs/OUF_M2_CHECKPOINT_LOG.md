@@ -1929,3 +1929,15 @@ con le immagini e le ricevute reali.
 [Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
 Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
 Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.
+
+## 31 dicembre 2026 - Task 1326, letture delle banche
+
+[Confronto con gli scrittori di sei moduli](OUF_LETTURE_BANCHE_1326.md) alle revisioni di prova generale e alle teste locali.
+Corretti lettori A5, collaudo, Semantic, OntoPiA e salute MCP. Suite offline con 639 prove superate e 17 saltate.
+Dopo la verifica delle condizioni di ripresa storiche, 126 superate e una saltata nella selezione mirata.
+Nessuna modifica sul sito. Restano PostgreSQL, aggiornamento della vista di salute MCP con il suo sigillo e collaudo reale.
+31 dicembre 2026 - Task 1327. [Confronto delle risposte dell’installatore](OUF_RISPOSTE_INSTALLATORE_1327.md).
+Corrette le attese HTTP, MCP e dei rinnovi, la verifica delle pubblicazioni, l’accesso IAM esterno,
+la classificazione degli errori Admin e la ripresa degli aggiornamenti automatici sul banco.
+303 prove superate e una saltata per permessi POSIX. Nessuna azione sui servizi.
+Resta il confronto fra impronte UDP per il task 1326.

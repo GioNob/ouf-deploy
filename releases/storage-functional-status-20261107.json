@@ -5,6 +5,23 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "installerReaders1326": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_LETTURE_BANCHE_1326.md",
+    "scope": "OFFLINE",
+    "modules": 6,
+    "relations": 122,
+    "combined": {
+      "passed": 639,
+      "skipped": 17
+    },
+    "recoveryRerun": {
+      "passed": 126,
+      "skipped": 1
+    },
+    "postgresVerified": false,
+    "siteChanged": false
+  },
   "releaseKit1315": {
     "dateLocal": "2026-12-31",
     "status": "OFFLINE_ONLY",

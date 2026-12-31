@@ -508,6 +508,61 @@ class Automatic(unittest.TestCase):
                     self.assertEqual(max(row.level for row in rows.values()),level)
                     self.assertEqual(rows["Disponibilità mcp"].level,level)
 
+    def test_published_draft_is_a_witness(self):
+        # UDP a7c2d48f OpenDataState.java:241-255,371-375. APPROVE non azzera draft.
+        import sqlite3
+        from contextlib import closing
+        batch = dict(instanceReceipt={}, receipts={k:dict(database=k) for k in ("onboarding","udp")})
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                ATTACH DATABASE ':memory:' AS ouf_udp;
+                CREATE TABLE ouf_udp.open_data(partition_id,status);
+                CREATE TABLE ouf_udp.open_data_edition(id,partition_id,name,state,draft,published_at);
+                CREATE TABLE ouf_udp.open_data_file(edition_id,format,obsolete);
+                INSERT INTO ouf_udp.open_data VALUES ('p','ACTIVE');
+                INSERT INTO ouf_udp.open_data_edition VALUES (1,'p','comuni','READY',true,NULL);
+                INSERT INTO ouf_udp.open_data_file VALUES (1,'csv',false);
+            """)
+            def read(peer, name, statement, key):
+                # SQLite richiede una proiezione esplicita nella EXISTS.
+                row = db.execute(statement.replace("SELECT FROM", "SELECT 1 FROM")).fetchone() if key == "slug" else None
+                return row[0].encode() if row else b""
+            with patch.object(campione, "sql", side_effect=read):
+                self.assertEqual(campione.choose(batch), {})
+                db.execute("UPDATE ouf_udp.open_data_edition SET state='PUBLISHED',published_at=CURRENT_TIMESTAMP")
+                self.assertEqual(campione.choose(batch), {"slug":"comuni"})
+                db.execute("UPDATE ouf_udp.open_data_file SET obsolete=true")
+                self.assertEqual(campione.choose(batch), {})
+
+    def test_categorized_udp_witness(self):
+        # UDP a7c2d48f, V40__identity_category_scope.sql:68-82. Senza lock V39
+        # la vista nasconde la riga di GovernedIdentityResolutionService.java:72.
+        import sqlite3
+        from contextlib import closing
+        obj = "00000000-0000-0000-0000-000000000001"
+        batch = dict(instanceReceipt={}, receipts={k:dict(database=k) for k in ("onboarding","udp")})
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                ATTACH DATABASE ':memory:' AS ouf_udp;
+                CREATE TABLE ouf_udp.urban_object_record(urban_object_id,category_iri,status,current_revision_id,updated_at);
+                CREATE VIEW ouf_udp.urban_object AS SELECT * FROM urban_object_record WHERE category_iri IS NULL;
+            """)
+            db.execute("INSERT INTO ouf_udp.urban_object_record VALUES (?,?, 'ACTIVE', ?, CURRENT_TIMESTAMP)",
+                       (obj, "urn:demo:category", obj))
+            def read(peer, name, statement, key):
+                if key == "object":
+                    row = db.execute(statement).fetchone()
+                    return row[0].encode() if row else b""
+                if key == obj:
+                    self.assertIn("ouf_udp.urban_object_record o", statement)
+                    self.assertIn("r.revision_id=o.current_revision_id", statement)
+                    return b"a"*64
+                return b""
+            with patch.object(campione, "sql", side_effect=read):
+                sample = campione.choose(batch)
+                self.assertEqual(sample, {"object":obj})
+                campione.rows(batch, sample)
+
     def test_sample_selection_partial_and_sql_failure(self):
         batch = dict(instanceReceipt={}, receipts=dict.fromkeys(("onboarding","udp"),dict(database="demo")))
         asset = b"00000000-0000-0000-0000-000000000001"

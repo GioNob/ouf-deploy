@@ -16,6 +16,96 @@ from tools.site_profile import access
 from tools.storage.generation import policy
 
 
+class ApplicationReadback(unittest.TestCase):
+    def test_owner_recovery(self):
+        # RowCsvExecution.java:296,882-885,898-904, LotPromotion.java:197-215,250-255,
+        # LotRetry.java:27-41, LotPlace.java:8-11. Exercise the predicates in memory.
+        from tools.platform_restart.profile import Held
+        import sqlite3
+        from contextlib import closing
+        from scripts.a5 import campione
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                ATTACH DATABASE ':memory:' AS ouf_onboarding;
+                CREATE TABLE ouf_onboarding.csv_execution(practice_id,publication_id,phase,incident,
+                   visible_head,facts,proofs,lease_until);
+                CREATE TABLE ouf_onboarding.row_mapping_bundle(publication_id);
+                INSERT INTO ouf_onboarding.csv_execution VALUES ('p','b','INSTALLING','BUDGET',NULL,'{}','{}',NULL);
+                ATTACH DATABASE ':memory:' AS ouf_udp;
+                CREATE TABLE ouf_udp.lot_candidate(id,bundle_ref,partition_id,receipt,outcome,state,reason,lot,refused_hash);
+                INSERT INTO ouf_udp.lot_candidate VALUES ('c','b','p',NULL,NULL,'HELD','EXHAUSTED',
+                    '{"lotId":"p","sequenceNo":1}',NULL);
+                CREATE TABLE ouf_udp.lot_generation(candidate_id,seq,visible_hash);
+                CREATE TABLE ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,enabled,revoked);
+                INSERT INTO ouf_udp.lot_profile VALUES ('b','city','s',true,false);
+                CREATE TABLE ouf_udp.lot_conflict(candidate_id);
+                CREATE TABLE ouf_udp.lot_control(kind,tenant_id,source_id,bundle_ref);
+                CREATE TABLE ouf_udp.lot_authority_event(denied,tenant_id,source_id,bundle_ref);
+                CREATE TABLE ouf_udp.lot_authority_fault(cause,tenant_id,source_id,bundle_ref);
+                CREATE TABLE ouf_udp.lot_stream_fault(tenant_id,source_id);
+                CREATE TABLE ouf_udp.lot_human_approval(decision_ref,handoff_id);
+                CREATE TABLE ouf_udp.governance_audit(audit_id,action,outcome);
+                CREATE TABLE ouf_udp.lot_delivery(candidate_id,handoff_id);
+            """)
+            def verify(module, expected):
+                sql = campione.PRACTICE if module == "onboarding" else campione.PROMOTED
+                sql = (sql.replace("::text","").replace("::bigint","").replace("::jsonb","")
+                       .replace("facts#>>'{scope,bundleRef}'","NULL")
+                       .replace("json_build_", "json_").replace("clock_timestamp()", "CURRENT_TIMESTAMP"))
+                row, = db.execute(sql, {"sample":"p"}).fetchone()
+                item = json.loads(row)
+                if "resume" in item:  # SQLite represents SQL booleans as integers.
+                    item["resume"] = bool(item["resume"])
+                with self.assertRaises(expected):
+                    campione.witness(module, item)
+            for reason in ("BUDGET", "INTERVENTION", "VETO", "EXPIRED"):
+                db.execute("UPDATE ouf_onboarding.csv_execution SET incident=?", (reason,))
+                verify("onboarding", TimeoutError)
+            # A lease defers maintain() until expiry, without changing the technical incident.
+            db.execute("UPDATE ouf_onboarding.csv_execution SET lease_until='2099-12-31'")
+            verify("onboarding", TimeoutError)
+            db.execute("UPDATE ouf_onboarding.csv_execution SET proofs=NULL")
+            verify("onboarding", Held)
+            db.execute("INSERT INTO ouf_onboarding.row_mapping_bundle VALUES ('b')")
+            for reason in ("VETO", "VETO_CONFIRMED", "REVOKED", "CONSENT_EXPIRED"):
+                db.execute("UPDATE ouf_onboarding.csv_execution SET incident=?", (reason,))
+                verify("onboarding", Held)
+            verify("udp", TimeoutError)
+            for sql in ("UPDATE ouf_udp.lot_profile SET revoked=true",
+                        "UPDATE ouf_udp.lot_candidate SET refused_hash='refused'",
+                        "UPDATE ouf_udp.lot_candidate SET reason='UDP_LOT_DATA_REJECTED'",
+                        "INSERT INTO ouf_udp.lot_conflict VALUES ('c')",
+                        """INSERT INTO ouf_udp.lot_candidate VALUES ('d','b','p',NULL,NULL,'WAITING',NULL,
+                           '{"lotId":"q","sequenceNo":1}',NULL)"""):
+                db.execute("SAVEPOINT change")
+                db.execute(sql)
+                verify("udp", Held)
+                db.execute("ROLLBACK TO change")
+            db.execute("INSERT INTO ouf_udp.lot_human_approval VALUES ('d','h')")
+            db.execute("INSERT INTO ouf_udp.lot_delivery VALUES ('c','h')")
+            db.execute("INSERT INTO ouf_udp.governance_audit VALUES ('d','TERMINAL_DISCARD','APPROVED')")
+            verify("udp", Held)
+
+    def test_wait_and_refusal(self):
+        # RowCsvFlow.java:8-16 e V47__deferred_visibility.sql:33-49.
+        from tools.collaudo.report import Drift
+        practice = "00000000-0000-4000-8000-000000000001"
+        batch = dict(receipts=dict.fromkeys(("onboarding","udp"),dict(databaseOid=42)))
+        visible = [practice,"hash","bundle","1"]
+        promoted = ["hash","bundle","1","sha256:"+"a"*64]
+        src = Mock(batch=batch)
+        for rows, error in (([[{"state":"PROMOTING"}]], TimeoutError),
+                            ([[{"state":"BLOCKED"}]], Drift),
+                            ([[visible],[{"state":"READY"}]], TimeoutError),
+                            ([[visible],[{"state":"HELD"}]], Drift),
+                            ([[visible],[{"state":"INVALID"}]], Drift)):
+            src.sql.side_effect = rows
+            with self.subTest(rows=rows), self.assertRaises(error):
+                readers.Installed.application(src, practice)
+        src.sql.side_effect = [[visible],[promoted],[visible]]
+        self.assertEqual(readers.Installed.application(src, practice)["visibleHash"], promoted[3])
+
+
 class Site:
     bench = False
 

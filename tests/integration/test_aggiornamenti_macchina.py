@@ -225,19 +225,38 @@ class Release(Installed):
         self.assertNotEqual(frame.snapshot(doc), expected)
 
     def test_transient_flyway_read_reuses_gated_process(self):
+        # tools/privileged_executor/module_operation.py:738-741 scrive RETRY con
+        # automatic e digest. Il lettore deve ricevere anche la prima risposta.
         dispatch = lab.dispatch
+        pending = {}
         def call(cfg, req, *args, **kw):
-            if req["phase"] in ("apply", "migrate"):
+            phase = req["phase"]
+            if phase in ("apply", "migrate") and phase not in pending:
+                pending[phase] = dict(req)
                 with patch.object(flyway, "checkpoint", side_effect=contract.Held("FLYWAY_READ_FAILED")):
                     retry = dispatch(cfg, req)
                 self.assertEqual((retry["status"], retry["automatic"]), ("RETRY", True))
                 self.assertNotIn("signal:2", self.rt.events)
+                return retry
+            if phase in pending:
+                self.assertEqual(req, pending[phase])
             return dispatch(cfg, req, *args, **kw)
-        with patch.object(lab, "dispatch", side_effect=call):
+        with patch.object(lab, "dispatch", side_effect=call), patch("time.sleep") as pause:
             tip = lab.release(self.cfg, self.module)
+        self.assertEqual([c.args for c in pause.call_args_list], [(15,), (15,)])
         self.assertEqual(self.rt.events.count("create"), 1)
         self.assertEqual(self.rt.events.count("signal:2"), 1)
         self.assertEqual(store.read(self.state/tip["run"]/"approvals"), ["apply","migrate"])
+
+    def test_automatic_retry_requires_matching_plan(self):
+        # tools/privileged_executor/module_operation.py:678-681, plan.retry
+        def changed(cfg, req):
+            return dict(status="RETRY", digest="altro", automatic=True, reason="WORKER_PENDING")
+        with patch.object(lab, "dispatch", side_effect=changed) as send, patch("time.sleep") as pause:
+            with self.assertRaisesRegex(ValueError, "RETRY"):
+                lab.release(self.cfg, self.module)
+        self.assertEqual(send.call_count, 1)
+        pause.assert_not_called()
 
     def test_pending_refused_before_launch(self):
         self.db.pop()

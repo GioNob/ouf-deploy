@@ -519,8 +519,11 @@ class Delivery(unittest.TestCase):
                         initialManifest=self.policy["manifestSha256"], baseEpoch=3, returning=True)
         proof = check.reconcile(row, "tenant", delivery, successor=previous)
         self.assertEqual(proof["publishedFrame"], 2)
-        row["live"]["state"] = "BLOCKED"
+        row["live"].update(state="BLOCKED", last_error="REJECTED_BY_RECIPIENT")
         with self.assertRaises(TimeoutError):
+            check.reconcile(row, "tenant", delivery, successor=previous)
+        row["live"]["last_error"] = "HELD_VETO"
+        with self.assertRaisesRegex(ValueError, "Outbox"):
             check.reconcile(row, "tenant", delivery, successor=previous)
         row["live"]["state"] = "BASELINE"
         with self.assertRaises(ValueError):
@@ -529,16 +532,84 @@ class Delivery(unittest.TestCase):
     def test_catalogue_keeps_local_maps_and_their_revision(self):
         row = self.observation()
         delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
-        definition = dict(targetVocabulary="urn:demo:scheme")
+        definition = dict(targetVocabulary="urn:demo:scheme@02345678-0000-4000-8000-000000000003",
+                              entries=[dict(code="01", concept="urn:demo:one")])
         row["maps"] = [["urn:demo:map", "rev", definition]]
         catalog = json.loads(row["live"]["manifest"])
         catalog["valueMaps"].append(dict(valueMapRef="urn:demo:map@new", revisionId="rev",
-            targetVocabulary="urn:demo:scheme", definition=definition,
+            targetVocabulary=definition["targetVocabulary"], definition=definition,
             definitionSha256=ontopia.hash_json(definition)[7:]))
         row["live"].update(manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
         self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
         row["maps"][0][1] = "changed"
         with self.assertRaises(ValueError):
+            check.reconcile(row, "tenant", delivery)
+
+    def test_outbox_and_index_resume(self):
+        # Semantic RowModelOutbox.java:201-228,258-263 (9bd3b15a), V39:9.
+        # claim() riprende anche EXHAUSTED storico. Solo BLOCKED + HELD_ ferma il claim.
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        row = self.observation()
+        for state, reason in (("BLOCKED", "REJECTED_BY_RECIPIENT"), ("BLOCKED", None),
+                              ("EXHAUSTED", None), ("CLAIMED", "REJECTED_BY_RECIPIENT")):
+            with self.subTest(state=state, reason=reason), self.assertRaises(TimeoutError):
+                check.reconcile(dict(row, live=dict(row["live"], state=state, last_error=reason)),
+                                "tenant", delivery)
+        # CodelistV2Worker.java:70-89. BLOCKED corrente è riacquisibile, PROFILE_CHANGED non è corrente.
+        with self.assertRaises(TimeoutError):
+            check.reconcile(dict(row, run=["run","sha256:gen","BLOCKED",True,False]), "tenant", delivery)
+        self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
+        self.assertIn("o.last_error", check.HEAD)
+        for state in ("BLOCKED", "UNKNOWN"):
+            with self.assertRaisesRegex(ValueError, "Outbox"):
+                check.reconcile(dict(row, live=dict(row["live"], state=state, last_error="HELD_VETO")),
+                                "tenant", delivery)
+
+    def test_intervals_like_semantic(self):
+        # OntopiaValuesV2.java:170-175 conserva il lessico. CodelistV2Contract.java:49-75
+        # ignora intervalli vuoti, scarta l'intera voce se anche una sola data è invalida.
+        from datetime import date
+        old = {"from":None,"until":"2000-01-01"}
+        active = {"from":"2000-01-01","until":None}
+        rows = [["compact",[dict(old, until="20000101")]],
+                ["week",[dict(old, until="1999-W52-6")]],
+                ["invalid",[old,dict(old,until="INVALID")]],
+                ["multiple",[active,old]],
+                ["old",[dict(old, **{"from":old["until"]}),old]], ["active",[active]]]
+        proof = check.samples(rows, date(2000,1,1))
+        self.assertEqual(proof, dict(historical=dict(iri="old",interval=old),
+                                     current=dict(iri="active",interval=active)))
+
+    def test_frame_in_transition(self):
+        # DiscoveryFrame.java:138-150, V33__discovery_frame.sql:234-241.
+        row = self.observation()
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        for state in ("DRAINING", "DRAINED"):
+            with self.assertRaises(TimeoutError):
+                check.reconcile(dict(row, frame=["frame",0,state,False]), "tenant", delivery)
+        for frame in (["other",0,"DRAINING",False], ["frame",0,"DRAIN_FAILED",False]):
+            with self.assertRaisesRegex(ValueError, "Frame"):
+                check.reconcile(dict(row, frame=frame), "tenant", delivery)
+        self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
+
+    def test_live_catalog_java_order(self):
+        # LiveCatalog.java:159-174, RowModelJson.java:196-215. PostgreSQL C ordina i byte UTF-8.
+        row = self.observation()
+        catalog = json.loads(row["live"]["manifest"])
+        row["maps"] = []
+        for iri in ("urn:demo:\uf900", "urn:demo:\U00010000"):
+            definition = dict(targetVocabulary="urn:demo:scheme@02345678-0000-4000-8000-000000000003",
+                              entries=[dict(code="01", concept="urn:demo:one")])
+            row["maps"].append([iri, "rev", definition])
+            catalog["valueMaps"].insert(0, dict(valueMapRef=iri+"@new", revisionId="rev",
+                targetVocabulary=definition["targetVocabulary"], definition=definition,
+                definitionSha256=ontopia.hash_json(definition)[7:]))
+        row["live"].update(manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback")
+        self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
+        catalog["valueMaps"].reverse()
+        row["live"].update(manifest=json.dumps(catalog), catalog_hash=ontopia.hash_json(catalog))
+        with self.assertRaisesRegex(ValueError, "Catalogo"):
             check.reconcile(row, "tenant", delivery)
 
     def test_resume_and_failures(self):
@@ -549,8 +620,7 @@ class Delivery(unittest.TestCase):
         for field in ("frame", "release", "live", "run"):
             with self.subTest(field=field), self.assertRaises(TimeoutError):
                 check.reconcile(dict(row, **{field:None}), "tenant", delivery)
-        for state, error in (("READY", TimeoutError), ("CLAIMED", TimeoutError), ("EXHAUSTED", ValueError),
-                             ("BLOCKED", ValueError)):
+        for state, error in (("READY", TimeoutError), ("CLAIMED", TimeoutError), ("UNKNOWN", ValueError)):
             with self.subTest(state=state), self.assertRaises(error):
                 check.reconcile(dict(row, live=dict(row["live"], state=state)), "tenant", delivery)
         with patch.object(check, "query", side_effect=[row,TimeoutError(),row,row]):
@@ -577,6 +647,11 @@ class Delivery(unittest.TestCase):
                     check.query("reader", receipt, check.HEAD)
                 self.assertIn(b"repeatable read read only", call.call_args.kwargs["input"])
                 self.assertIn("sslmode=verify-full", " ".join(call.call_args.args[0]))
+
+    def test_local_codes_are_not_index_publications(self):
+        # UDP LotCompatibility.java:169-172,801-803. Ingestion CodelistIndexCache.java:185-194.
+        # Una foglia codelist con sentinels e valueMapRef non ha rule.
+        self.assertIn("leaf->'codelist' ? 'rule'", check.UDP)
 
     def test_contract(self):
         # Extracts from Onboarding a55c7f25 contracts/:

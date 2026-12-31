@@ -79,12 +79,13 @@ def choose(batch):
             WHERE status IN ('STAGED','PROFILED') AND size_bytes BETWEEN 1 AND 52428800
             AND staging_ref LIKE 'object://managed-files/%'
             ORDER BY created_at DESC, asset_id"""),
-        "object": ("udp", """SELECT urban_object_id FROM ouf_udp.urban_object
+        "object": ("udp", """SELECT urban_object_id FROM ouf_udp.urban_object_record
             WHERE status='ACTIVE' AND current_revision_id IS NOT NULL
             ORDER BY updated_at DESC, urban_object_id"""),
         "slug": ("udp", """SELECT e.name FROM ouf_udp.open_data_edition e
             JOIN ouf_udp.open_data d USING (partition_id)
-            WHERE d.status='ACTIVE' AND e.state='PUBLISHED' AND NOT e.draft
+            -- APPROVE publishes the reviewed edition without clearing its draft flag.
+            WHERE d.status='ACTIVE' AND e.state='PUBLISHED' AND e.published_at IS NOT NULL
             AND EXISTS (SELECT FROM ouf_udp.open_data_file f WHERE f.edition_id=e.id
                         AND f.format='csv' AND NOT f.obsolete)
             ORDER BY e.published_at DESC, e.id"""),
@@ -98,16 +99,69 @@ def choose(batch):
     return sample
 
 
+# RowCsvExecution.maintain can clear these legacy incidents without a new approval.
 PRACTICE = """
-        SELECT json_build_array(visible_head::jsonb->>'lotId', visible_head::jsonb->>'outcomeHash',
-                                facts::jsonb#>>'{scope,bundleRef}', visible_head::jsonb->>'sequenceNo')
-        FROM ouf_onboarding.csv_execution
-        WHERE practice_id::text=:sample AND phase='VISIBLE' AND incident IS NULL"""
+        SELECT CASE WHEN incident IS NOT NULL THEN json_build_object('state','INCIDENT','resume',
+                       phase NOT IN ('VISIBLE','BLOCKED') AND (
+                         incident IN ('BUDGET','INTERVENTION')
+                         OR (incident='VETO' AND NOT EXISTS (
+                            SELECT 1 FROM ouf_onboarding.row_mapping_bundle b WHERE b.publication_id=x.publication_id))
+                         OR (incident='EXPIRED' AND facts IS NOT NULL AND proofs IS NOT NULL
+                            -- An active lease only delays the owner's recovery.
+                            AND phase IN ('PUBLISHED','INSTALLING','INSTALLED','EXECUTING','PROMOTING'))))
+                    WHEN phase<>'VISIBLE' THEN json_build_object('state',phase)
+                    ELSE json_build_array(visible_head::jsonb->>'lotId', visible_head::jsonb->>'outcomeHash',
+                                facts::jsonb#>>'{scope,bundleRef}', visible_head::jsonb->>'sequenceNo') END
+        FROM ouf_onboarding.csv_execution x WHERE practice_id::text=:sample"""
+# LotPromotion.resume, LotRetry.RESUMABLE and LotPlace.TAKEN. A stopped lot
+# can be rechecked only if the original place, authority and decision still hold.
 PROMOTED = """
-        SELECT json_build_array(c.outcome->>'outcomeHash', c.bundle_ref, g.seq::text, g.visible_hash)
-        FROM ouf_udp.lot_candidate c JOIN ouf_udp.lot_generation g ON c.id=g.candidate_id
-        WHERE c.state='PROMOTED' AND c.receipt IS NOT NULL AND c.outcome->>'status'='COMPLETE'
-        AND c.lot->>'lotId'=:sample"""
+        SELECT CASE WHEN c.state='PROMOTED' AND c.receipt IS NOT NULL AND c.outcome->>'status'='COMPLETE'
+                    THEN json_build_array(c.outcome->>'outcomeHash', c.bundle_ref, g.seq::text, g.visible_hash)
+                    WHEN c.state='HELD' THEN json_build_object('state',c.state,'resume',
+                      c.refused_hash IS NULL AND c.reason IN (
+                        'EXHAUSTED','INVALID','UDP_LOT_PROOF_FAILED','UDP_PUBLICATION_ACCESS_DENIED',
+                        'UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE','UDP_PUBLICATION_HTTP_PERMANENT',
+                        'UDP_PUBLICATION_REFERENCE_NOT_FOUND','UDP_PUBLICATION_RESPONSE_INVALID',
+                        'UDP_PUBLICATION_RETRY_AFTER_INVALID')
+                      AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_conflict f WHERE f.candidate_id=c.id)
+                      AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_candidate other
+                        WHERE other.partition_id=c.partition_id AND other.state<>'HELD'
+                        AND (other.lot->>'sequenceNo')::bigint=(c.lot->>'sequenceNo')::bigint)
+                      AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_human_approval u
+                        JOIN ouf_udp.governance_audit a ON a.audit_id=u.decision_ref
+                        JOIN ouf_udp.lot_delivery x ON x.candidate_id=c.id AND x.handoff_id=u.handoff_id
+                        WHERE a.action='TERMINAL_DISCARD' AND a.outcome='APPROVED')
+                      AND EXISTS (SELECT 1 FROM ouf_udp.lot_profile p
+                        WHERE p.bundle_ref=c.bundle_ref AND p.enabled AND NOT p.revoked
+                        AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_control w WHERE w.kind='withdrawal'
+                          AND w.tenant_id=p.tenant_id AND w.source_id=p.source_id AND w.bundle_ref=p.bundle_ref)
+                        AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_authority_event w WHERE w.denied
+                          AND w.tenant_id=p.tenant_id AND w.source_id=p.source_id AND w.bundle_ref=p.bundle_ref)
+                        AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_authority_fault f WHERE f.cause='CONFLICT'
+                          AND f.tenant_id=p.tenant_id AND f.source_id=p.source_id AND f.bundle_ref=p.bundle_ref)
+                        AND NOT EXISTS (SELECT 1 FROM ouf_udp.lot_stream_fault f
+                          WHERE f.tenant_id=p.tenant_id AND f.source_id=p.source_id)))
+                    ELSE json_build_object('state',c.state) END
+        FROM ouf_udp.lot_candidate c LEFT JOIN ouf_udp.lot_generation g ON c.id=g.candidate_id
+        WHERE c.lot->>'lotId'=:sample"""
+
+
+def witness(module, row, check=require):
+    """Keep the original four-field fingerprint on success. Never hash a wait."""
+    if module == "onboarding":
+        waiting = ("APPROVED", "PREFLIGHT", "CHECKING", "PUBLISHED", "INSTALLING",
+                   "INSTALLED", "EXECUTING", "PROMOTING")
+        reason = "Pratica bloccata, con incidente o senza testata visibile"
+    else:
+        waiting = ("WAITING", "READY")
+        reason = "Lotto sospeso o senza ricevuta completa di promozione"
+    if isinstance(row, dict):
+        stopped = "INCIDENT" if module == "onboarding" else "HELD"
+        if row.get("state") in waiting or (row.get("state") == stopped and row.get("resume") is True):
+            raise TimeoutError("Attesa pratica" if module == "onboarding" else "Attesa promozione UDP")
+    check(isinstance(row, list) and len(row) == 4 and all(row), reason)
+    return row
 
 
 def practice_head(batch, sample):
@@ -115,10 +169,9 @@ def practice_head(batch, sample):
     dbs = batch["receipts"]
     practice = str(UUID(sample["practice"]))
     visible = sql(peer, dbs["onboarding"]["database"], PRACTICE, practice)
-    lot, outcome, bundle, sequence = json.loads(visible)
-    require(all((lot, outcome, bundle, sequence)), "PRACTICE_EMPTY")
+    lot, outcome, bundle, sequence = witness("onboarding", json.loads(visible) if visible else None)
     generation = sql(peer, dbs["udp"]["database"], PROMOTED, lot)
-    head = json.loads(generation)
+    head = witness("udp", json.loads(generation) if generation else None)
     require(head[:3] == [outcome, bundle, sequence] and head[3], "PRACTICE_UDP")
     return sha(visible), generation
 
@@ -129,8 +182,12 @@ def rows(batch, sample):
     if "object" not in sample:
         return practice, sha(generation+b"no-active-object")
     raw = sql(batch["instanceReceipt"], batch["receipts"]["udp"]["database"], """
-        SELECT encode(sha256(convert_to(jsonb_build_array(o,r)::text,'UTF8')),'hex')
-        FROM ouf_udp.urban_object o JOIN ouf_udp.object_revision r
+        -- V40 hides categorized objects from the legacy view. Preserve existing
+        -- fingerprints for uncategorized records, which lack that key in the view.
+        SELECT encode(sha256(convert_to(jsonb_build_array(
+          CASE WHEN o.category_iri IS NULL THEN to_jsonb(o)-'category_iri' ELSE to_jsonb(o) END,r
+        )::text,'UTF8')),'hex')
+        FROM ouf_udp.urban_object_record o JOIN ouf_udp.object_revision r
           ON r.urban_object_id=o.urban_object_id AND r.revision_id=o.current_revision_id
         WHERE o.urban_object_id=(:sample)::uuid AND o.status='ACTIVE'""", str(UUID(sample["object"])))
     require(re.fullmatch(rb"[0-9a-f]{64}", raw), "UDP_OBJECT")
