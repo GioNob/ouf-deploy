@@ -664,7 +664,7 @@ def maintenance_scenario(trace):
                        readiness=dict(attempts=3, functionsPath=None, acceptStatus=[204], path="/health/ready"))
         receipt = dict(cid=cid, frameSha256="b"*64, planSha256="a"*64, imageId="image", readyHttp=204)
         started = {}
-        def api(method, path, body=None):
+        def api(method, path, body=None, *, missing=False):
             if path.endswith("/exec"):
                 assert body["Cmd"][1:] == ["maintenance-worker", "--once"]
                 return dict(Id=str(len(started)+1)*64)

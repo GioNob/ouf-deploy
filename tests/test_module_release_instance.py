@@ -84,7 +84,7 @@ class Instance(unittest.TestCase):
 
     def a5(self):
         names = ("onboarding", "udp", "ingestion", "semantic", "mcp", "iam")
-        self.p.update(sourceCid=None, initialImage=self.rt.image, maxConnections=88,
+        self.p.update(sourceCid=None, initialImage=self.rt.image, maxConnections=100,
                       databaseRoles={k: ["db_"+k, "role_"+k] for k in names},
                       evidenceRoles=dict(udp="evidence_udp", ingestion="evidence_ingestion"))
 

@@ -435,6 +435,9 @@ def apisix(site, role, folder, names, rows, keys, upstream_name=None, ingress=No
     from . import csv_limits
     config = dict(apisix=dict(extra_lua_path="/usr/local/apisix/conf/?.lua", lua_module_hook="ouf_json_precision",
         node_listen=[], enable_admin=False, dns_resolver_valid=5,
+        # Routes carry only $ENV references. APISIX would rewrite them with its published default key,
+        # which protects nothing and hides a changed reference from the exact readback of every write.
+        data_encryption=dict(enable_encrypt_fields=False),
         ssl=dict(enable=True, ssl_trusted_certificate="/lab/ca.pem",
                  listen=[dict(port=a["privatePort"] if private else site["gatewayPort"])])),
         plugins=sorted({plugin for row in rows for plugin in row.get("plugins",{})}), stream_plugins=[],

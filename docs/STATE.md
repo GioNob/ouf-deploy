@@ -2,10 +2,21 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
-31 dicembre 2026 · [Task 1294, cataloghi esterni nella THS](OUF_CSV_EXTERNAL_DISCOVERY_1294.md).
-La composizione V2 richiede i quattro moduli e i percorsi della pagina. Il pacchetto prodotto
-dalla worktree Gateway 1302 durante la verifica manca dei tre percorsi THS della discovery.
-Aggiornare il produttore Gateway e la distinta prima della prova funzionale. Solo verifiche offline.
+31 dicembre 2026 - Task 1315. Kit per versione, 60 test offline superati.
+Il kit verifica runner, livelli delle immagini e copie dei sorgenti A5.
+Resta da verificare su GitHub la raccolta reale e il nuovo esito delle 119 segnalazioni.
+31 dicembre 2026 - [Task 1314, prova generale sulla finestra A5](OUF_PROVA_GENERALE_1314.md).
+La suite offline ha superato 418 prove con quattro salti. Su GitHub restano da verificare i sei rientri, i limiti PostgreSQL, le risposte APISIX, il lotto UDP e le durate delle fasi.
+
+31 dicembre 2026 - [Task 1307, macchina sintetica](OUF_PROVA_MACCHINA_1307.md).
+Ripresa HUMAN, gate, timer, TLS, collector e grant verificati offline.
+Da provare i riavvii reali e il collaudo di installazione. Pratica e lotto UDP restano fuori da questa prova.
+31 dicembre 2026 · Task 1306. [Ripresa D-213](OUF_RIPRESA_MODULI_1306.md) verificata offline
+prima di AVVIO, dopo READY e prima del bootstrap con IAM esterno. Prossima verifica
+sulla VM con stacchi reali, incluso il riavvio del daemon durante la manutenzione MCP.
+31 dicembre 2026 · Task 1305. [Ripresa di APERTO](OUF_GATEWAY_RIPRESA_1305.md)
+provata offline sullo stesso run, con timeout e interruzioni del giornale.
+Restano la prova a freddo con il 1306 e il confronto LIST/GET su APISIX 3.18.
 
 31 dicembre 2026 · Task 1281, secondo giro. A5 conserva il contesto pubblico
 del Gateway nel `.held` e riporta il motivo anche alla ripresa. Il primo

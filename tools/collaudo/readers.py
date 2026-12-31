@@ -129,7 +129,16 @@ class Installed:
         self.out = root/"live" if bench else root/"servizi/live"
         self.bench = bench
         self.site = json.loads(read(self.base/"inbox/sito.json"))
-        self.batch = json.loads(read(self.out/"d213.json"))
+        raw = read(self.out/"d213.json")
+        self.batch = json.loads(raw)
+        self.bench_health = False
+        if bench:
+            from tools.site_health import cli
+            if cli.CONFIG.exists():
+                cfg = json.loads(read(cli.CONFIG))
+                expect(cfg["root"] == str(self.base) and cfg["batchSha256"] == d213.sha(raw),
+                       "configurazione salute di un'altra generazione")
+                self.bench_health = True
         try:
             d213.require_current(self.batch)
         except ValueError:
@@ -161,7 +170,7 @@ class Installed:
                "destinazione SQL discordante, verificare istanza e ricevute")
         spec = self.batch.get("readers", {}).get(module+"-acquisition-reader")
         original = statement
-        if not self.bench:
+        if not self.bench or self.bench_health:
             statement = health_grants(statement, module, rec)
         if spec:
             username, _, schema, tables = evidence.binding(batch, module)
@@ -183,7 +192,7 @@ class Installed:
                       (g.class='pg_class'::regclass AND g.privilege='SELECT'
                        AND g.oid IN (SELECT oid FROM pg_class WHERE relname IN {tables}))))"""
                     statement = statement.replace("/* reader grants */", allowed)
-        reader = "read_"+module if self.bench else reader_name(module, rec)
+        reader = reader_name(module, rec)
         args = [*instance.local(peer, cid), "-d", db, "-v", "VERBOSITY=verbose", "-v", "role="+role,
                 "-v", "reader="+reader, "-v", "oid="+str(rec["databaseOid"])]
         if statement == flyway.SQL:
@@ -217,7 +226,7 @@ class Installed:
         return facts, acl
 
     def schema_matches(self, module):
-        if not self.bench and module in owners.MODULES:
+        if (not self.bench or self.bench_health) and module in owners.MODULES:
             role = self.batch["receipts"][module]["roleOid"]
             guard = owners.verified(module, role)
             expect(self.sql(module, "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
@@ -282,10 +291,6 @@ ROLLBACK;""")
         def check_public():
             expect(set(public) == {"routes", "ssls"} and public["routes"] == ingress_rows(self.site, bundle["resources"]),
                    "filtro pubblico diverso dal catalogo, verificare anche host, metodi e destinazione")
-        if self.bench:
-            from tools.site_profile.first_site import gateway_admin
-            profile = gateway_admin(self.site)
-
         # A2 ha import assoluti come programma autonomo.
         tools = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
@@ -296,15 +301,14 @@ ROLLBACK;""")
             from mandate import Held as GatewayHeld
         finally:
             del sys.path[:2]
-        if not self.bench:
-            cfg = json.loads(read(self.out/"a2.json"))
-            profile = cfg["gateway"]
-            expect(cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
-                   "profilo Gateway diverso, controllare A2")
-            try:
-                chatbot_routes(bundle, profile["values"], "APERTO")
-            except GatewayHeld:
-                raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
+        cfg = json.loads(read(self.out/"a2.json"))
+        profile = cfg["gateway"]
+        expect(cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
+               "profilo Gateway diverso, controllare A2")
+        try:
+            chatbot_routes(bundle, profile["values"], "APERTO")
+        except GatewayHeld:
+            raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
         expect(valid_profile(profile) and profile["dockerSocket"] == self.site["dockerSocket"],
                "profilo Gateway diverso, controllare A2")
         self.disabled_routes = {r["id"] for r in bundle["resources"]

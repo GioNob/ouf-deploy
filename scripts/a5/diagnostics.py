@@ -72,6 +72,12 @@ MESSAGES = {
     "Connessione non disponibile", "Errore di accesso alle risorse locali", "Operazione locale fallita",
     "Campo richiesto assente", "Verifica non superata", "Verifica della fase fallita", "dati non validi",
     "Attesa osservazione APISIX", "Attesa osservazione ETCD",
+    # Fixed names of what the live catalogue is still waiting for (ontopia_check.wait_for).
+    "Attesa ricevuta Semantic CREATED", "Frame", "Pubblicazione D-180", "Passaggio del catalogo alla nuova copia",
+    "ACK Onboarding", "ACK pubblicazione conservata", "Avvio indici", "Costruzione indici", "Ricostruzione indice",
+    "Catalogo in aggiornamento", "Attesa file UDP", "Attesa regole Ingestion", "INSTALL UDP non ancora presente",
+    "Catalogo cambiato, ripetere la lettura", "Consegna cambiata, ripetere la lettura",
+    "Attesa distinta con catalogo vivo", "LIVE_CATALOG_UNAVAILABLE",
     "Usare root e Python isolato (-I) su Debian 13", "Indicare il percorso assoluto dei parametri",
     "Custodia del giornale non valida", "Installazione del motore Docker fallita",
     "Installazione A2 non riuscita", "Stato systemd non disponibile",

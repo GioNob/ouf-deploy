@@ -276,6 +276,10 @@ def install_executor(batch, approvals):
     return contract.digest(load(target))
 
 
+class ProbeFailed(Stop):
+    """The last oneshot failed. Its timer can still produce a new result."""
+
+
 def unit_status(name, *, refused=False, require_enabled=False, probe=False):
     """Un'unica lettura anche se enable/start è fallito. Mai StatusText o journal."""
     if not re.fullmatch(diagnostics.UNIT_NAME, name):
@@ -313,6 +317,8 @@ def unit_status(name, *, refused=False, require_enabled=False, probe=False):
     else:
         reason = "non attiva"
     error = TimeoutError if reason == "sta partendo" else Stop
+    if probe and not result.returncode and state == "failed" and outcome in ("exit-code", "timeout"):
+        error = ProbeFailed
     raise error(f"Unità {name} {reason} ActiveState={state} SubState={sub} Result={outcome} "
                 f"ExecMainStatus={status} NRestarts={count}")
 
@@ -732,7 +738,7 @@ class Host:
         profile.sync_dir(self.root)
         profile.save(self.journal, data)
 
-    def compile(self, folder):
+    def compile(self, folder, *, bench=False):
         cfg = self.cfg
         # A vote or a temporary outage must not rerun five archive extractions
         # and a JVM for each already completed stage. Bind the entire output.
@@ -779,7 +785,7 @@ class Host:
             require(contract.digest(draft) == self.state["done"]["distinta"], "Distinta cambiata")
             baseline = draft["ontopia"]
         with contextlib.redirect_stderr(io.StringIO()):
-            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline, propagate=True)
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline, propagate=True, bench=bench)
         if result == 75:
             raise TimeoutError
         require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")
@@ -995,6 +1001,18 @@ class Host:
             from scripts.a5 import salute
             return salute.install(self)
         service = endpoints.Services(self)
+        resume_modules = recovery.resume_modules
+        if pending == "apertura" and step in ("proxy", "moduli", "apertura") and self.local:
+            from functools import partial
+            from scripts.a5 import local_a2
+            opening = partial(local_a2.private_opening, self)
+            if step == "proxy":
+                # The final selectors may be on disk before APPLIED.
+                from tools.platform_restart import identity
+                with identity.release_locks([dict(executorRoot=A2)], exclusive=True):
+                    opening(A2/"state")
+            else:
+                resume_modules = partial(resume_modules, opening=opening)
         if "avvio" in done:
             if step == "avvio":
                 return self.boot()
@@ -1037,12 +1055,11 @@ class Host:
             try:
                 d213.database_result(A2/"state", draft)
             except TimeoutError:
-                if self.c["iamKind"] == "keycloak-ouf":
-                    from tools.module_release import instance
-                    db = draft["databases"]["mcp"]
-                    if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
-                        peer = instance.approved(db)
-                        service.postgres(peer["postgresCid"])
+                from tools.module_release import instance
+                db = draft["databases"]["mcp"]
+                if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
+                    peer = instance.approved(db)
+                    service.postgres(peer["postgresCid"])
                 self.next_job(draft)
             batch = self.compile(self.created)
             require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
@@ -1059,12 +1076,12 @@ class Host:
             return contract.digest(batch)
         if step == "moduli":
             roles = set(profile.GATED)-{"mcp"}
-            installed = {role for role in roles if (A2/"state"/("module-"+role+".installed")).exists()}
-            if expected or installed and (A2/"state/gateway-head").exists():
+            installed = window.resume_roles(self.created, A2/"state", roles)
+            if expected or installed:
                 batch = self.compile(self.created)
                 require(contract.digest(batch) == done["banche"], "Distinta delle banche cambiata")
                 try:
-                    recovery.resume_modules(batch, A2/"state", roles=roles if expected else installed)
+                    resume_modules(batch, A2/"state", roles=roles if expected else installed)
                 except recovery.GatewayWait:
                     # AVVIO belongs to the same phase. Let its owner resume the
                     # existing run or report its recorded refusal, then replan.
@@ -1093,8 +1110,8 @@ class Host:
         if step == "apertura":
             batch = load(self.live/"d213.json")
             # MCP dipende dai lettori e dal profilo installato nella fase catalogo.
-            if expected or (A2/"state/module-mcp.installed").exists():
-                recovery.resume_modules(batch, A2/"state", roles={"mcp"})
+            if expected or window.resume_roles(self.live, A2/"state", {"mcp"}):
+                resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
             endpoints.ready(lambda: service.m8(done["moduli"], operational=True))
             return contract.digest(batch)

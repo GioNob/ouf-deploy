@@ -1899,3 +1899,33 @@ Le rotte fra servizi sono presenti nella 1302. Il selettore della pagina esclude
 Preparati il laboratorio isolato e i controlli sulla proposta, sulle decisioni e sulla ripresa.
 Compilata la prova Java. PostgreSQL e percorso su macchina restano da eseguire.
 Nessuna modifica alla distinta, al filtro o ai siti.
+## 31 dicembre 2026 - Task 1307, macchina sintetica
+
+[Prove offline e limiti](OUF_PROVA_MACCHINA_1307.md). 258 test superati, un salto POSIX.
+Restano da verificare i tagli sulla VM e i servizi reali. Nessun cambio al sito o ai sigilli.
+
+## 31 dicembre 2026 · Task 1306, riavvio dei moduli
+
+[Prove di ripresa D-213](OUF_RIPRESA_MODULI_1306.md) su giornali locali con Engine simulato.
+Il controllore riconosce Onboarding prima di AVVIO e le installazioni READY in attesa di pubblicazione.
+A2 verifica la partenza attestata e la disponibilità. Corretti anche l’ordine del timer MCP e il ripristino
+di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.
+
+## 31 dicembre 2026 · Ripresa di APERTO, task 1305
+
+[Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
+A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
+Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.
+
+## 31 dicembre 2026 - Kit per versione, task 1315
+
+Il registro contava 32 segnalazioni sul runner, 86 nelle immagini e una nella copia Gateway.
+Il kit confronta SHA-256 del runner, livelli delle basi pubbliche, digest di Weed e copie
+dei blob Git verificati. Le prove negative rilevano anche un segreto in un livello aggiunto
+e nel runner con impronta diversa. Superati 60 test offline. Resta la prova su GitHub
+con le immagini e le ricevute reali.
+## 31 dicembre 2026 · Prova generale A5, task 1314
+
+[Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
+Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
+Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.

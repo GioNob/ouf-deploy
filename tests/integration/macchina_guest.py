@@ -102,6 +102,9 @@ def lab_session(identity, pin, stamp):
         and params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio"
         and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
     now = int(stamp)
+    if now-time.time() > 10:
+        # A suspended PC leaves this offline machine behind. A server would ask its time source.
+        time.clock_settime(time.CLOCK_REALTIME, now)
     if abs(time.time()-now) > 10:
         raise TimeoutError
     sample = dict(utc=now, uptime=time.clock_gettime(time.CLOCK_BOOTTIME),
@@ -221,8 +224,10 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
                 vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"))
             except (TimeoutError, ConnectionError, sp.TimeoutExpired):
                 return 75
-            except Exception:
+            except Exception as exc:
+                from scripts.a5.diagnostics import position  # Names and lines only, never values.
                 print("Custode sintetico: decisione rifiutata")
+                print("Punto "+position(exc))
                 return 2
         if vote:
             print("APPROVATO", *vote)
@@ -543,7 +548,7 @@ def diagnostics(lines):
             result["log"].append(line)
         if re.fullmatch(r"Motivo [A-Z][A-Z0-9_]{1,59}", line):
             result["code"] = line.split()[1]
-        if re.fullmatch(CODE, line) or re.fullmatch(CONTEXT, line):
+        if any(re.fullmatch(p, line) for p in (CODE, CONTEXT, POINT)):
             result["log"].append(line)
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
@@ -631,7 +636,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
         require(not small)
         root = Path(path)
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
-        kind = "leggi" if phase == "-" else phase
+        kind = {"-": "leggi", "prova": "installazione"}[phase]
         # prova waits for the real end of a token, so it needs more than its declared lifetime.
         result = sp.run([sys.executable, "-I", "-B", code/"scripts/ouf-collaudo", kind, root, "--json"],
                         timeout=330 if kind == "leggi" else 2700, capture_output=True)

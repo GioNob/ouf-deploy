@@ -507,13 +507,24 @@ def login(host, session, role, scopes, port):
         secret = session.read(role)
         token = session.send(base+"token","POST",data=dict(grant_type="authorization_code",
             client_id=ident,client_secret=secret,code=codes[0],code_verifier=verifier,redirect_uri=redirect)).json()
-        result = session.send(base+"token/introspect","POST",data=dict(client_id=ident,
-                             client_secret=secret,token=token["access_token"])).json()
-        require(result.get("active") is True and result["sub"] == services.private(str(host.work/"identita.json"))["id"]
-                and result["iss"] == session.issuer and result["client_id"] == ident
-                and set(result["scope"].split())-{"openid"} == set(scopes),
-                "Controllare persona, client e ambiti concessi da IAM")
-        return token["access_token"]
+        return verified_token(host, session, role, scopes, token)
+
+
+def verified_token(host, session, role, scopes, token):
+    # The token arrives straight from the issuer over verified TLS. Recent Keycloak versions
+    # introspect it only for its recipients, and this client requests it for the owner services.
+    message = "Controllare persona, client e ambiti concessi da IAM"
+    try:
+        _, body, _ = token["access_token"].split(".")
+        result = json.loads(base64.urlsafe_b64decode(body+"="*(-len(body)%4)))
+        verified = (result["exp"] > time.time() and result["iss"] == session.issuer
+                    and result.get("azp", result.get("client_id")) == session.clients[role]
+                    and set(result["scope"].split())-{"openid"} == set(scopes))
+        subject = result["sub"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Check(message) from None
+    require(verified and subject == services.private(str(host.work/"identita.json"))["id"], message)
+    return token["access_token"]
 
 
 def bootstrap(host, plan, action, pin, send):
@@ -534,10 +545,12 @@ def retire(session, op, person):
     else:
         for row in session.admin(client+"/user-sessions").json():
             require(row["userId"] == person["id"], "Chiudere le altre sessioni THS prima di procedere")
-            session.admin("sessions/"+uuid(row["id"]), "DELETE")
+            # The issuer chooses this format. Recent Keycloak versions no longer use a UUID.
+            require(isinstance(row["id"], str) and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", row["id"]), "Sessione IAM non valida")
+            session.admin("sessions/"+row["id"], "DELETE")
 
 
-def authorize(host, batch, plan, session, args, final):
+def authorize(host, batch, plan, session, args, final, *, authenticate=None, confirm=None):
     stage = "active" if final else "bootstrap"
     approval = host.work/("human-"+stage+".sha256")
     pin = digest(dict(stage=stage,installation=host.plan,authorization=plan))
@@ -553,7 +566,7 @@ def authorize(host, batch, plan, session, args, final):
     def bearer(scopes):
         key = tuple(scopes)
         if key not in tokens:
-            tokens[key] = login(host, session, "ths", scopes, args.porta)
+            tokens[key] = (authenticate or login)(host, session, "ths", scopes, args.porta)
         return {"Authorization":"Bearer "+tokens[key]}
 
     def post(path, body, headers):
@@ -595,6 +608,9 @@ def authorize(host, batch, plan, session, args, final):
                 return
             elif op == "HUMAN_THS":
                 save(host.work/("scheda-"+digest(action)+".json"),action)
+                if confirm is not None:
+                    confirm(action, plan)
+                    continue
                 print("Aprire",action["approvalPath"],"e verificare le",step.POLICY_COUNT_TEXT,"voci, revisione",
                       action["revision"],"impronta",action["proposedHash"],"prima di confermare in THS")
                 raise TimeoutError

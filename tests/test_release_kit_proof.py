@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import http.client
 import io
+import json
 import subprocess
 from pathlib import Path
 import tarfile
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
-from tools.release_kit import build, collect, safety, store
+from tools.release_kit import build, collect, proof, safety, store
 
 
 def zip_bytes(**entries):
@@ -147,6 +148,98 @@ class Provenance(unittest.TestCase):
         self.assertIn("interno=exact.jar regola=chiave", message)
         self.assertNotIn("exact.jar > example", message)
         self.assertNotIn(SECRET.decode(), message)
+
+    def test_runner_only_at_official_digest(self):
+        self.specs = {"installation": ("a"*40, "ouf-deploy")}
+        name = "server/pacchetti/runner.tgz"
+        data = gzip.compress(tar_bytes({"example": CONFIG}))
+        self.assertIn(proof.RUNNER_SHA256+"  $archive", (collect.ROOT/"scripts/bootstrap-runner.sh").read_text())
+        self.rows["installation"] = {name: data}
+        with self.assertRaisesRegex(store.Invalid, "example regola=credenziale"):
+            self.record()
+        with patch.object(proof, "RUNNER_SHA256", sha(data)):
+            self.seal()
+
+    def test_base_layers_only_from_bound_config_and_exact_content(self):
+        self.specs = {m: ("a"*40, "ouf-deploy") for m in ("images", "installation")}
+        layer = tar_bytes({"base": CONFIG})
+        compressed = gzip.compress(layer)
+        own = tar_bytes({"own": CONFIG})
+
+        def blob(data):
+            return "blobs/sha256/"+sha(data)
+
+        config = store.encode({"rootfs": {"type": "layers", "diff_ids": ["sha256:"+sha(layer)]}})
+        manifest = store.encode([{"Config": blob(config), "Layers": [blob(compressed)]}])
+        image = tar_bytes({"manifest.json": manifest, blob(config): config, blob(compressed): compressed,
+                           blob(own): own})
+        name = "images/base-0.tar"
+        pin = "demo@sha256:"+sha(b"manifest")
+        ident = "sha256:"+sha(config)
+        self.rows["images"] = {name: (image, dict(origin="demo", pinned=pin, imageId=ident)),
+                               "proofs/images/registry.json": store.encode({name: ["demo", pin, ident, sha(image)]})}
+        target = "server/immagini/app.tar"
+        self.rows["installation"] = {target: tar_bytes({blob(compressed): compressed, blob(own): own})}
+        with self.assertRaises(store.Invalid) as err:
+            self.record()
+        self.assertIn("> own regola=credenziale", str(err.exception))
+        self.assertNotIn("> base regola=", str(err.exception))
+        self.rows["installation"][target] = tar_bytes({blob(compressed): own})
+        with self.assertRaisesRegex(store.Invalid, "> own regola=credenziale"):
+            self.record("installation")
+        self.rows["installation"][target] = tar_bytes({blob(compressed): compressed, blob(layer): layer})
+        self.record("installation")
+        rows = json.loads((self.work/"installation.json").read_bytes())
+        images = json.loads((self.work/"images.json").read_bytes())
+        with self.assertRaisesRegex(store.Invalid, "> base regola=credenziale"):
+            store.audit(self.work, rows, self.plan, context=images[:1]+rows)
+        self.seal()
+
+    def test_config_and_diff_id_are_required(self):
+        image = self.work.parent/"save.tar"
+        layer = tar_bytes({"base": CONFIG})
+        config = store.encode({"rootfs": {"type": "layers", "diff_ids": ["sha256:"+sha(layer)]}})
+        manifest = store.encode([{"Config": "config.json", "Layers": ["layer.tar"]}])
+        for data, ident in [(layer, sha(b"other config")), (gzip.compress(b"changed"), sha(config))]:
+            image.write_bytes(tar_bytes({"manifest.json": manifest, "config.json": config, "layer.tar": data}))
+            self.assertFalse(proof.base_layers(image, "sha256:"+ident))
+
+    def test_server_registry_bases(self):
+        entry = Mock()
+        cfg = {"etcd": "sha256:"+sha(b"etcd")}
+        digest = "sha256:"+sha(b"manifest")
+
+        def docker(*args, **kwargs):
+            if ".RepoDigests" in args[-2]:
+                self.assertEqual(args[-1], cfg["etcd"])
+                return '["quay.io/coreos/etcd@'+digest+'"]'
+            return cfg["etcd"]
+
+        with patch.object(build, "docker", side_effect=docker), patch.object(collect, "archive") as save, \
+                patch.object(collect, "evidence"):
+            collect.images(entry, self.work, cfg, {"runs": {}})
+        pins = [call.kwargs["pinned"] for call in save.call_args_list]
+        self.assertIn("quay.io/coreos/etcd@"+digest, pins)
+        self.assertTrue(any(pin.startswith("caddy@sha256:") for pin in pins))
+
+    def test_missing_registry_digest_does_not_invent_a_pin(self):
+        with patch.object(build, "docker", return_value="[]"), patch.object(collect, "archive") as save, \
+                patch.object(collect, "evidence"):
+            collect.images(Mock(), self.work, {"etcd": "sha256:"+sha(b"local")}, {"runs": {}})
+        self.assertFalse(any("etcd" in call.kwargs["pinned"] for call in save.call_args_list))
+
+    def test_weed_pinned_layer_only(self):
+        layer = tar_bytes({"weed": CONFIG})
+        target = "server/immagini/weed.tar"
+        self.specs = {"installation": ("a"*40, "ouf-deploy")}
+        self.rows["installation"] = {target: tar_bytes({"blobs/sha256/"+sha(layer): layer})}
+        self.plan["seaweed"] = dict(producerCommit="b"*40, producerArtifact=dict(digest="sha256:"+"c"*64),
+                                    image=dict(layerDigest="sha256:"+sha(layer)))
+        with patch.dict(self.plan["seaweed"]["image"], layerDigest="sha256:"+"0"*64):
+            with self.assertRaisesRegex(store.Invalid, "> weed regola=credenziale"):
+                self.record()
+        self.work = self.work.parent / "pinned"
+        self.seal()
 
     def test_private_image_and_its_layers_are_inspected(self):
         self.specs = {"images": ("a"*40, "test")}

@@ -127,7 +127,7 @@ def check_resume_plan(plan):
     raise wait
 
 
-def resume_modules(batch, state, *, roles):
+def resume_modules(batch, state, *, roles, opening=None):
     """Riaccende soltanto i moduli della fase già ammessi da A2."""
     from tools.platform_restart import controller, identity
     require(roles and roles <= set(profile.GATED), "Fase moduli non riconosciuta")
@@ -136,13 +136,19 @@ def resume_modules(batch, state, *, roles):
         directory.mkdir(mode=0o700, exist_ok=True)
         profile.private_dir(directory)
     with identity.maintenance_lock(site=True):
-        active, levels = {}, []
+        private_run = opening(state) if opening else None
+        active, levels, unpublished = {}, [], {}
+        before_avvio = roles == {"onboarding"} and not os.path.lexists(state/"gateway-head")
         for group in profile.ORDER:
             members = []
             for role in group:
                 if role not in roles:
                     continue
                 proof = window.install_receipt(batch, state, role)
+                if not proof and not os.path.lexists(state/("module-"+role+".installed")):
+                    proof = window.native_ready(batch, state, role)
+                    if proof:
+                        unpublished[role] = proof["planSha256"]
                 require(proof, "Ricevuta modulo mancante "+role)
                 p = batch["modules"][role]
                 name = p["container"]
@@ -158,11 +164,23 @@ def resume_modules(batch, state, *, roles):
                    governedElsewhere=[], generation=dict(active=active, retained={},
                        roles={r:batch["modules"][r]["container"] for r in roles}),
                    recovery=limits(batch["recovery"]), levels=levels)
+        if unpublished:
+            cfg["unpublished"] = unpublished
+        if before_avvio:
+            policy = identity.read(state.parent/"profile.json")
+            if "ingress" in policy.get("d213Gateway", {}):
+                from tools.cert_autorenew import runtime
+                path = Path(policy["d213Gateway"]["ingress"]["path"])
+                profile.custody(path)
+                _, ingress, _ = runtime.apisix_document(path, "public")
+                profile.require(set(ingress) == {"routes", "ssls"} and ingress["routes"] == [],
+                                "GATEWAY_AVVIO_REQUIRED")
+                cfg["beforeAvvio"] = True
         check_memory(cfg["recovery"])
         ctl = controller.Controller(cfg, profile.sha(profile.canonical(cfg)), Docker(cfg))
         # Entrambi i lock sono già esclusivi. Non riaprirli passando da run().
         ctl.allow_start()
-        plan = ctl.plan("start")
+        plan = ctl.plan("start", private_opening=private_run)
         check_resume_plan(plan)
         report = dict(schema="ouf.platform-restart-receipt.v1", mode="apply", action="start",
                       startedAt=controller.stamp(), profileSha256=ctl.profile_hash, plan=plan,
@@ -256,7 +274,7 @@ def maintenance_units(python, digest):
             f"ExecStartPre=/bin/sh -ec 'echo \"{digest}  {worker}\" | /usr/bin/sha256sum --check --status'\n"
             f"ExecStart={python} -I -B {worker}\n"),
         "ouf-mcp-maintenance.timer": (
-            "[Unit]\nAfter=ouf-platform-start.service\n[Timer]\nOnActiveSec=10s\n"
+            "[Timer]\nOnActiveSec=10s\n"
             "OnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"),
     }
 

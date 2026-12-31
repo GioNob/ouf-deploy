@@ -19,6 +19,40 @@ def run_path(state, name):
     return state / name
 
 
+def native_ready(batch, state, module):
+    """Only select the active window's candidate. History verifies it under lock."""
+    if not (state/"d213-active").is_file() or module not in batch["modules"]:
+        return None
+    active = load(state/"d213-active")
+    if not active:
+        return None
+    parent = run_path(state, active["run"])
+    slot = parent/(module+".plan")
+    if not slot.is_file():
+        return None
+    pin = load(slot)
+    stamp = pin["digest"]
+    require(matches(SHA, stamp), "Piano del modulo non valido")
+    terminal = Path(batch["modules"][module]["journal"])/stamp/"receipt.json"
+    if not terminal.is_file():
+        return None
+    receipt = load(terminal)
+    if receipt.get("status") != "READY":
+        return None
+    require(load(parent/"bootstrap.result")["bootstrapReceipts"] == batch["receipts"]
+            and receipt["planSha256"] == stamp and matches(SHA, receipt["cid"])
+            and receipt["imageId"] == batch["modules"][module]["ci"]["imageId"], "Installazione discordante")
+    return receipt
+
+
+def resume_roles(directory, state, roles):
+    selected = {role for role in roles if (state/("module-"+role+".installed")).exists()}
+    if (state/"d213-active").is_file() and roles - selected:
+        batch = load(directory/"d213.json")
+        selected.update(role for role in roles - selected if native_ready(batch, state, role))
+    return selected
+
+
 def install_receipt(batch, state, module):
     pointer = state / ("module-" + module + ".installed")
     if not pointer.is_file():

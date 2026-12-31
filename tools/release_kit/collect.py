@@ -115,13 +115,25 @@ def archive(entry, tmp, receipts, role, image, origin, users, phase, **extra):
 
 
 def images(entry, tmp, cfg, lock):
-    refs = {}
+    from scripts.a5.tls_pubblico import CADDY
+
+    # Resolve the actual A5 etcd image, never pull its floating tag a second time.
+    fmt = "{{json .RepoDigests}}"
+    digests = json.loads(build.docker("image", "inspect", "-f", fmt, cfg["etcd"]))
+    refs = {"caddy@" + CADDY: {"server"}}
+    etcd = {pin for pin in digests or () if re.fullmatch(r"quay\.io/coreos/etcd@sha256:[a-f0-9]{64}", pin)}
+    if len(etcd) == 1:
+        refs[next(iter(etcd))] = {"server"}
     for module, (_, rev, *_) in lock["runs"].items():
         src = checkout(cfg, module, rev)
         for ref, _, _ in build.steps(module, src):
             refs.setdefault(ref, set()).add(module)
-        for path in (["deploy/authority/Dockerfile", "operational-owner/Dockerfile"]
-                     if module == "gateway" else ["Dockerfile"]):
+        paths = ["Dockerfile"]
+        if module == "gateway":
+            paths = ["deploy/authority/Dockerfile", "operational-owner/Dockerfile"]
+            if cfg.get("meaningVerification"):
+                paths.append("deploy/live-catalog/Dockerfile")
+        for path in paths:
             for ref in build.bases(src / path):
                 refs.setdefault(ref, set()).add(module)
     receipts = {}
@@ -132,7 +144,6 @@ def images(entry, tmp, cfg, lock):
             if re.search(rb"(?i)timeout|unavailable|connection|lookup|429|5\d\d |unexpected EOF", error.stderr or b""):
                 raise Wait(f"modulo=images file=base-{i}.tar regola=origine motivo=registro non disponibile, riprendere") from None
             raise
-        fmt = "{{json .RepoDigests}}"
         repo = ref.split("@")[0].split(":")[0]
         if "@" in ref:
             pinned = ref
@@ -142,6 +153,8 @@ def images(entry, tmp, cfg, lock):
                 "docker.io/").removeprefix("library/") == repo}
             pinned = ref + "@" + digest
         ident = build.docker("image", "inspect", "-f", "{{.Id}}", pinned)
+        if ref in etcd:
+            require(ident == cfg["etcd"], "Immagine diversa etcd")
         archive(entry, tmp, receipts, "base-" + str(i), ident, ref, users, "costruzione", pinned=pinned,
                 version=ref.split("@")[0].partition(":")[2] or None)
     for name, ref in proof.public_images(lock).items():

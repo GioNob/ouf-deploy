@@ -667,7 +667,11 @@ class FirstSite(unittest.TestCase):
     def test_maintenance(self):
         units = recovery.maintenance_units("/usr/bin/python3", "b"*64)
         self.assertIn("OnUnitInactiveSec=30s", units["ouf-mcp-maintenance.timer"])
+        timer = units["ouf-mcp-maintenance.timer"]
+        self.assertIn("WantedBy=timers.target", timer)
+        self.assertNotIn("ouf-platform-start.service", timer)
         service = units["ouf-mcp-maintenance.service"]
+        self.assertIn("After=docker.service ouf-platform-start.service", service)
         for term in ("mcp_maintenance.py", "b"*64, "TimeoutStartSec=", "MemoryMax="):
             self.assertIn(term, service)
         self.assertNotIn("a"*64, service)

@@ -370,7 +370,7 @@ def install_claim(p, req, stamp):
     return claim
 
 
-def verify_creation(p, rt, root, body, req, defaults, cid):
+def verify_creation(p, rt, root, body, req, defaults, cid, *, ready=None):
     require(read(root, "install-intent.json") == install_claim(p, req, root.name), "INSTALL_INTENT_CHANGED")
     doc = rt.inspect(cid)
     verify_frame(p, doc, req, defaults, body["preconditions"]["networks"], cid)
@@ -378,7 +378,9 @@ def verify_creation(p, rt, root, body, req, defaults, cid):
         require(read(root, "created.json") == {"cid": cid}, "CREATE_UNCERTAIN")
     else:
         require(never_started(doc) and not (root / "start-intent.json").exists(), "CREATE_UNCERTAIN")
-    if (root / "generation.json").exists() or (root / "signal.json").exists():
+    if ready is not None:
+        require(ready_frame(p, doc, ready), "GENERATION_CHANGED")
+    elif (root / "generation.json").exists() or (root / "signal.json").exists():
         binding = {"cid": cid, "generation": snapshot(doc)}
         require(read(root, "generation.json") == binding, "GENERATION_CHANGED")
         if (root / "signal.json").exists():
@@ -423,7 +425,7 @@ def restart_custody(path):
                     for p in (path, *path.parents)), "RESTART_CUSTODY")
 
 
-def restarted(root, doc, observed, original, rt, name):
+def restarted(root, doc, observed, original, rt, name, *, admitted=False):
     """Accept the exact restart witness or a still gated, interrupted start."""
     state = doc["State"]
     if (original["cid"] != doc["Id"] or observed["stableFrameSha256"] != original["stableFrameSha256"]
@@ -438,6 +440,8 @@ def restarted(root, doc, observed, original, rt, name):
             return (witness == dict(cid=doc["Id"], planSha256=root.name, startedAt=state["StartedAt"], pid=pid)
                     and type(pid) is int and pid > 0
                     and (state["Pid"] == pid if state["Running"] else state["Pid"] == 0 and state["Status"] == "exited"))
+    if admitted:
+        return False  # A pending start may be parked, never used as READY.
     gate = RESTART_RECEIPTS/("gate-"+doc["Id"]+".state")
     if not state["Running"] or not gate.is_file() or gate.is_symlink():
         return False
@@ -542,7 +546,7 @@ def apply(p, stamp, runtime=None):
                         and receipt["imageId"] == p["ci"]["imageId"] and receipt["status"] == "READY",
                         "INSTALL_RECEIPT_DRIFT")
                 if not (root / "park-intent.json").exists():
-                    verify_installed(p, rt, root, saved, req, defaults, receipt["cid"])
+                    verify_installed(p, rt, root, saved, req, defaults, receipt)
                 return receipt
             if (root / "park-intent.json").exists() or (root / "failure.json").exists():
                 raise Held("INSTALL_PARKED_OR_RETURNING")
@@ -781,12 +785,47 @@ def installed_baseline(p, rt, root, doc, req, generation):
             raise GateFailure(reason(exc), generation) from None
 
 
-def verify_installed(p, rt, root, saved, req, defaults, cid):
-    doc = verify_creation(p, rt, root, saved, req, defaults, cid)
+def ready_frame(p, doc, receipt):
+    """The original frame, or an exact controller witness for this READY installation."""
+    from . import history
+    if not doc or doc["Id"] != receipt["cid"] or not doc["State"]["Running"]:
+        return False
+    if snapshot(doc) == receipt["frameSha256"]:
+        return True
+    stamp = receipt["planSha256"]
+    if ("generation" not in p or not matches(SHA, stamp) or receipt.get("status") != "READY"
+            or receipt.get("operation") != history.INSTALL or doc["Name"] != "/"+p["container"]
+            or doc["Image"] != receipt["imageId"] or doc["Image"] != p["ci"]["imageId"]
+            or (doc["Config"].get("Labels") or {}).get(LABEL) != stamp):
+        return False
+    root = Path(p["journal"])/stamp
+    if history.return_started(root):
+        return False
+    plan = read(root, "plan.json")
+    original = read(root, "gate-run.json")
+    binding = dict(cid=doc["Id"], generation=receipt["frameSha256"])
+    if (digest(plan) != stamp or plan["profileSha256"] != public_output.binding("profile", p)
+            or read(root, "receipt.json") != receipt or read(root, "created.json") != {"cid":doc["Id"]}
+            or read(root, "generation.json") != binding or read(root, "signal.json") != binding
+            or original["frameSha256"] != receipt["frameSha256"]
+            or original["epoch"]["startedAt"] == doc["State"]["StartedAt"]
+            or not restarted(root, doc, park_proof(doc), original, None, p["container"], admitted=True)):
+        return False
+    history.install_materials(p, plan, stamp, doc["Id"], doc["Mounts"], doc["NetworkSettings"]["Networks"],
+                              running=True)
+    return True
+
+
+def verify_installed(p, rt, root, saved, req, defaults, receipt):
+    def checked():
+        return verify_creation(p, rt, root, saved, req, defaults, receipt["cid"],
+                               ready=receipt if "generation" in p else None)
+
+    doc = checked()
     if "generation" in p:
         installed_baseline(p, rt, root, doc, req, snapshot(doc))
         from .generation import confirm_available
-        confirm_available(p, rt, lambda: doc)
+        confirm_available(p, rt, checked)
 
 
 def apply_install(p, stamp, runtime):

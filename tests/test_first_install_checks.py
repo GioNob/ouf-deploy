@@ -1,4 +1,5 @@
 """Synthetic Docker documents. Only the transport and external observations are stubbed."""
+import hashlib
 import json
 import os
 import shutil
@@ -32,28 +33,47 @@ class FirstInstall(unittest.TestCase):
         for i, (name, status) in enumerate((("semantic", 200), ("mcp", 204)), 1):
             cid = str(i)*64
             p = modules[name] = dict(module=name, journal=str(root), generation={}, container=name,
-                install=dict(user="10005:10005"), ci=dict(imageId="sha256:"+cid),
+                networks=dict(net=dict(ipv4="static", aliases=[name])),
+                gate=dict(command=["serve"]), install=dict(user="10005:10005"), ci=dict(imageId="sha256:"+cid),
                 readiness=dict(attempts=2, acceptStatus=[status], functionsPath=None))
+            material = root/(name+".conf")
+            material.write_bytes(b"fixture")
+            info = material.stat()
+            source = str(material.resolve())
+            p["install"]["binds"] = [dict(source=source, target="/settings", mode="ro",
+                                          sha256=hashlib.sha256(material.read_bytes()).hexdigest())]
             doc = self.docs[cid] = dict(Id=cid, Name="/"+name, Image=p["ci"]["imageId"],
                 Config=dict(Env=["DB_PASSWORD=synthetic"]), Args=[], Path="/app", RestartCount=0,
                 State=dict(StartedAt="2026-01-01T00:00:00Z", Pid=i+20, Running=True),
-                HostConfig={}, Mounts=[], NetworkSettings=dict(Networks={}))
-            plan = dict(module=name, operation="module-install", fingerprintRun="run-"+name,
+                HostConfig={}, NetworkSettings=dict(Networks={}),
+                Mounts=[dict(Type="bind", Source=source, Destination="/settings", RW=False)])
+            plan = dict(module=name, artifact={}, operation="module-install", fingerprintRun="run-"+name,
                         generation=dict(destination=dict(bootstrapReceiptSha256=mandate.digest(receipt))))
+            plan["preconditions"] = dict(networks=dict(net=dict(NetworkID="network")),
+                bindCustody=[dict(dev=info.st_dev, ino=info.st_ino, uid=info.st_uid, gid=info.st_gid, mode=info.st_mode)])
             with public_output.scope(p, key_path=key):
                 public_output.use_plan(plan)
                 plan["profileSha256"] = public_output.binding("profile", p)
-                frame = install.snapshot(doc)
-            stamp = mandate.digest(plan)
+                stamp = mandate.digest(plan)
+                doc["Config"].update(Labels={install.LABEL:stamp}, Cmd=["serve"])
+                doc["NetworkSettings"]["Networks"]["net"] = dict(NetworkID="network", IPAddress="static",
+                    IPAMConfig=dict(IPv4Address="static"), Aliases=[name], EndpointID="old")
+                original = install.park_proof(doc)
+                frame = original["frameSha256"]
             run = root / str(i)
             run.mkdir()
             (root/stamp).mkdir()
             store.save(root/f"module-{name}.installed", dict(run=run.name, planSha256=stamp, phase="apply"))
             store.save(run/"plan", dict(plan=plan))
             binding = dict(cid=cid, planSha256=stamp, frameSha256=frame)
-            result = dict(binding, status="READY", readyHttp=status, imageId=doc["Image"])
+            result = dict(binding, operation="module-install", status="READY", readyHttp=status, imageId=doc["Image"])
             store.save(run/"apply.result", result)
             store.save(root/stamp/"receipt.json", result)
+            store.save(root/stamp/"gate-run.json", original)
+            store.save(root/stamp/"plan.json", plan)
+            store.save(root/stamp/"created.json", dict(cid=cid))
+            for file in ("signal.json", "generation.json"):
+                store.save(root/stamp/file, dict(cid=cid, generation=frame))
             store.save(run/"maintenance.proof", dict(binding, status="SUCCEEDED"))
         self.rt.inspect.side_effect = lambda name: self.docs["1"*64 if name == "semantic" else name]
         self.rt.probe.side_effect = lambda doc: (200 if doc["Id"][0]=="1" else 204, b"")
@@ -83,6 +103,185 @@ class FirstInstall(unittest.TestCase):
             public_output.use_plan(dict(fingerprintRun="run-mcp"))
             gateway_operation.installed_semantic(self.root, self.cfg, None)
             self.assertEqual(public_output.run_fields(), dict(fingerprintRun="run-mcp"))
+
+    def restart(self, name):
+        tip = store.read(self.root/f"module-{name}.installed")
+        result = store.read(self.root/tip["run"]/"apply.result")
+        doc = self.docs[result["cid"]]
+        doc["State"].update(Pid=45, StartedAt="new")
+        doc["NetworkSettings"]["Networks"]["net"]["EndpointID"] = "new"
+        self.enterContext(patch.object(install, "RESTART_RECEIPTS", self.root))
+        self.enterContext(patch.object(install, "restart_custody"))
+        witness = self.root/("restart-"+tip["planSha256"]+".json")
+        store.save(witness, dict(cid=doc["Id"], planSha256=tip["planSha256"], startedAt="new", pid=45))
+        return doc, witness
+
+    def test_semantic_after_governed_start(self):
+        doc, witness = self.restart("semantic")
+        def verify():
+            return gateway_operation.installed_semantic(self.root, self.cfg, None)
+        self.assertEqual(verify()["module"], "semantic")
+        for field, change in [(doc, dict(Image="other")), (doc, dict(Id="3"*64)), (doc, dict(Args=["other"])),
+                              (doc["State"], dict(Pid=46)), (doc["Config"], dict(Cmd=["other"])),
+                              (doc["NetworkSettings"]["Networks"]["net"], dict(Aliases=["other"])),
+                              (doc["NetworkSettings"]["Networks"]["net"], dict(NetworkID="other"))]:
+            with patch.dict(field, change), self.assertRaises((mandate.Held, install.Held)):
+                verify()
+        material = self.root/"semantic.conf"
+        material.write_bytes(b"changed")
+        with self.assertRaisesRegex(install.Held, "INSTALL_MOUNT_DRIFT"):
+            verify()
+        material.write_bytes(b"fixture")
+        witness.unlink()
+        with self.assertRaises((mandate.Held, install.Held)):
+            verify()
+
+    def test_unpublished_restart_needs_current_readiness(self):
+        from module_release.generation import Retry
+        self.restart("semantic")
+        run = self.root/"1"
+        p = self.cfg["modules"]["semantic"]
+        plan = store.read(run/"plan")["plan"]
+        receipt = store.read(run/"apply.result")
+        (self.root/"module-semantic.installed").unlink()
+        (run/"apply.result").unlink()
+        with public_output.scope(p, key_path=self.cfg["fingerprintKeyFile"]):
+            public_output.use_plan(plan)
+            self.rt.probe.side_effect = lambda _: (503, b"")
+            with self.assertRaises(Retry):
+                module_operation.verify_install(p, self.rt, self.root/receipt["planSha256"], plan, run, receipt)
+
+    def test_worker_after_governed_start(self):
+        self.restart("mcp")
+        proof = self.root/"2/maintenance.proof"
+        expected = mandate.digest(store.read(proof))
+        def verify():
+            return module_operation.installed_worker(self.root, self.cfg)
+        self.assertEqual(verify(), expected)
+        self.rt.api.assert_not_called()
+        self.rt.probe.side_effect = lambda _: (503, b"")
+        with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+            verify()
+        self.rt.probe.side_effect = lambda _: (204, b"")
+        store.save(proof, dict(store.read(proof), cid="a"*64), replace=True)
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            verify()
+        self.rt.api.assert_not_called()
+
+    def test_exec_completion_before_final_readiness_survives_daemon_loss(self):
+        from module_release import generation
+        p = self.cfg["modules"]["mcp"]
+        run = self.root/"2"
+        receipt = store.read(run/"apply.result")
+        (run/"maintenance.proof").unlink()
+        ident = "a"*64
+        claim = {k:receipt[k] for k in ("cid", "planSha256", "frameSha256")}
+        store.save(run/"maintenance-0.exec", dict(claim, execId=ident))
+        self.rt.api.return_value = dict(ID=ident, ContainerID=receipt["cid"], Running=False, ExitCode=0)
+        with public_output.scope(p, key_path=self.cfg["fingerprintKeyFile"]):
+            public_output.use_plan(store.read(run/"plan")["plan"])
+            def cycle():
+                module_operation.maintenance_proof(p, self.rt, run, receipt)
+            with patch.object(generation, "confirm_available", side_effect=[None, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    cycle()
+            self.rt.api.side_effect = AssertionError("completed worker repeated")
+            cycle()
+            self.assertEqual(store.read(run/"maintenance.proof"), dict(claim, status="SUCCEEDED"))
+
+    def test_lost_exec_is_not_a_success(self):
+        from module_release import generation
+        p = self.cfg["modules"]["mcp"]
+        run = self.root/"2"
+        receipt = store.read(run/"apply.result")
+        (run/"maintenance.proof").unlink()
+        old = "a"*64
+        claim = {k:receipt[k] for k in ("cid", "planSha256", "frameSha256")}
+        store.save(run/"maintenance-0.exec", dict(claim, execId=old))
+        processes = [["45", "serve"], ["46", "ouf-mcp maintenance-worker --once"]]
+        started = []
+
+        def api(method, path, body=None, *, missing=False):
+            if path == "/exec/"+old+"/json":
+                if missing:
+                    return None
+                raise install.Held("ENGINE_REQUEST_FAILED")
+            if path.endswith("/exec"):
+                return dict(Id="b"*64)
+            if "/top?" in path:
+                self.assertIn("pid,args", path)
+                return dict(Titles=["PID", "COMMAND"], Processes=processes)
+            if method == "POST":
+                started.append(path)
+                return
+            return dict(ID="b"*64, ContainerID=receipt["cid"], Running=False, ExitCode=0 if started else None)
+        self.rt.api.side_effect = api
+        with public_output.scope(p, key_path=self.cfg["fingerprintKeyFile"]):
+            public_output.use_plan(store.read(run/"plan")["plan"])
+            def cycle():
+                module_operation.maintenance_proof(p, self.rt, run, receipt)
+            doc = self.docs[receipt["cid"]]
+            doc["ExecIDs"] = [old]
+            with self.assertRaises(generation.Retry):
+                cycle()
+            self.assertFalse((run/"maintenance-0.lost").exists())
+            doc["ExecIDs"] = None
+            with self.assertRaises(generation.Retry):
+                cycle()
+            self.assertFalse((run/"maintenance-0.lost").exists())
+            processes.pop()
+            with self.assertRaises(generation.Retry):
+                cycle()
+            self.assertFalse((run/"maintenance.proof").exists())
+            self.assertEqual(store.read(run/"maintenance-0.lost"), store.read(run/"maintenance-0.exec"))
+            cycle()
+            self.assertEqual(started, ["/exec/"+"b"*64+"/start"])
+            self.assertEqual(store.read(run/"maintenance-1.exec")["execId"], "b"*64)
+            self.assertEqual(store.read(run/"maintenance.proof"), dict(claim, status="SUCCEEDED"))
+
+    def test_resume_native_ready_in_same_run(self):
+        self.publish_again("semantic", before_result=True)
+
+    def test_resume_mcp_after_result_in_same_run(self):
+        self.publish_again("mcp", before_result=False)
+        self.rt.api.assert_not_called()
+
+    def publish_again(self, name, *, before_result):
+        doc, _ = self.restart(name)
+        tip = self.root/f"module-{name}.installed"
+        run = self.root/store.read(tip)["run"]
+        p = self.cfg["modules"][name]
+        receipt = store.read(run/"apply.result")
+        stamp = receipt["planSha256"]
+        root = self.root/stamp
+        plan = store.read(root/"plan.json")
+        tip.unlink()
+        if before_result:
+            (run/"apply.result").unlink()
+        req = dict(run=run.name, module=name, operation="module-install", phase="apply", digest=stamp, windowRun="3")
+        store.save(self.root/"3"/(name+".plan"), dict(run=run.name, digest=stamp))
+        store.save(run/"plan.review", dict(request=dict(req, phase="plan", digest=mandate.intent(req))))
+        store.save(run/"plan", dict(status="PLANNED", planSha256=stamp, plan=plan), replace=True)
+        store.save(root/"install-intent.json", dict(module=name, planSha256=stamp, requestSha256="test"))
+        if name == "mcp":
+            store.save(self.root/"gateway-head", dict(status="APPLIED"))
+        self.rt.inspect.side_effect = lambda name, **kw: doc
+        with (public_output.scope(p, key_path=self.cfg["fingerprintKeyFile"]),
+              patch.object(d213, "active"), patch.object(d213, "guarded", side_effect=lambda w, f, *a:f(*a)),
+              patch.object(gateway_operation, "verified_catalogue"),
+              patch.object(module_operation, "validate_module_profiles"),
+              patch.object(install, "validate"), patch.object(install, "validate_profile_options"),
+              patch.object(install, "package", return_value={}),
+              patch.object(install, "approved_create", return_value={}),
+              patch.object(install, "install_claim", return_value=store.read(root/"install-intent.json")),
+              patch.object(install, "verify_frame"), patch.object(install, "installed_baseline"),
+              patch.object(module_operation, "close_history")):
+            public_output.use_plan(plan)
+            self.assertEqual(module_operation.ModuleInstall(self.cfg, self.root, req).execute("c"*64)["receipt"], receipt)
+        self.assertEqual(store.read(run/"apply.result"), receipt)
+        self.assertEqual(store.read(tip), dict(run=run.name, planSha256=stamp, phase="apply"))
+        self.rt.signal.assert_not_called()
+        self.rt.create.assert_not_called()
 
     def test_worker(self):
         module_operation.installed_worker(self.root, self.cfg)

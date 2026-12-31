@@ -1,8 +1,16 @@
-"""Offline checks for whole files. The caller has already hashed every object."""
+"""Offline checks for files and image layers. The caller has already hashed every object."""
+import gzip
+import hashlib
 import json
 import re
+import tarfile
+import zlib
 
 from . import gitproof
+
+
+# Same Linux x64 release as scripts/bootstrap-runner.sh (checked by the tests).
+RUNNER_SHA256 = "70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613"
 
 
 def public_images(lock):
@@ -97,12 +105,19 @@ def public_files(rows, path, plan, check):
                 continue
             check(expected == binding(row, row["sha256"]), row)
             public.add(name)
+    runner = "server/pacchetti/runner.tgz"
+    if (runner in by_name and by_name[runner]["module"] == "installation"
+            and by_name[runner]["sha256"] == RUNNER_SHA256):
+        public.add(runner)
+
     # Only byte-identical copies at the corresponding A5 paths.
     for name in list(public):
         if name.startswith("installation/d213/new/inbox/"):
             alias = "server/inbox/" + name.rsplit("/", 1)[1]
         elif name == "installation/m8.zip":
             alias = "server/inbox/" + by_name[name]["sha256"] + ".zip"
+        elif name.startswith("sources/"):
+            alias = "server/sorgenti/" + name.removeprefix("sources/")
         elif name.startswith("images/"):
             alias = "server/immagini/" + name.split("/",1)[1]
         else:
@@ -111,3 +126,49 @@ def public_files(rows, path, plan, check):
                 by_name[alias]["sha256"] == by_name[name]["sha256"]):
             public.add(alias)
     return public
+
+
+def base_layers(path, image_id):
+    """The registry receipt binds the entire save and its resolved image ID.
+    Only the config's ordered rootfs layers can be reused in another archive.
+    """
+    with tarfile.open(path) as archive:
+        def member(name):
+            item = archive.getmember(name)
+            if not item.isfile():
+                raise ValueError("Not a regular member")
+            return archive.extractfile(item)
+
+        with member("manifest.json") as stream:
+            image, = json.load(stream)
+        with member(image["Config"]) as stream:
+            config = stream.read()
+        if "sha256:" + hashlib.sha256(config).hexdigest() != image_id:
+            return set()
+        root = json.loads(config)["rootfs"]
+        if root["type"] != "layers":
+            return set()
+        result = set()
+        for name, diff in zip(image["Layers"], root["diff_ids"], strict=True):
+            with member(name) as stream:
+                raw = hashlib.file_digest(stream, "sha256").hexdigest()
+                if "sha256:" + raw != diff:
+                    stream.seek(0)
+                    with gzip.GzipFile(fileobj=stream) as plain:
+                        if "sha256:" + hashlib.file_digest(plain, "sha256").hexdigest() != diff:
+                            return set()
+                result.update((raw, diff.removeprefix("sha256:")))
+        return result
+
+
+def public_layers(rows, path, public):
+    layers = set()
+    for row in rows:
+        if (row["module"] == "images" and row["name"] in public
+                and re.fullmatch(r"images/base-[0-9]+\.tar", row["name"])):
+            try:
+                layers.update(base_layers(path(row), row["imageId"]))
+            except (tarfile.TarError, OSError, EOFError, zlib.error, KeyError, TypeError, ValueError):
+                # Unsupported save or missing proof: inspect the server image in full.
+                continue
+    return layers

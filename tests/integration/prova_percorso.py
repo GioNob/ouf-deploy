@@ -1622,26 +1622,50 @@ class Pilot:
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 
+def installed_module(folder, name, doc):
+    from scripts.a5.services import A2
+    from tools.site_profile import window
+    batch = load(folder/"d213.json")
+    plan = batch["modules"][name]
+    proof = window.install_receipt(batch, A2/"state", name)
+    require(proof and plan == load(folder/(name+".json")) and plan["module"] == name
+            and doc["Id"] == proof["cid"] and doc["Image"] == proof["imageId"] == plan["ci"]["imageId"]
+            and doc["Config"]["Labels"]["ouf.install.plan"] == proof["planSha256"], "Servizio estraneo")
+    return batch
+
+
+def resume_module(batch, name, rt, before):
+    from scripts.a5.services import A2
+    from tools.site_profile import recovery
+    recovery.resume_modules(batch, A2/"state", roles={name})
+    current = rt.inspect(batch["modules"][name]["container"])
+    require(current["Id"] == before[0] and current["State"]["Running"]
+            and current["State"]["StartedAt"] != before[1], "Riavvio")
+    return current["State"]["StartedAt"]
+
+
 def restart_service(pilot, root, lab, name, containers):
     require(name in ("onboarding","mcp"), "Servizio inatteso")
-    installed = root/("live" if name == "mcp" else "created")
-    plan = load(installed/(name+".json"))
+    folder = root/("live" if name == "mcp" else "created")
+    plan = load(folder/(name+".json"))
     rt = lab.instance.Docker(plan)
     doc = rt.inspect(plan["container"])
+    batch = installed_module(folder,name,doc)
     cid = doc["Id"]
-    require(cid in containers and doc["State"]["Running"] and doc["Image"] == plan["ci"]["imageId"]
-            and doc["Config"]["Labels"]["ouf.install.plan"] == load(root/(name+".approval"))["stamp"],
-            "Servizio estraneo")
     if not hasattr(pilot,"restarts"):
         pilot.restarts = {}
-    before = pilot.restarts.setdefault(name,[cid,doc["State"]["StartedAt"]])
+    if name not in pilot.restarts:
+        require(cid in containers and doc["State"]["Running"], "Servizio fermo prima della prova")
+        pilot.restarts[name] = [cid,doc["State"]["StartedAt"]]
+        pilot.remember()
+    before = pilot.restarts[name]
     require(before[0] == cid, "Container cambiato durante la ripresa")
-    pilot.remember()
-    if doc["State"]["StartedAt"] == before[1]:
-        lab.docker("restart", "--time", "15", cid, timeout=30)
-    pilot.retry(lambda: lab.health(installed, name))
+    if doc["State"]["Running"] and before[1] == doc["State"]["StartedAt"]:
+        lab.docker("stop", "--time", "15", cid, timeout=30)
+    since = resume_module(batch,name,rt,before)
+    pilot.retry(lambda: lab.health(folder, name))
     current = rt.inspect(plan["container"])
-    require(current["Id"] == cid and current["State"]["StartedAt"] != before[1], "Riavvio")
+    require(current["Id"] == cid and current["State"]["StartedAt"] == since, "Riavvio")
 
 
 class TermPilot(Pilot):
@@ -1900,6 +1924,10 @@ def external_review(root, site, refresh, lab, deadline, catalog):
         pilot.remember()
         return pilot.proof
     raise ValueError("Manca la revisione nella pagina THS")
+def application_receipt(batch, practice, lot):
+    from tools.module_release.contract import digest
+    return dict(distinta=digest(batch), practiceRef=practice, publicationRef=lot[1],
+                lotId=lot[2], sequenceNo=lot[3], visibleHash=lot[4])
 
 
 def run(root, site, refresh, phase, *, lab=None):
@@ -1927,8 +1955,9 @@ def run(root, site, refresh, phase, *, lab=None):
         first = exercise_public(site,phase,pilot,initial=True)
     if lab and pilot.exercise_references:
         lab.installed_pair(root,site,pilot)
+    proof = application_receipt(pilot.batch, pilot.practice[1], first)
     if not first_features.enabled("csvVersion"):
-        return first
+        return first, proof
     sample = pilot.sample.successor()
     update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
     update.predecessor = pilot
@@ -1975,7 +2004,7 @@ def run(root, site, refresh, phase, *, lab=None):
             checked.update(external_review(root,site,refresh,lab,pilot.end,update.catalog))
         lab.save(root/"funzioni.json",dict(binding=ontopia.hash_json(pilot.batch),checks=sorted(checked)))
     # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
-    return first
+    return first, proof
 
 
 def exercise_public(site, phase, pilot, *, initial=False):

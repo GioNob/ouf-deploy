@@ -1,4 +1,6 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
+import base64
+import hashlib
 import io
 import json
 import os
@@ -8,7 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import uuid
 import zipfile
 
@@ -20,7 +22,7 @@ import custode_macchina as custode
 import macchina_guest as guest
 import prova_macchina as bench
 import test_prova_macchina as fixture
-from scripts.a5 import consegna, destinazione, endpoints, lettura, machine, ripresa, services
+from scripts.a5 import consegna, destinazione, endpoints, ingresso, lettura, machine, ripresa, services
 from tools.module_release import postgres
 from tools.site_profile import access
 
@@ -60,6 +62,32 @@ class Lab(unittest.TestCase):
         self.assertEqual(len(servers), 1)
         self.assertIn("--property=NetworkNamespacePath=/run/netns/banco", servers[0])
         self.assertEqual(checked.call_args.args[0], ["resolvectl", "dns", "ens3", "192.0.2.2"])
+
+    def test_suspended_pc_moves_the_offline_clock_forward_only(self):
+        identity = "0"*12+"4"+"0"*3+"8"+"0"*15
+        cfg = dict(dnsName="banco.vm.test")
+        params = dict(runner=False, ambiente="laboratorio", custode="laboratorio")
+        (self.work/"SHA256SUMS").write_bytes(b"x")
+        pin = hashlib.sha256(b"x").hexdigest()
+        clock = [1000]
+        with patch.object(guest, "MEDIA", self.work), patch.object(guest, "read", side_effect=lambda p:
+                    params if p.name == "parametri.json" else cfg), \
+                patch.object(guest.Path, "read_text", return_value=identity), \
+                patch.object(guest.os, "uname", return_value=Mock(nodename="banco.vm.test"), create=True), \
+                patch.object(guest.time, "CLOCK_REALTIME", 0, create=True), \
+                patch.object(guest.time, "CLOCK_BOOTTIME", 7, create=True), \
+                patch.object(guest.time, "clock_gettime", return_value=5, create=True), \
+                patch.object(guest.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(guest.time, "clock_settime", side_effect=lambda _, now: clock.__setitem__(0, now),
+                             create=True) as moved, \
+                patch.object(guest.tempfile, "NamedTemporaryFile", return_value=MagicMock()), \
+                patch.object(guest.os, "replace") as saved:
+            guest.lab_session(identity, pin, "2800")
+            self.assertEqual(clock, [2800])
+            with self.assertRaises(TimeoutError):
+                guest.lab_session(identity, pin, "1000")
+            moved.assert_called_once()
+            saved.assert_called_once()
 
     def test_dns_setup_failure_is_visible_before_the_first_journal(self):
         cfg = dict(paths=dict(bundle=str(self.work/"packages")))
@@ -364,7 +392,12 @@ class Lab(unittest.TestCase):
             rt.return_value.inspect.return_value=doc
             with patch.object(lettura, "VOLATILE", self.work), self.assertRaises(TimeoutError), \
                     lettura.service(self.work,batch,"semantic","catalog"):
-                self.assertNotEqual(Path(os.environ["PGSERVICEFILE"]).parent, self.work)
+                file = Path(os.environ["PGSERVICEFILE"])
+                if sys.platform == "linux":
+                    self.assertEqual(file.parent, Path("/proc")/str(os.getpid())/"fd")
+                else:
+                    self.assertEqual(file.parent, self.work)
+                    self.assertTrue(file.is_file())
                 self.assertNotEqual(os.environ["PGSERVICEFILE"], "before")
                 if os.name == "posix":
                     text = Path(os.environ["PGSERVICEFILE"]).read_text()
@@ -431,6 +464,10 @@ class Lab(unittest.TestCase):
         lines = out.getvalue().splitlines()
         bad = [context+"/secret", context+" value=private", context.replace("gateway-head", PIN)]
         guest_result = guest.diagnostics(lines+bad)
+        custody = guest.diagnostics(["Fase moduli", "Custode sintetico: decisione rifiutata",
+                                     "Punto custode_macchina.py:199 ingresso.py:556"])
+        self.assertEqual("custode", custody["reason"])
+        self.assertIn("Punto custode_macchina.py:199 ingresso.py:556", bench.diagnosis(json.dumps(custody))["giornale"])
         self.assertEqual(guest_result["code"], "RELEASE_JOURNAL_UNVERIFIED")
         self.assertEqual(guest_result["log"], [context, "Punto "+point])
         guest_result["log"].extend(bad)
@@ -614,6 +651,65 @@ class Lab(unittest.TestCase):
             self.assertEqual(listener.call_count,2)
             listener.assert_called_with(table)
 
+            listener.side_effect = None
+            bad = endpoints.ssl.SSLCertVerificationError()
+            with patch.object(endpoints, "request", side_effect=[bad, (404,b"")]) as tls, \
+                    patch.object(endpoints.time, "sleep"):
+                self.assertEqual(app.apisix(True,PIN), PIN)
+                self.assertEqual(tls.call_count, 2)
+                self.assertEqual(tls.call_args_list[0], tls.call_args_list[1])
+            with patch.object(endpoints, "request", side_effect=bad), patch.object(endpoints,"READY_SECONDS",0), \
+                    self.assertRaises(endpoints.ssl.SSLCertVerificationError):
+                app.apisix(True,PIN)
+            with patch.object(endpoints.runtime,"inspect",return_value=["other"]), self.assertRaises(machine.Stop):
+                app.apisix(True,PIN)
+
+    def test_guest_selects_installation(self):
+        result = dict(versione="ouf.collaudo.v1", codice=0, aree={}, attese=0, incomplete=0, controlli=[])
+        with patch.object(guest, "BOOT") as boot, patch.object(guest, "read", return_value=dict(access=dict(codeRoot="."))), \
+                patch.object(guest.sp, "run", return_value=Mock(stdout=json.dumps(result),returncode=0)) as run:
+            boot.read_text.return_value = "boot"
+            for phase, mode in (("-", "leggi"), ("prova","installazione")):
+                guest.main("collaudo","completa","boot",phase,str(self.work),"-","-")
+                self.assertEqual(run.call_args.args[0][-3], mode)
+
+    def test_collector_after_boot(self):
+        from tools.site_profile import control
+        app = endpoints.Services.__new__(endpoints.Services)
+        app.h = Mock(state=dict(done=dict(gateway="gw",etcd="etcd")))
+        app.s = dict(root=str(self.work), dockerSocket="local", access=dict(installationId="lab",control=dict(uid=1)))
+        app.a, app.root = app.s["access"], self.work
+        app.start = Mock()
+        failed = subprocess.CompletedProcess([],0,b"ActiveState=failed\nSubState=failed\nResult=exit-code\n")
+        ok = subprocess.CompletedProcess([],0,b"ActiveState=inactive\nSubState=dead\nResult=success\n")
+        class Observed(Exception):
+            pass
+        self.enterContext(patch.object(services,"install_units"))
+        self.enterContext(patch.object(services,"enabled"))
+        self.enterContext(patch.object(endpoints.time,"sleep"))
+        self.enterContext(patch.object(control,"args",side_effect=Observed))
+        (self.work/"control-store").mkdir()
+        db = control.sqlite3.connect(self.work/"control-store"/control.STORE)
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE gateway_operational_collector_state(source,last_observed_at)")
+        for source in ("APISIX","ETCD"):
+            db.execute("INSERT INTO gateway_operational_collector_state VALUES(?,?)",(source,"1970-01-01T00:01:39+00:00"))
+        db.commit()
+        self.enterContext(patch.object(endpoints.time,"time",return_value=101))
+        def checks():
+            yield failed
+            yield ok  # sample still predates failure
+            db.execute("UPDATE gateway_operational_collector_state SET last_observed_at=? WHERE source='ETCD'",
+                       ("1970-01-01T00:01:41+00:00",))
+            db.commit()
+            yield ok
+        with patch.object(services.subprocess,"run",side_effect=checks()) as probe, self.assertRaises(Observed):
+            app.control(dict(cid="same"))
+        self.assertEqual(probe.call_count,3)
+        with patch.object(services.subprocess,"run",return_value=failed), patch.object(endpoints,"READY_SECONDS",0), \
+                self.assertRaises(services.ProbeFailed):
+            app.control(dict(cid="same"))
+
     def test_workflow_no_exports(self):
         import yaml
         doc = yaml.safe_load((REPO/".github/workflows/prova-macchina-completa.yml").read_text(encoding="utf-8"))
@@ -644,3 +740,98 @@ class Lab(unittest.TestCase):
         self.assertIn("--custode-sintetico",commands)
         for cmd in ("modello","raccogli","componi","controlla"):
             self.assertIn('"$KIT" '+cmd,commands)
+
+
+class Custody(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(os, "fchown", create=True))
+        work = self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        plan = dict(roles={"amministratore":"admin"}, confirmations=1, bundle={}, bundleSha256=custode.digest({}),
+                    proposals=[dict(arguments={}, sha256=custode.digest({}))])
+        batch = dict(access=dict(files={"authorization.json":"file"}), receipts=dict(onboarding={}))
+        done = dict.fromkeys(services.STEPS[:services.STEPS.index("moduli")])
+        done["banche"] = custode.digest(batch)
+        site = dict(realm="r", domain="p.test", iamHost="i.test", access=dict(codeRoot=str(custode.REPO)))
+        cfg = dict(iam=dict(admin="admin", callback="callback"))
+        self.host = SimpleNamespace(work=work, created=work, root=work, plan="installation", site=site, cfg=cfg,
+            inputs=dict(routes={}), state=dict(plan="installation", pending="moduli", done=done),
+            errors=[], local=True, c={})
+        for name, value in (("authorization",plan), ("d213",batch)):
+            ingresso.save(work/(name+".json"), value)
+        self.enterContext(patch.object(services, "private", side_effect=lambda p: json.loads(Path(p).read_bytes())))
+        self.enterContext(patch.object(services.m, "checked_file", return_value="file"))
+        self.enterContext(patch.object(ingresso, "probe", return_value=True))
+        self.module = dict(workflow="module-install.yml", step="udp", done=False)
+        self.steps = [dict(done=True, workflow="gateway-release.yml") for _ in range(5)]+[self.module]
+        self.enterContext(patch.object(services.window, "window", return_value=dict(steps=self.steps)))
+
+    def review(self):
+        return custode.decide(self.host, "Ingresso amministrativo verificato. Usare ingresso.py")
+
+    def test_journal_after_avvio(self):
+        with patch.object(custode, "approve", side_effect=lambda h,r:r[0]) as vote:
+            self.assertIsNone(self.review())
+            ingresso.prepare(self.host)
+            self.steps[4]["done"] = False
+            self.assertIsNone(self.review())
+            self.steps[4]["done"] = True
+            self.assertEqual(self.review(), "human-bootstrap")
+            with patch.object(services.m, "checked_file", return_value="substitution"), self.assertRaises(ValueError):
+                self.review()
+            self.assertEqual(vote.call_count, 1)
+
+    def test_only_the_enrolled_administrator_can_publish(self):
+        uid = str(uuid.uuid4())
+        ingresso.save(self.work/"identita.json", dict(id=uid, roles=["amministratore"]))
+        session = Mock(public="public", issuer="issuer", clients=dict(ths="client"))
+        scopes = [ingresso.step.ADMIN]
+        result = dict(sub=uid, iss=session.issuer, azp="client", scope=" ".join(scopes), exp=4102444800)
+        def issued(*_):
+            return dict(access_token="h."+base64.urlsafe_b64encode(json.dumps(result).encode()).decode().rstrip("=")+".s")
+        session.authorize.side_effect = issued
+        self.assertEqual(custode.login(self.host,session,"ths",scopes,None), issued()["access_token"])
+        session.send.assert_not_called()
+        session.authorize.assert_called_once_with(scopes,"amministratore","ths","public/login/oauth2/code/ouf-ths")
+        for change in (dict(sub=str(uuid.uuid4())),dict(iss="other"),dict(azp="other"),dict(scope="")):
+            with patch.dict(result,change), self.assertRaises(ingresso.Check):
+                custode.login(self.host,session,"ths",scopes,None)
+
+    def test_publication_interrupted_then_active(self):
+        ingresso.prepare(self.host)
+        ingresso.save(self.work/"identita.json", dict(id=str(uuid.uuid4()), roles=["amministratore"]))
+        session = Mock(internal="internal", public="public")
+        session.project.return_value = dict(bootstrap=False)
+        self.enterContext(patch.object(custode, "people", return_value=session))
+        self.enterContext(patch.object(ingresso.lettura, "service"))
+        self.enterContext(patch.object(ingresso.ontopia_check, "query", return_value=dict(proposals=[dict(state="PUBLISHED")])))
+        self.enterContext(patch.object(ingresso, "retire"))
+        self.enterContext(patch.object(ingresso, "verified_token", return_value="issued"))
+        now = self.enterContext(patch.object(ingresso.step.time, "time", return_value=100))
+        publish = dict(action="HUMAN_PUBLISH", path="publish", body={})
+        self.enterContext(patch.object(ingresso.step, "next_action", side_effect=[
+            publish, publish, dict(action="REMOVE_TEMPORARY_SCOPE"), dict(action="CLOSE_BOOTSTRAP_SESSION"),
+            dict(action="PREPARE")]))
+        self.enterContext(patch.object(ingresso.step, "advance", side_effect=[
+            dict(action="HUMAN_THS", approvalPath="card", revision=1, proposedHash="hash"), dict(action="ALIGNED")]))
+        with self.assertRaises(TimeoutError):
+            self.review()
+        self.assertFalse((self.work/"human-bootstrap.sha256").exists())
+        now.return_value += 60
+        session.send.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.review()
+        self.assertTrue((self.work/"pubblica.decision.json").exists())
+        now.return_value += 60
+        self.assertEqual(self.review()[0], "human-bootstrap")
+        self.assertEqual(session.send.call_count, 1)
+        self.assertEqual([c.args[1] for c in ingresso.retire.call_args_list],
+                         ["REMOVE_TEMPORARY_SCOPE","CLOSE_BOOTSTRAP_SESSION"])
+        self.assertIsNone(self.review())
+        self.module["done"] = True
+        self.assertIsNone(self.review())
+        with patch.object(services, "bootstrap_state", return_value=(False,True)):
+            services.Host.authorization(self.host, False)
+            self.assertEqual(self.review()[0], "human-active")
+            services.Host.authorization(self.host, True)
+        session.execute.assert_called_once()
+        self.assertTrue((self.work/"ingresso.ristretto").exists())

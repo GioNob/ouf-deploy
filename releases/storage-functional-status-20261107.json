@@ -5,15 +5,43 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
-  "csvExternalDiscovery1294": {
+  "releaseKit1315": {
     "dateLocal": "2026-12-31",
     "status": "OFFLINE_ONLY",
-    "document": "docs/OUF_CSV_EXTERNAL_DISCOVERY_1294.md",
-    "contract": "CSV_EXTERNAL_DISCOVERY_V2",
-    "gateway1302": "THS_DISCOVERY_PATHS_MISSING",
-    "postgresExecuted": false,
-    "functionalRehearsalExecuted": false,
-    "releaseSelectionChanged": false,
+    "passed": 60,
+    "workflowVerified": false
+  },
+  "a5Rehearsal1314": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_PROVA_GENERALE_1314.md",
+    "passed": 418,
+    "skipped": 4,
+    "plannedInterruptions": 6,
+    "workflowVerified": false,
+    "applicationPathVerified": false
+  },
+  "a5Machine1307": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_PROVA_MACCHINA_1307.md",
+    "passed": 258,
+    "skipped": 1,
+    "machineVerified": false,
+    "applicationPathVerified": false
+  },
+  "a5ModuleResume1306": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_RIPRESA_MODULI_1306.md",
+    "tests": ["tests/test_module_resume.py", "tests/test_first_install_checks.py", "tests/test_module_release_generation_install.py"],
+    "siteChanged": false
+  },
+  "a5GatewayOpening1305": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "tests": ["tests/test_gateway_opening.py", "tests/test_first_install_checks.py"],
+    "report": "docs/OUF_GATEWAY_RIPRESA_1305.md",
     "siteChanged": false
   },
   "a5GatewayRefusal1281": {

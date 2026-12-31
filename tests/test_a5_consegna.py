@@ -245,7 +245,7 @@ class Delivery(unittest.TestCase):
         from contextlib import redirect_stdout
         from io import StringIO
         from tools.site_profile import postgres
-        options = dict(memoryMiB=1024, sharedBuffersMiB=192, maxConnections=96)
+        options = dict(memoryMiB=1024, sharedBuffersMiB=192, maxConnections=104)
         self.param.write_bytes(kit.encode(dict(self.p, postgres=options)))
         kit.build(self.folder, self.param)
         before = kit.hashes(self.folder)

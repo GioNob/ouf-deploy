@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/prova-generale.yml
       - scripts/a5/**
+      - scripts/install-ouf-a2.py
+      - tests/integration/custode_macchina.py
       - scripts/ouf-salute
       - ops/systemd/ouf-salute.*
       - tools/site_health/**
@@ -240,6 +242,18 @@ jobs:
             command -v google-chrome
             sudo /usr/bin/python3 -m pip install --target /lab/browser playwright==1.52.0
           fi
+          # A2 validates the installed library against HEAD in a root-owned checkout.
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin ouf-lab-a2
+          # Hosted images leave /opt open to everyone. A server does not, and A5 refuses it.
+          sudo chown root:root /opt
+          sudo chmod 0755 /opt
+          # The A2 installer checks every sudoers file. The hosted one has its own loose mode.
+          sudo find /etc/sudoers.d -type f -exec chmod 0440 {} +
+          sudo /usr/sbin/visudo -c
+          sudo test ! -e /opt/ouf-rehearsal
+          sudo cp -R --no-preserve=ownership "$GITHUB_WORKSPACE" /opt/ouf-rehearsal
+          sudo chmod -R go-w /opt/ouf-rehearsal
+          test "$(sudo git -C /opt/ouf-rehearsal rev-parse HEAD)" = "$GITHUB_SHA"
           sudo python3 - <<'PY'
           import json, pathlib
           path = pathlib.Path("/etc/docker/daemon.json")
@@ -285,12 +299,10 @@ jobs:
         if: matrix.prova == 'estensioni'
         timeout-minutes: 50
         run: bash "$STEP" estensioni
-      - name: Simulazione della finestra
+      - name: Ricevute della finestra D-213
         if: matrix.prova == 'funzionale'
         timeout-minutes: 2
-        run: |
-          sudo /usr/bin/python3 -B -m tools.site_profile.operations simulate /var/lib/ouf-lab-csv732/live \
-            < "$RUNNER_TEMP/prova.log"
+        run: bash "$STEP" finestra
       - name: Diagnostica prima dello spegnimento
         timeout-minutes: 2
         if: failure()

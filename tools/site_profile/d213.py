@@ -853,7 +853,9 @@ def main(argv=None, *, baseline_frame=None, propagate=False, bench=False):
         if propagate:
             raise
         message = "Manca file della distinta o cartella di uscita — gestore"
-    except (TimeoutError, subprocess.TimeoutExpired, generation.Retry):
+    except (TimeoutError, subprocess.TimeoutExpired, generation.Retry) as exc:
+        if isinstance(exc, TimeoutError) and exc.errno is None and exc.args:
+            print(exc, file=sys.stderr)  # Names the check still waiting, see ontopia_check.wait_for.
         print("Attesa della verifica. Riprendere con le stesse approvazioni.", file=sys.stderr)
         return 75
     except OSError:

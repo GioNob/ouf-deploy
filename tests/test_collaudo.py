@@ -257,6 +257,66 @@ class Audit(unittest.TestCase):
         self.assertEqual(doc["aree"]["Percorso umano"][UNKNOWN], 1)
         self.assertEqual(doc["aree"]["Percorso umano"]["provato"], 0)
 
+    def test_installazione_limits_only_application(self):
+        with patch.object(main, "prove") as exercise:
+            doc = self.audit("installazione")
+            self.assertEqual((doc["codice"], doc["incomplete"]), (0, 0))
+            exercise.assert_called_once()
+            row, = [r for r in doc["controlli"] if r["area"] == "Percorso umano"]
+            self.assertTrue(row["limite"])
+            self.assertEqual(row["esito"], UNKNOWN)
+            self.assertNotIn("lotto", doc["impronte"])
+            self.assertEqual(self.audit("prova")["codice"], 3)
+            self.src.discovery = Mock(side_effect=TimeoutError)
+            self.assertEqual(self.audit("installazione")["codice"], 75)
+            self.src.discovery.side_effect = ValueError
+            self.assertEqual(self.audit("installazione")["codice"], 3)
+            self.src.acl["ownerOnly"] = False
+            self.assertEqual(self.audit("installazione")["codice"], 2)
+
+    def test_health_grants_after_bench_configuration(self):
+        from tools.collaudo import prove_data
+        from tools.site_health import cli
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            site = dict(self.src.site, root=str(root/"new"), dockerSocket="local",
+                        modules=dict(semantic=dict(database="db", role="app")))
+            peer = dict(dockerSocket="local", system="S", postgresCid="a"*64, planSha256="P")
+            rec = dict(site["modules"]["semantic"], status="CREATED", module="semantic", databaseOid=1,
+                       roleOid=2, system="S", instanceSha256="P", postgresCid="a"*64)
+            batch = dict(strategy="D-213", status="CREATED", instanceReceipt=peer, receipts=dict(semantic=rec),
+                         inventories=dict(semantic=dict(artifact={})), modules=dict(semantic=dict(install={})),
+                         authorizationSha256=digest(site["authorization"]),
+                         access=dict(inputSha256=digest(site["access"]), files={}))
+            for file, value in (("live/d213.json",batch), ("new/inbox/sito.json",site)):
+                (root/file).parent.mkdir(parents=True)
+                (root/file).write_text(json.dumps(value))
+            config = root/"salute.json"
+            with patch.object(cli, "CONFIG", config), patch.object(readers.instance, "local", return_value=[]), \
+                    patch("subprocess.run", return_value=Mock(returncode=0, stdout=b"{}")) as run:
+                def query(src, sql):
+                    src.sql("semantic", sql)
+                    return run.call_args.kwargs["input"].decode()
+                self.assertEqual(query(readers.Installed(root, True), readers.ACL), readers.ACL)
+                self.assertIn("reader="+readers.reader_name("semantic",rec),run.call_args.args[0])
+                config.write_text(json.dumps(dict(root=site["root"],
+                    batchSha256=readers.d213.sha((root/"live/d213.json").read_bytes()))))
+                src = readers.Installed(root, True)
+                for sql in (readers.ACL, readers.postgres.GENERATION_SQL, prove_data.GRANTS):
+                    actual = query(src, sql)
+                    self.assertIn(digest(["ouf_salute_semantic", rec]), actual)
+                    self.assertIn("rolname='ouf_salute_semantic'", actual)
+                    self.assertIn("IS NOT DISTINCT FROM", actual)
+                    self.assertIn("NOT rolsuper", actual)
+                    self.assertNotIn(digest(["ouf_salute_semantic", dict(rec,roleOid=3)]), actual)
+                    if sql != prove_data.GRANTS:
+                        self.assertIn("privilege_type='CONNECT' AND NOT is_grantable", actual)
+                with patch.object(src, "sql", return_value=False), self.assertRaises(readers.Drift):
+                    src.schema_matches("semantic")
+                config.write_text(json.dumps(dict(root=site["root"], batchSha256="other")))
+                with self.assertRaises(readers.Drift):
+                    readers.Installed(root, True)
+
     def test_human_receipt(self):
         report = Report("percorso")
         lot = ("NEVER_RENDER", "publication", "lot", 1, "sha256:"+"a"*64, 3)

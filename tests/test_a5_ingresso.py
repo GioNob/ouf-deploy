@@ -725,6 +725,24 @@ class Ingresso(unittest.TestCase):
                     self.fail("partial grant")
             self.assertEqual([c.args[1] for c in revoke.call_args_list],list(names)+list(reversed(names)))
 
+    def test_closes_sessions_in_every_format_of_the_issuer(self):
+        from scripts.a5 import ingresso
+        for ident in ("Pu4QSNkRinop2qRtAOiy97lz","8ba61cd9-bb5b-4e70-8cec-dee8c70ba439"):
+            calls=[]
+            def admin(path,method="GET",**_):
+                calls.append((method,path))
+                return Mock(json=lambda:[dict(id=ident,userId="person")])
+            with patch.object(ingresso,"client_path",return_value="clients/x"):
+                ingresso.retire(Mock(admin=admin),"CLOSE_BOOTSTRAP_SESSION",dict(id="person"))
+                self.assertEqual(calls[-1],("DELETE","sessions/"+ident))
+                with self.assertRaises(services.Stop):
+                    ingresso.retire(Mock(admin=admin),"CLOSE_BOOTSTRAP_SESSION",dict(id="another"))
+        for ident in ("../clients","",None):
+            with self.subTest(ident), patch.object(ingresso,"client_path",return_value="clients/x"), \
+                    self.assertRaises(services.Stop):
+                ingresso.retire(Mock(admin=lambda *_:Mock(json=lambda:[dict(id=ident,userId="person")])),
+                                "CLOSE_BOOTSTRAP_SESSION",dict(id="person"))
+
     def test_browser_pkce_without_socket(self):
         import base64
         import hashlib
@@ -733,16 +751,18 @@ class Ingresso(unittest.TestCase):
         from scripts.a5 import ingresso
         session=Mock(public="https://api.test", issuer="https://iam.test/realms/r", clients={"ths":"client"})
         session.read.return_value="fixture"
-        claims=dict(active=True,sub="person",client_id="client",iss=session.issuer,scope="openid admin")
+        claims=dict(sub="person",azp="client",iss=session.issuer,scope="openid admin",exp=4102444800)
         state={}
+        def issued():
+            return "h."+base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")+".s"
         def send(url,method,data):
             if url.endswith("/token"):
                 challenge=base64.urlsafe_b64encode(hashlib.sha256(data["code_verifier"].encode()).digest())
                 self.assertEqual(challenge.decode().rstrip("="),state["code_challenge"][0])
                 self.assertEqual(data["code"],"fixture")
-                return Mock(json=lambda:dict(access_token="issued"))
-            self.assertTrue(url.endswith("/token/introspect"))
-            return Mock(json=lambda:claims)
+                return Mock(json=lambda:dict(access_token=issued()))
+            # Keycloak refuses the introspection of a token whose audience is another service.
+            self.fail(url)
         session.send.side_effect=send
         def server(address,handler):
             def handle():
@@ -761,10 +781,11 @@ class Ingresso(unittest.TestCase):
         self.enterContext(patch.object(ingresso,"callback",return_value=nullcontext("http://localhost:8080/ritorno")))
         self.enterContext(patch.object(ingresso.services,"private",return_value=dict(id="person")))
         self.enterContext(patch.object(ingresso,"Listener",side_effect=lambda a,h:nullcontext(server(a,h))))
-        self.assertEqual(ingresso.login(self.host,session,"ths",["admin"],8080),"issued")
-        claims["sub"]="other"
-        with self.assertRaises(services.Stop):
-            ingresso.login(self.host,session,"ths",["admin"],8080)
+        self.assertEqual(ingresso.login(self.host,session,"ths",["admin"],8080),issued())
+        for change in (dict(sub="other"),dict(azp="other"),dict(iss="other"),dict(scope="openid"),dict(scope="admin more"),
+                       dict(exp=1),dict(exp=None)):
+            with self.subTest(change), patch.dict(claims,change), self.assertRaises(ingresso.Check):
+                ingresso.login(self.host,session,"ths",["admin"],8080)
 
     def test_external_materials(self):
         from scripts.a5 import machine

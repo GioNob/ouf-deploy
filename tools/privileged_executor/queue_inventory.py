@@ -109,8 +109,7 @@ class Queue:
         search = pin["search"]
         args = [search["kind"], search["intent"], ["it", "en"]]
         identity = fingerprint([frame["generation"], frame["digest"], pin["mirror"], *args[:2], search["iri"]])
-        spec = dict(search, tenant=pin["tenant"], identity=identity, frame=frame,
-                    legacy=fingerprint(args + [[]]), current=fingerprint(args))
+        spec = dict(search, tenant=pin["tenant"], identity=identity, frame=frame, current=fingerprint(args))
         binding = json.dumps(spec).encode().hex()
         local_only = """
           AND NOT EXISTS (
@@ -133,7 +132,7 @@ class Queue:
           requested_artifact_type=p->>'kind' AND intent=p->>'intent' AND preferred_languages=ARRAY['it','en']
           AND check_info->>'tenant'=p->>'tenant' AND check_info->>'digest'=p->>'identity'
           AND NOT (policy ? 'discoveryContext') AND policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb{local_only}
-          AND policy->'legacyProviderIds'='[]'::jsonb AND request_fingerprint=p->>'legacy'
+          AND NOT (policy ?| ARRAY['legacyProviderIds','v32ProviderId']) AND request_fingerprint=p->>'current'
           AND policy->'requestFingerprint'=jsonb_build_object('version',2,'sha256',p->>'current')
           AND idempotency_key_hash=encode(sha256(convert_to('selfcheck:v1:'||(p->>'identity')||':'||
               (check_info->>'attempt'),'UTF8')),'hex'),

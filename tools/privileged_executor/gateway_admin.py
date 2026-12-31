@@ -119,7 +119,7 @@ def node_hosts(resource):
         raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
-def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=None):
+def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=None, absent=()):
     local, external, required = {}, set(), set()
     # Resolve shared services/upstreams from every live route. Orphans remain
     # mandatory. A disabled reference cannot override an enabled reference.
@@ -158,6 +158,7 @@ def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=
     engine = Docker(profile)
     owners = shared_endpoints(engine, identity["cid"])
     semantic = profile["values"].get(SEMANTIC_BINDING)
+    waited = {profile["values"]["services.bindings."+name].removesuffix(".").lower() for name in absent}
     for host, resource in local.items():
         candidates = owners.get(host, {})
         if not candidates:
@@ -167,7 +168,7 @@ def check_upstreams(profile, semantic_profile, identity, resources, *, deferred=
             peer = engine.inspect(host, missing=True)
             if peer and peer["State"]["Running"]:
                 raise upstream_error("GATEWAY_UPSTREAM_MISMATCH", resource)
-            if host in mandatory or peer:
+            if host in mandatory and host not in waited or peer:
                 raise upstream_error("GATEWAY_UPSTREAM_UNRESOLVED", resource)
             deferred.append(host)
             continue

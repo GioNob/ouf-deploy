@@ -95,6 +95,9 @@ def validate(root, rows):
 
 def audit(root, rows, plan, *, context=None):
     public = proof.public_files(context or rows, lambda r: root / location(r), plan, identity)
+    layers = set()
+    if any(r["name"].startswith("server/immagini/") for r in rows):
+        layers = proof.public_layers(context or rows, lambda r: root / location(r), public)
     known = {}
     for row in rows:
         if row["name"] in public:
@@ -116,7 +119,14 @@ def audit(root, rows, plan, *, context=None):
             continue
         embedded = known if name.startswith("verification/") or name in (
             "ouf-kit.pyz", "server/sorgenti/avvio.tar") else None
-        for trail, rule in safety.findings(root / location(row), name, embedded):
+        allowed = set()
+        if module == "installation" and name.startswith("server/immagini/") and name.endswith(".tar"):
+            allowed.update(layers)
+            if name == "server/immagini/weed.tar":
+                digest = plan.get("seaweed", {}).get("image", {}).get("layerDigest", "")
+                if re.fullmatch("sha256:[a-f0-9]{64}", digest):
+                    allowed.add(digest[7:])
+        for trail, rule in safety.findings(root / location(row), name, embedded, layers=allowed):
             report(module, name, trail, rule)
     if problems:
         raise Invalid("Contenuto non distribuibile\n" + "\n".join(problems))

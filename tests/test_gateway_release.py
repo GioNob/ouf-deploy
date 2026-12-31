@@ -897,6 +897,25 @@ class PublishedGateway(unittest.TestCase):
             with self.assertRaisesRegex(mandate.Held, "UNRESOLVED"):
                 gateway_admin.check_upstreams({"values": self.values}, {}, {"cid": "gw"}, resources, deferred=[])
 
+    def test_active_route_waits_only_for_a_peer_not_yet_installed(self):
+        rows = [dict(kind="routes", id="r", body=dict(status=1, upstream=dict(nodes={"peer:8080": 1})))]
+        def check(**options):
+            found = []
+            values = {"services.bindings.later":"Peer.", "services.bindings.another":"other"}
+            gateway_admin.check_upstreams({"values": values}, {}, {"cid": "gw"}, rows, deferred=found, **options)
+            return found
+        with patch.object(gateway_admin, "Docker") as engine, patch.object(gateway_admin, "shared_endpoints", return_value={}):
+            engine.return_value.inspect.return_value = None
+            self.assertEqual(check(absent={"later"}), ["peer"])
+            for other in ((), {"another"}):
+                with self.assertRaisesRegex(mandate.Held, "UNRESOLVED"):
+                    check(absent=other)
+            # Present on the wrong network, or stopped: not an absent peer.
+            for running, code in ((True, "MISMATCH"), (False, "UNRESOLVED")):
+                engine.return_value.inspect.return_value = dict(State=dict(Running=running))
+                with self.assertRaisesRegex(mandate.Held, code):
+                    check(absent={"later"})
+
 
 class Phases(unittest.TestCase):
     def setUp(self):
@@ -1711,6 +1730,11 @@ class Phases(unittest.TestCase):
         journal = store.read(self.root / "70" / "gateway.plan")
         self.assertIn("mcp", journal["deferredUpstreams"])
         self.assertNotIn("onboarding", journal["deferredUpstreams"])
+        # Semantic is installed after AVVIO and APERTO waits for its catalog. Onboarding confirms
+        # that catalog only by reading it back here, so these two routes can never start closed.
+        status = {r["id"]:r["after"]["status"] for r in journal["rows"] if r["kind"] == "routes" and r["after"]}
+        for name in ("row-model-catalog", "row-model-catalog-changed"):
+            self.assertEqual(status[name], 1, name)
         invoke_client(plan, self.root / "summary", self.root / "output")
         summary = (self.root / "summary").read_text(encoding="utf-8")
         logout = any(r["id"] == "authorization-ths-logout" and r["after"]["status"] for r in journal["rows"])
@@ -1732,7 +1756,7 @@ class Phases(unittest.TestCase):
         self.assertEqual(self.admin.writes.count(self.admin.writes[0]), 1)
         self.assertEqual(self.admin.data["routes", "authorization-ths-page"]["status"], 1)
         self.assertEqual(self.admin.data["routes", "public-mcp-endpoint"]["status"], 0)
-        self.assertEqual(self.admin.data["routes", "row-model-catalog"]["status"], 0)
+        self.assertEqual(self.admin.data["routes", "row-model-catalog"]["status"], 1)
         before = deepcopy(self.admin.data)
         req = dict(self.new_plan_request("72"), opening="chatbot")
         req["digest"] = mandate.intent(req)

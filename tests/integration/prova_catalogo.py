@@ -325,6 +325,8 @@ def restore(root, records):
 
 def review(pilot, ref, card, scenarios, lab, since):
     """Drive the installed page. Every resource goes through the same verified Lab session."""
+    # The rehearsal runs Python isolated: PYTHONPATH is ignored, so name the folder here.
+    sys.path.append("/lab/browser")
     from playwright.sync_api import sync_playwright
     from prova_percorso import REVIEW, LABEL_PROPERTY
     from tools.site_profile.catalogues import configuration

@@ -169,6 +169,7 @@ def gateway_config(config, role, readers):
     nginx = config["nginx_config"]
     require(config["apisix"]["lua_module_hook"] == "ouf_json_precision"
             and config["apisix"]["extra_lua_path"] == "/usr/local/apisix/conf/?.lua"
+            and config["apisix"].get("data_encryption") == dict(enable_encrypt_fields=False)
             and int(nginx["http"]["client_max_body_size"]) == csv_limits.BYTES,
             "Configurazione Gateway")
     location = nginx["http_server_location_configuration_snippet"].splitlines()
@@ -197,7 +198,7 @@ def installed(src):
         fmt = "[{{json .HostConfig}},{{json .Image}},{{json .Mounts}},{{json .State.Running}}]"
         host, image, mounts, running = json.loads(src.service(role, "inspect", "-f", fmt))
         require(running and host.get("Memory") == row["memoryBytes"], "Stato o limite diverso")
-        compare(role, host)
+        compare(role, host, bench=src.bench)
         protections.verify(role, row["memoryBytes"], host)
         if role in ("gateway", "public"):
             import yaml

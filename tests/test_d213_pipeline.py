@@ -567,6 +567,8 @@ class Pipeline(unittest.TestCase):
             import re
             binding = json.loads(bytes.fromhex(re.search(r"decode\('([a-f0-9]+)'", sql)[1]))
             self.assertEqual(binding["identity"], "2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f")
+            # Same vector as DiscoverySelfcheckRuntimeTest in Semantic, which writes this row.
+            self.assertEqual(binding["current"], "81be63ca2eee6578e5da907b494a8d37bafe6c662aa8c9a933559dd60cf78174")
 
     def test_worker_postgresql(self):
         """Opt-in, read-only on a separate PostgreSQL 17 with Semantic migrations."""
@@ -597,10 +599,28 @@ class Pipeline(unittest.TestCase):
         frame = dict(oid=oid, generation=7, digest="a"*64)
         with self.assertRaisesRegex(mandate.Held, "PENDING"):
             reader.worker(pin, frame)
-        # 772 Java vector, no INSERT, no changes to the Semantic schema.
+
+    def test_worker_rows(self):
+        """The reader against rows shaped like Semantic's, on any empty PostgreSQL. suite-installatore.yml always runs it."""
+        import os
+        import subprocess
+        from test_privileged_executor import queue
+        dsn = os.environ.get("OUF_TEST_SQL")
+        if not dsn:
+            self.skipTest("Serve un PostgreSQL vuoto in OUF_TEST_SQL")
+        reader = queue.Queue({}, "")
+        pin = dict(tenant="city", mirror="b"*64, search=dict(kind="CLASS", intent="Indirizzo",
+                   iri="https://w3id.org/italia/onto/CLV/Address"))
+        def query(sql):
+            proc = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", dsn],
+                input="BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; "+sql+"; ROLLBACK;",
+                text=True, capture_output=True, timeout=15, check=True)
+            return [json.loads(row) for row in proc.stdout.splitlines()]
+        oid, = query("SELECT to_json(oid::text) FROM pg_database WHERE datname=current_database()")
+        frame = dict(oid=oid, generation=7, digest="a"*64)
         args = ["CLASS", "Indirizzo", ["it", "en"]]
         policy = dict(frameDigest=frame["digest"], frameGeneration=7, admittedProviderIds=["ONTOPIA_MIRROR"],
-                      legacyProviderIds=[], requestFingerprint=dict(version=2, sha256=mandate.digest(args)),
+                      requestFingerprint=dict(version=2, sha256=mandate.digest(args)),
                       selfcheck=dict(tenant="city", attempt=1,
                           digest="2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f"))
         samples = {
@@ -608,7 +628,7 @@ class Pipeline(unittest.TestCase):
             "discovery_request": f"""SELECT 'r' request_id, 'ouf-discovery-selfcheck' created_by_subject,
                 'SUCCEEDED' state, 1 worker_generation, 'CLASS' requested_artifact_type, 'Indirizzo' intent,
                 ARRAY['it','en'] preferred_languages, '{json.dumps(policy)}'::jsonb provider_policy,
-                '{mandate.digest(args+[[]])}' request_fingerprint,
+                '{mandate.digest(args)}' request_fingerprint,
                 '4f8f195a370ff18988fd90323f62d83dfddced3e92b35e67ebf0646e021dc0de' idempotency_key_hash""",
             "discovery_candidate": f"""SELECT 'r' request_id, 'ONTOPIA_MIRROR' provider_id,
                 'CLASS' artifact_type, '{pin["search"]["iri"]}' canonical_uri,
@@ -628,6 +648,8 @@ class Pipeline(unittest.TestCase):
         for table, old, new, cause in (
                 ("request", "4f8f195a", "ffffffff", "REQUEST_DRIFT"),
                 ("request", "'it','en'", "'en','it'", "REQUEST_DRIFT"),
+                ("request", '"frameGeneration"', '"legacyProviderIds": [], "frameGeneration"', "REQUEST_DRIFT"),
+                ("request", '"frameGeneration"', '"discoveryContext": {}, "frameGeneration"', "REQUEST_DRIFT"),
                 ("request", "'SUCCEEDED'", "'FAILED'", "REQUEST_FAILED"),
                 ("request", "1 worker", "0 worker", "WORKER_INVALID"),
                 ("candidate", "ONTOPIA_MIRROR", "other", "RDF"),

@@ -109,6 +109,16 @@ class Capacity(unittest.TestCase):
                 self.assertIn(f"CONNECTION LIMIT {limit} ", query)
         self.assertEqual(bootstrap.preparation({}, {"sourceCid":"existing"}), bootstrap.PREPARE)
 
+    def test_migrations_fit_beside_a_full_pool(self):
+        from tools.module_release import flyway, pg_capacity
+        binding = dict(urlEnv="X_DB_URL", userEnv="X_DB_USER", schema="x")
+        spring = flyway.spring_properties(binding, dict(X_DB_URL="jdbc:postgresql://pg.test/x", X_DB_USER="x", X_DB_PASSWORD="y"))
+        self.assertIn("url", spring["flyway"])  # Its own connections, outside the pool.
+        for module in ("onboarding", "udp", "ingestion", "semantic"):
+            self.assertGreaterEqual(pg_capacity.CONNECTIONS[module], pg_capacity.POOL+3, module)
+        smallest = pg_capacity.plan(2048, 1)["values"]
+        self.assertGreaterEqual(smallest["maxConnections"], sum(pg_capacity.CONNECTIONS.values())+8)
+
     def test_machines(self):
         from tools.module_release import pg_capacity as pg
         for size, cpus, quota in [(4096, 2, 1024), (16384, 4, 4096), (65536, 16, 16384)]:
