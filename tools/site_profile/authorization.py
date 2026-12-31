@@ -133,6 +133,9 @@ RELEASED = ("chatbot-source-review-capabilities", "r4a-semantic-human-capabiliti
 RELEASER = "src/main/java/it/comune/trieste/ouf/onboarding/authorization/ReleaseCapabilityRegistration.java"
 # Declared by Onboarding behind switches that this installer never turns on.
 UNRELEASED = {"original-custody-capabilities"}
+# Everything this module reads from Onboarding, shipped as is by the delivery.
+ONBOARDING_SOURCES = tuple(dict.fromkeys((RELEASER, "contracts/row-control-routes.schema.json",
+    *("catalogue/"+name+".json" for name in (*ONBOARDING_CATALOGUES, *RELEASED)))))
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
 
