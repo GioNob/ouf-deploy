@@ -1001,6 +1001,18 @@ class Host:
             from scripts.a5 import salute
             return salute.install(self)
         service = endpoints.Services(self)
+        resume_modules = recovery.resume_modules
+        if pending == "apertura" and step in ("proxy", "moduli", "apertura") and self.local:
+            from functools import partial
+            from scripts.a5 import local_a2
+            opening = partial(local_a2.private_opening, self)
+            if step == "proxy":
+                # The final selectors may be on disk before APPLIED.
+                from tools.platform_restart import identity
+                with identity.release_locks([dict(executorRoot=A2)], exclusive=True):
+                    opening(A2/"state")
+            else:
+                resume_modules = partial(resume_modules, opening=opening)
         if "avvio" in done:
             if step == "avvio":
                 return self.boot()
@@ -1069,7 +1081,7 @@ class Host:
                 batch = self.compile(self.created)
                 require(contract.digest(batch) == done["banche"], "Distinta delle banche cambiata")
                 try:
-                    recovery.resume_modules(batch, A2/"state", roles=roles if expected else installed)
+                    resume_modules(batch, A2/"state", roles=roles if expected else installed)
                 except recovery.GatewayWait:
                     # AVVIO belongs to the same phase. Let its owner resume the
                     # existing run or report its recorded refusal, then replan.
@@ -1099,7 +1111,7 @@ class Host:
             batch = load(self.live/"d213.json")
             # MCP dipende dai lettori e dal profilo installato nella fase catalogo.
             if expected or window.resume_roles(self.live, A2/"state", {"mcp"}):
-                recovery.resume_modules(batch, A2/"state", roles={"mcp"})
+                resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
             endpoints.ready(lambda: service.m8(done["moduli"], operational=True))
             return contract.digest(batch)

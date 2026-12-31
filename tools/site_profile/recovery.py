@@ -127,7 +127,7 @@ def check_resume_plan(plan):
     raise wait
 
 
-def resume_modules(batch, state, *, roles):
+def resume_modules(batch, state, *, roles, opening=None):
     """Riaccende soltanto i moduli della fase già ammessi da A2."""
     from tools.platform_restart import controller, identity
     require(roles and roles <= set(profile.GATED), "Fase moduli non riconosciuta")
@@ -136,6 +136,7 @@ def resume_modules(batch, state, *, roles):
         directory.mkdir(mode=0o700, exist_ok=True)
         profile.private_dir(directory)
     with identity.maintenance_lock(site=True):
+        private_run = opening(state) if opening else None
         active, levels, unpublished = {}, [], {}
         before_avvio = roles == {"onboarding"} and not os.path.lexists(state/"gateway-head")
         for group in profile.ORDER:
@@ -179,7 +180,7 @@ def resume_modules(batch, state, *, roles):
         ctl = controller.Controller(cfg, profile.sha(profile.canonical(cfg)), Docker(cfg))
         # Entrambi i lock sono già esclusivi. Non riaprirli passando da run().
         ctl.allow_start()
-        plan = ctl.plan("start")
+        plan = ctl.plan("start", private_opening=private_run)
         check_resume_plan(plan)
         report = dict(schema="ouf.platform-restart-receipt.v1", mode="apply", action="start",
                       startedAt=controller.stamp(), profileSha256=ctl.profile_hash, plan=plan,

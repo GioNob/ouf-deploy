@@ -8,6 +8,9 @@ Da provare i riavvii reali e il collaudo di installazione. Pratica e lotto UDP r
 31 dicembre 2026 · Task 1306. [Ripresa D-213](OUF_RIPRESA_MODULI_1306.md) verificata offline
 prima di AVVIO, dopo READY e prima del bootstrap con IAM esterno. Prossima verifica
 sulla VM con stacchi reali, incluso il riavvio del daemon durante la manutenzione MCP.
+31 dicembre 2026 · Task 1305. [Ripresa di APERTO](OUF_GATEWAY_RIPRESA_1305.md)
+provata offline sullo stesso run, con timeout e interruzioni del giornale.
+Restano la prova a freddo con il 1306 e il confronto LIST/GET su APISIX 3.18.
 
 31 dicembre 2026 · Task 1281, secondo giro. A5 conserva il contesto pubblico
 del Gateway nel `.held` e riporta il motivo anche alla ripresa. Il primo

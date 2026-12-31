@@ -1902,3 +1902,9 @@ Restano da verificare i tagli sulla VM e i servizi reali. Nessun cambio al sito 
 Il controllore riconosce Onboarding prima di AVVIO e le installazioni READY in attesa di pubblicazione.
 A2 verifica la partenza attestata e la disponibilità. Corretti anche l’ordine del timer MCP e il ripristino
 di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.
+
+## 31 dicembre 2026 · Ripresa di APERTO, task 1305
+
+[Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
+A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
+Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.

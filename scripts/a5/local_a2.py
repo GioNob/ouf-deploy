@@ -80,6 +80,12 @@ def refused(state, reason, context=None, *, locate=diagnostic):
     return error
 
 
+def gateway_fields(batch):
+    ci = batch["access"]["gatewayCI"]
+    return dict(operation="gateway-release", sourceRun=str(ci["runId"]), sourcePr=str(ci["pullRequest"]),
+                sourceCommit=ci["sourceCommit"], artifact=str(ci["artifactId"]))
+
+
 def job(batch, flow, plan):
     step = flow["next"]
     if step["workflow"] == "d213-databases.yml":
@@ -87,9 +93,7 @@ def job(batch, flow, plan):
     if step["workflow"] == "module-install.yml":
         return step["step"], dict(operation="module-install", module=step["step"], schema=SCHEMA)
     require(step["workflow"] == "gateway-release.yml", "Completare "+step["step"])
-    ci = batch["access"]["gatewayCI"]
-    fields = dict(operation="gateway-release", sourceRun=str(ci["runId"]), sourcePr=str(ci["pullRequest"]),
-                  sourceCommit=ci["sourceCommit"], artifact=str(ci["artifactId"]))
+    fields = gateway_fields(batch)
     if flow["steps"][4]["done"] or step.get("run") == number(plan, "apertura"):
         return "apertura", dict(fields, opening="chatbot")
     return "gateway", fields
@@ -98,6 +102,48 @@ def job(batch, flow, plan):
 def number(plan, name):
     # Disjoint from normal run names in this empty, local-only installation.
     return str(10**19 + int(digest([plan,name])[:15], 16))
+
+
+def private_opening(host, state):
+    """Under the A2 lock, admit only this custodian's interrupted APERTO."""
+    from tools.platform_restart import identity
+    head = identity.read(state/"gateway-head")
+    if not head or head.get("status") != "PENDING":
+        return None
+    run = number(host.plan, "apertura")
+    require(head == dict(status="PENDING", phase="apply", run=run),
+            "Riconciliare la transazione Gateway con il suo proprietario")
+    sys.path.insert(0, str(state.parent/"lib"))
+    try:
+        import gateway_operation as gateway
+        import mandate
+        import store
+        cfg = store.complete_policy(state.parent)
+        done = host.state["done"]
+        require(cfg == store.read(host.live/"a2.json") and digest(cfg) == done["catalogo"],
+                "Profilo di apertura cambiato")
+        batch = store.read(host.live/"d213.json")
+        directory = state/run
+        binding = dict(installation=host.plan, custode=host.c["custodian"], commit=cfg["commit"])
+        require(store.read(directory/"custode") == binding, "Custode di apertura discordante")
+        pin = digest(store.read(directory/"gateway.plan"))
+        vote(host.work, "apertura", pin, directory/"gateway.plan")
+        req = dict(gateway_fields(batch), opening="chatbot", commit=cfg["commit"],
+                   attempt="1", run=run, phase="apply", digest=pin)
+        mandate.validate(req, cfg)
+        owner = gateway.GatewayRelease(cfg, state, req)
+        plan = owner.opening_snapshot(digest([binding, req]))
+        require(gateway.same_gateway(plan["generation"], dict(cid=done["gateway"]))
+                and plan["ci"] == batch["access"]["gatewayCI"] and plan.get("ingress"),
+                "Generazione Gateway di apertura discordante")
+        with gateway.connect(cfg["gateway"]) as (_, live):
+            require(gateway.same_gateway(plan["generation"], live), "Identità Gateway cambiata")
+        owner.close_ingress(plan)
+        return run
+    except mandate.Held as exc:
+        raise refused(state, exc) from None
+    finally:
+        sys.path.pop(0)
 
 
 def advance(host, batch, flow):
@@ -191,6 +237,9 @@ def execute(host, cfg, batch, flow, state):
         ledger = store.read(directory/"approvals")
         if req["phase"] != "plan" and "windowRun" not in req:
             if ledger == [] and req["phase"] == "apply":
+                if name == "apertura":
+                    require(not (directory/"gateway.snapshot").exists()
+                            and not any(directory.glob("gateway.apply.*")), "Voto di apertura discordante")
                 store.consume_approval(directory, "apply", 1)
             else:
                 require(ledger == ["apply"], "Verificare l'approvazione A2")
@@ -226,6 +275,9 @@ def execute(host, cfg, batch, flow, state):
     if not plan.exists():
         require(dispatch(request)["status"] == "PLANNED", "Verificare piano "+name)
     record = store.read(plan)
+    if name == "apertura":
+        require(store.read(directory/"gateway.plan.review") == dict(request=request, review=digest([binding, request])),
+                "Piano di apertura di un altro custode")
     pin = digest(record if gateway or name == "banche" else record["plan"])
     vote(host.work, name, pin, plan)
     result = dispatch(dict(request, phase="apply", digest=pin))
