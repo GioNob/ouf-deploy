@@ -173,8 +173,14 @@ jobs:
                            "IncompleteEvidence","SharedProviderWait"):
                   if "TestExternalV2"+test not in passed:
                       raise SystemExit("Prova MCP mancante "+test)
-              subprocess.run(["node","--test","tests/browser/references.test.cjs","tests/browser/csv-execution.test.cjs"],cwd=Path(work)/"onboarding",
-                             check=True,stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
+              # The pages always speak Italian time. These tests compute the expected text in the local one.
+              result = subprocess.run(["node","--test","tests/browser/references.test.cjs","tests/browser/csv-execution.test.cjs"],
+                                      cwd=Path(work)/"onboarding",env=dict(os.environ,TZ="Europe/Rome"),text=True,errors="replace",
+                                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              if result.returncode:
+                  print("\n".join([row[:400] for row in result.stdout.splitlines()
+                                   if row.lstrip().startswith(("not ok","✖","error:"))][:40]),flush=True)
+                  raise SystemExit("Prove delle pagine fallite in onboarding")
               subprocess.run([sys.executable,"-B","-m","unittest","test_prova_generale.ReferenceInstallation",
                               "test_prova_generale.FirstReference","test_prova_generale.ExternalDiscovery"],env=env,check=True)
 
