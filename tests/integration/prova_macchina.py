@@ -29,7 +29,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1])]
-from scripts.a5 import diagnostics
+from scripts.a5 import diagnostics, local_a2
 import macchina_guest as guest
 from macchina_motori import Qemu, HyperV, require
 
@@ -65,14 +65,19 @@ def diagnosis(value):
     # No guest free text, command lines, container names or exception messages.
     row = json.loads(value)
     lines = []
+    refusal = ""
     for item in row["log"][-12:]:
         if item in REASONS:
             lines.append(REASONS[item])
         elif any(re.fullmatch(p, item) for p in (guest.POSITION, guest.POINT, guest.CONTEXT)):
             lines.append(item)
-        elif re.fullmatch(guest.CODE, item) and diagnostics.code(item.removeprefix("Codice ")):
-            lines.append(item)
+        elif re.fullmatch(guest.CODE, item):
+            reason = item.removeprefix("Codice ")
+            if reason in local_a2.ROUTE_DENIALS or diagnostics.code(reason):
+                refusal = reason
+                lines.append(item)
         elif item.startswith("fase:") and item[5:] in PHASES:
+            refusal = ""
             lines.append("Fase "+item[5:])
     cause = diagnostics.code(row.get("code"))
     if cause in diagnostics.CATALOG:
@@ -81,7 +86,7 @@ def diagnosis(value):
     if diagnostics.public(detail):
         cause = diagnostics.code(detail) or detail
     return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
-                motivo=cause or REASONS.get(row["reason"], "verificare l'ultima fase"),
+                motivo=refusal or cause or REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
                                             if k in ROLES and v in CONTAINERS},
                 spenti={k:[x for x in v if x in (*guest.STOP_CAUSES, "Servizio terminato")]

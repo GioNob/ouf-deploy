@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 import sys
 
-from scripts.a5 import machine as m
+from scripts.a5 import diagnostics, machine as m
 from scripts.a5.machine import require
-from tools.module_release.contract import digest
+from tools.module_release.contract import diagnostic, digest
+from tools.module_release.messages import ROUTE_DENIALS
 from tools.module_release.install_contract import SCHEMA
 from tools.site_profile import foundation
 
@@ -22,13 +23,25 @@ def vote(work, name, pin, plan):
     require(path.read_text().strip() == pin, "Riesaminare piano e impronta in "+str(path))
 
 
-REFUSAL = r"([A-Z][A-Z0-9_]{2,59})(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}(?:[.]py)?:[0-9]{1,5})?"
+LOCATION = r"/[A-Za-z]{1,40}@[a-z0-9_]{1,40}(?:[.]py)?:[0-9]{1,5}"
+REFUSAL = rf"([A-Z][A-Z0-9_]{{1,59}})(?:{LOCATION})?"
+PUBLIC_REASONS = "|".join(map(re.escape, sorted(ROUTE_DENIALS)))
+CODE = rf"Codice (?:{REFUSAL}|{PUBLIC_REASONS})"
 # Which Gateway resource, HTTP status and field names. The executor builds it without values.
 GATEWAY_CONTEXT = (r"stage=[a-z-]{1,40} resource=[a-z_]{1,30}/[A-Za-z0-9._-]{1,120}(?: http=[0-9]{3})?"
                    r"(?: fields=[A-Za-z0-9_.$,\[\]-]{1,340})?")
 JOURNAL_CONTEXT = (r"journal=[A-Za-z]{1,40} source=[a-z0-9_]{1,40}[.]py:[0-9]{1,5}"
                    r"(?: missing=(?![a-f0-9]{12,})[a-z][a-z0-9_.-]{0,47})?")
-CONTEXT = f"(?:{GATEWAY_CONTEXT}|{JOURNAL_CONTEXT})"
+IDENT = r"[A-Za-z0-9._-]{1,64}"
+RESOURCE = rf"[a-z_]{{1,30}}/{IDENT}"
+RESIDUAL = (rf"(?:no-head|journal-unobserved|(?:PENDING|APPLIED)/run-[1-9][0-9]{{0,19}}"
+            rf"(?:/{RESOURCE}=(?:read-back|unconfirmed))?)")
+PAIR = rf"{IDENT}~{IDENT}"
+DETAIL = (rf"(?:{GATEWAY_CONTEXT}|resource={RESOURCE}|retirement={IDENT}(?:~{IDENT})?"
+          rf"|conflicts={PAIR}(?:,{PAIR}){{0,9}} remaining=[0-9]+)")
+OWNER = (rf"owner=gateway residual={RESIDUAL}"
+         rf"(?: GATEWAY_(?:ADMIN_REQUEST|EVIDENCE_UNPROVEN){LOCATION})?(?: {DETAIL})?")
+CONTEXT = rf"(?:{OWNER}|{GATEWAY_CONTEXT}|{JOURNAL_CONTEXT})"
 
 
 def show_context(context):
@@ -44,14 +57,26 @@ def journal_context(error):
         show_context(f"journal={kind} source={source}" + (" missing="+missing if missing else ""))
 
 
-def refused(state, reason, context=None):
+def refused(state, reason, context=None, *, locate=diagnostic):
     """The executor's codes hold no values: show them now and at every later attempt."""
-    found = re.match(REFUSAL, reason if isinstance(reason, str) else "")
-    error = m.Stop("A2 locale — controllare il giornale "+str(state)+(". Contesto: "+context if context else ""))
-    if found:
-        print("Codice "+found[0], flush=True)
-        show_context(context)
-        error.code = found[1]
+    value = str(reason) if isinstance(reason, Exception) else reason
+    value = value if isinstance(value, str) else ""
+    if value in ROUTE_DENIALS:
+        code = "A2_REFUSED"
+    elif re.fullmatch(REFUSAL, value) and diagnostics.code(value):
+        code = diagnostics.code(value)
+    else:
+        code = "A2_REFUSED"
+        # Older records may have no traceback. Identify the reader, never guess the origin.
+        value = f"{code}/Held@local_a2.py:{sys._getframe().f_lineno}"
+        if isinstance(reason, Exception):
+            located = locate(code, reason)
+            if re.fullmatch(REFUSAL, located) and not located.endswith("@unknown:0"):
+                value = located
+    print("Codice "+value, flush=True)
+    show_context(context)
+    error = m.Stop("A2 locale — controllare il giornale "+str(state))
+    error.code = code
     return error
 
 
@@ -98,8 +123,10 @@ def advance(host, batch, flow):
         try:
             execute(host, cfg, batch, flow, A2/"state")
         except mandate.Held as exc:
+            # Only the installed contract recognizes frames under A2/lib.
+            from module_release.contract import diagnostic as installed_location
             context = getattr(exc, "public_context", None)  # Already free of values.
-            raise refused(A2/"state", str(exc), context) from None
+            raise refused(A2/"state", exc, context, locate=installed_location) from None
 
 
 def execute(host, cfg, batch, flow, state):
@@ -188,7 +215,14 @@ def execute(host, cfg, batch, flow, state):
         return result
 
     for path in sorted(directory.glob("*.held")):
-        raise refused(directory, store.read(path).get("reason"))
+        row = store.read(path)
+        context = row.get("public_context")
+        if context is None and row.get("owner") == "gateway" and isinstance(row.get("residual"), str):
+            # Previous versions saved these two parts separately, without the resource.
+            context = "owner=gateway residual=" + row["residual"]
+            if isinstance(row.get("diagnostic"), str):
+                context += " " + row["diagnostic"]
+        raise refused(directory, row.get("reason"), context)
     if not plan.exists():
         require(dispatch(request)["status"] == "PLANNED", "Verificare piano "+name)
     record = store.read(plan)

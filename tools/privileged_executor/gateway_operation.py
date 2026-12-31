@@ -10,6 +10,7 @@ from gateway_admin import AdminRequestError, check_upstreams, connect
 from gateway_bundle import package
 from gateway_policy import KINDS, MAX_CHANGE_PATHS, Stage, AVVIO, PUBLIC, INTERNAL, EXCHANGE, route_inventory, public_routes, version_routes_valid
 from module_release.contract import diagnostic
+from module_release.messages import CATALOG, GATEWAY_CODES, ROUTE_DENIALS
 from mandate import Held, canonical, digest, intent, need
 from store import Journal, read, save
 
@@ -688,7 +689,12 @@ class GatewayRelease:
                 else:
                     save(pending, claim)
                 return dict(status="RETRY", digest=self.req["digest"], reason="GATEWAY_UNAVAILABLE")
-            reason = str(exc) if isinstance(exc, Held) else diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
+            if isinstance(exc, (Held, ValueError)) and str(exc) in ROUTE_DENIALS:
+                reason = str(exc)
+            elif isinstance(exc, Held) and (str(exc) in CATALOG or str(exc) in GATEWAY_CODES):
+                reason = str(exc)
+            else:
+                reason = diagnostic("GATEWAY_EVIDENCE_UNPROVEN", exc)
             try:
                 residual = self.residual()
             except Exception:
@@ -696,13 +702,23 @@ class GatewayRelease:
             row = {"status": "HELD", "owner": "gateway", "residual": residual, "reason": reason}
             if self.error_location:
                 row["diagnostic"] = self.error_location
-            save(self.path / ("gateway." + self.req["phase"] + ".held"), row, replace=True)
             error = Held(reason)
             error.public_context = "owner=gateway residual=" + residual
             if self.error_location:
                 error.public_context += " " + self.error_location
             if isinstance(exc, Held) and getattr(exc, "public_context", None):
                 error.public_context += " " + exc.public_context
+            else:
+                # A failed GET can precede transition(). Keep the original refusal
+                # even if the optional diagnostic journal itself is unreadable.
+                try:
+                    detail = self.failure_context()
+                except (OSError, ValueError, IndexError, KeyError, TypeError, Held):
+                    detail = ""
+                if detail:
+                    error.public_context += " " + detail
+            row["public_context"] = error.public_context
+            save(self.path / (prefix + ".held"), row, replace=True)
             raise error from None
 
     def residual(self):

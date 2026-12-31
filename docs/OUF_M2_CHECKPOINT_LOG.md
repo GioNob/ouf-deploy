@@ -1849,3 +1849,18 @@ del primo rilascio del Gateway. La ripresa attende con puntatore nullo o
 `PENDING` e verifica di nuovo i registri dopo `APPLIED`. La mancanza di
 `signal.json` resta bloccante. Verificati offline anche i filtri del resoconto.
 Nessuna osservazione diretta del sito.
+
+## 31 dicembre 2026 · Task 1281, secondo giro
+
+Il custode rilegge motivo e contesto pubblico del Gateway. Un HTTP 400
+iniettato in scrittura ha prodotto `GATEWAY_WRITE_FAILED_RESTORED`.
+Due riprese hanno riportato nel riepilogo la stessa risorsa e lo stato HTTP.
+Per i vecchi giornali si recuperano solo i campi presenti.
+
+Prova offline con sorgente Gateway `885f96c7` estratto da Git, opzioni e
+run 52678179908 della distinta. Per generare lo ZIP con `artifacts.bundle`
+il test ha fornito al produttore il commit dell'archivio al posto di
+`git rev-parse HEAD`. Con profilo sintetico, Onboarding pronto, nessuna
+testa iniziale, Admin e pubblicazione ingress simulati, la finestra ha
+raggiunto `APPLIED` (228 risorse). Il rifiuto della macchina resta da
+identificare. Nessuna modifica alle regole di rilascio o al sito.
