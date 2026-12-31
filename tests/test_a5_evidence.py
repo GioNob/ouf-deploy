@@ -110,6 +110,13 @@ class Readers(unittest.TestCase):
         self.ctx = access.prepare(site, self.folder/"inbox", self.stage, {k:v[0] for k,v in d213.MODULES.items()})
         self.readers = evidence.compile_profiles(site, self.ctx, self.stage, self.mains)
 
+    def test_extension_catalogues_are_not_installation_data(self):
+        # PostGIS grants its own tables to everyone: readable outside the schema, never writable, never inside it.
+        with patch.object(sql, "binding", return_value=("evidence_udp", "m", "ouf_udp", ("a",))):
+            rule = sql.predicate({}, "udp")
+        self.assertRegex(rule, r"n\.nspname<>'[^']+' AND EXISTS \(SELECT FROM pg_depend d")
+        self.assertIn("d.deptype='e'", rule)
+
     def test_first_boot(self):
         from tools.site_profile import csv_config
         props = csv_config.properties(self.site, self.ctx, "udp")

@@ -59,7 +59,10 @@ def predicate(batch, module):
    AND (has_table_privilege(u.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,SELECT WITH GRANT OPTION')
      OR has_any_column_privilege(u.oid,c.oid,'INSERT,UPDATE,REFERENCES')
      OR has_any_column_privilege(u.oid,c.oid,'SELECT') IS DISTINCT FROM
-       (n.nspname='{schema}' AND c.relname IN {tables})))
+       (n.nspname='{schema}' AND c.relname IN {tables})
+       -- An extension (PostGIS) publishes its own catalogues to everyone. They hold no installation data.
+       AND NOT (n.nspname<>'{schema}' AND EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+         AND d.objid=c.oid AND d.objsubid=0 AND d.deptype='e' AND d.refclassid='pg_extension'::regclass))))
  AND (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE n.nspname='{schema}' AND c.relname IN {tables} AND has_table_privilege(u.oid,c.oid,'SELECT'))={len(tables)})"""
 

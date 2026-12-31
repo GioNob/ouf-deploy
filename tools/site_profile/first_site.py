@@ -242,7 +242,8 @@ def make(base, prefix, network, cfg, proof, origin, jdk, pg_uid, code, inbox, se
     require(not missing, "Gateway, completare values " + ", ".join(sorted(missing)))
     a["gateway"] = dict(a["gateway"], values=values)
     if not cfg.get("offlineDelivery"):
-        site["postgres"].update(postgres.target(site, settings.get("postgres", {}))["values"])
+        # The catalogue pair is bound to the site later, but its memory is already taken.
+        site["postgres"].update(postgres.target(draft, settings.get("postgres", {}))["values"])
     bundle = access.verified(inbox, a["gateway"], computed)
     a["humanScopes"] = access.published(bundle["resources"], source=True)
     return site
