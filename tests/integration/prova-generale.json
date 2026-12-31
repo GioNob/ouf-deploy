@@ -4,12 +4,12 @@
     "udp": ["ouf-udp-object-resolution", "ed315e8e846e92d037ae9ed41a3c02a186e5878b", 52994945058, "udp-governed-image"],
     "ingestion": ["ouf-ingestion-runtime", "7afff4b9c59d6af18bc2d49a042646b206972af5", 52760718079, "ingestion-governed-image"],
     "mcp": ["ouf-mcp-server", "8a9e190777dcb06780e1ba4415f9074de8452a60", 52993897459, "acquisition-mcp-image", "mcp-release-evidence"],
-    "onboarding": ["ouf-source-onboarding", "10af6ec88566d4db9038f7ad2ee8680cb1c39c9d", 52998529622, "source-onboarding-governed-image"],
+    "onboarding": ["ouf-source-onboarding", "ebe188dcd5c0c731a0a199ff2d4a9f1eab5c33d0", 53005394677, "source-onboarding-governed-image"],
     "semantic": ["ouf-semantic-registry", "8b449e40e234e58db3ff746f7d5ae92515b02947", 52994959303, "semantic-registry-governed-image"]
   },
   "sha256": {
     "gateway": null, "m8": "50450e206f0d6b2f0c2e4deb95ab4164aded380ebf27a2e43f761426e7f79007", "udp": "26ee3466d1b93eef35e232381cb9fd729891a3ccf3c1ba9ce490b65c3a9330dc", "ingestion": "6d0c411e0a26857d35152f66fbb2e552d5bed13417050ab694e7f2659af485eb", "mcp": "32f05bfc09ac33f57c7d295e5b827ef2fb18071444311ce9bda961daa8fa0e6d",
-    "evidence": "07ec569dfbad41aa11b5ba2cbd878b4cce0178249a1bf87f492fd33c743f5ba5", "onboarding": "ddd2dbcaefa2c75e7bae0679538e419c6726a2e7ef0a4aa019d4844b6b1cd550", "semantic": "ab61e03d5b5084c40eb4ac1b54afd7fe33840671f07dd550c87d685c7b8aeff6", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+    "evidence": "07ec569dfbad41aa11b5ba2cbd878b4cce0178249a1bf87f492fd33c743f5ba5", "onboarding": "8d0061a344c7ed5481ab6f2f7568cf594445b1dd48b7c0083d44c0896073d1fe", "semantic": "ab61e03d5b5084c40eb4ac1b54afd7fe33840671f07dd550c87d685c7b8aeff6", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
   },
   "images": {
     "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
