@@ -223,10 +223,10 @@ def prepare(root, cfg, label):
         policy = load(root/"policy.json")
         bind_catalog(site,policy,settings["liveCatalog"],cfg,[],dict(main=str(subnet),etcd=ETCD_SUBNET,storage=deposit))
         ontopia.initial(site,policy)
-        save(root/"policy.json",policy)
+        save(root/"policy-site.json",policy)
     site["access"]["storage"]["networkId"] = storage_id
     certificates(root, site, int(pg_uid))
-    mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(root/"policy.json"))
+    mirror = ontopia.stage(Path(cfg["snapshot"]).resolve(), base, load(policy_file(root)))
     for path in [mirror, *mirror.rglob("*")]:
         os.chown(path, 0, MODULES["semantic"][0])
         path.chmod(0o550 if path.is_dir() else 0o440)
@@ -235,6 +235,12 @@ def prepare(root, cfg, label):
     site = first_site.issue(site, datetime.fromisoformat(load(root/"date")))
     save(base/"inbox/sito.json", site)
     return site
+
+
+def policy_file(root):
+    # The delivered policy never changes. The one completed for this site has its own name.
+    site = root/"policy-site.json"
+    return site if site.exists() else root/"policy.json"
 
 
 def catalog_parameters():
@@ -288,7 +294,7 @@ def generate(root, cfg, phase, **extra):
         path = inbox/("sito-"+phase+".json")
         save(path, site)
     out = root/phase
-    cmd = ["--require-access", "--ontopia", root/"policy.json",
+    cmd = ["--require-access", "--ontopia", policy_file(root),
            "--authorization-sources", *(cfg["sources"][k] for k in ("onboarding", "mcp", "gateway"))]
     if phase == "live":
         cmd.extend(["--semantic-service", "lab_semantic"])
