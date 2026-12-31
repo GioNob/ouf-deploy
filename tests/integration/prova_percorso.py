@@ -200,14 +200,15 @@ class Sample:
                     "Indirizzo o data discordanti")
 
 
-def sheets(fmt):
+def sheets(fmt, tag=None):
+    # The same content is published only once on a site: the seed of the run makes it new.
     from tools.collaudo.sentinelle import xlsx
     from prova_xls import xls
     mime, encode = {"xls": ("application/vnd.ms-excel", xls),
                     "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsx)}[fmt]
     samples, tables = [], []
     for i, name in enumerate(("Alfa", "Beta")):
-        sample = Sample(tag=fmt+name.lower())
+        sample = Sample(tag=tag(fmt+name) if tag else fmt+name.lower())
         prefix = [["Esempio sintetico"], ["Seconda tabella"]] if i else []
         sample.sheet = (i, len(prefix)+1)
         sample.sheet_count = 2
@@ -1996,7 +1997,7 @@ def extended(root, site, lab):
         pilot.mark("completo")
 
     for fmt in ("xlsx","xls"):
-        for sample in sheets(fmt):
+        for sample in sheets(fmt, lambda kind: sample_tag(root,kind)):
             exercise(Pilot(root,site,lab.refresh,deadline=end,sample=sample),fmt+sample.sheet_name)
     first = TermPilot(root,site,lab,deadline=end,sample=Sample(terms=True,tag=sample_tag(root,"termini")))
     exercise(first,"termini")
