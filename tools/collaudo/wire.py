@@ -66,6 +66,11 @@ class Endpoint(NamedTuple):
             context.load_cert_chain(*map(str, self.pair))
         return context
 
+    def named(self, host):
+        """The same listener under another of its names. A real client gives TLS and Host one name, and the
+        Gateway refuses two; `host` in a call is only for who lies about it."""
+        return self._replace(host=host)
+
     def exchange(self, context, method, path, headers=None, body=None, host=None):
         with socket.create_connection((self.address, self.port), timeout=10) as raw:
             raw.settimeout(30)

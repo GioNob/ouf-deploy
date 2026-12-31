@@ -144,22 +144,23 @@ class Human(unittest.TestCase):
                                                      session.plan["scopes"]["onboarding"]}):
                 with self.assertRaises(Drift):
                     pages.review_denials(session)
-        for leak in (True, False):
+        for leak in ("scrittura", "elenco", None):
             posted = []
             def reply(url, method="GET", **kwargs):
                 actor = person.login.call_args.args[-1]
                 status = 200
                 if method == "POST":
                     posted.append(url)
-                    status = 200 if leak else 403
-                elif actor == "none" and url.endswith(("quarantine", "discovery", "materialization")):
+                    status = 200 if leak == "scrittura" else 403
+                elif actor == "none" and url.endswith(("quarantine", "discovery")):
                     status = 403
                 elif url.endswith("/reminders") and actor == "csv":
                     status = 403
                 elif "term-plan" in url:
                     status = 400 if "?" in url else 404
                 answer = Mock(status_code=status)
-                answer.json.return_value = dict(items=[], canWrite=actor=="op", code="CSV_TERM_NOT_VISIBLE")
+                answer.json.return_value = dict(items=[], code="CSV_TERM_NOT_VISIBLE",
+                    canWrite=leak == "elenco" if url.endswith("materialization") else actor=="op")
                 return answer
             person.send.side_effect = reply
             if leak:

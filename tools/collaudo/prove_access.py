@@ -66,6 +66,11 @@ def refusal(result):
     return 200, {}
 
 
+def chat_tools(src):
+    """MCP shows a client only the tools its scopes can reach. Those reserved to the pages stay out of the chat."""
+    return {name: row for name, row in src.document("strumenti.json").items() if row.get("client", "human") == "human"}
+
+
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
@@ -160,7 +165,7 @@ class Access:
             self.patience(lambda: self.people.authorize([*sorted(self.declared), private],
                           self.users[NOBODY], reject=True))
             self.report.add(1, "scope THS richiesto dal chatbot", OK)
-        census = self.src.document("strumenti.json")
+        census = chat_tools(self.src)
         listed = self.list_tools(nobody)
         rows = {r["name"]: r for r in listed}
         expect(len(listed) == len(rows) and rows.keys() == census.keys(), "Inventario MCP diverso da quello pubblicato")
@@ -260,7 +265,7 @@ class Access:
         rows = self.list_tools(token)
         if "nativeMode" in self.src.site.get("access", {}).get("control", {}):
             self.report.compare(1, "strumenti pubblicati e pagine",
-                                sorted(row["name"] for row in rows) == sorted(self.src.document("strumenti.json")),
+                                sorted(row["name"] for row in rows) == sorted(chat_tools(self.src)),
                                 "strumento assente, duplicato o senza censimento")
         for row in rows:
             given = samples.instance(row["inputSchema"]) if (
@@ -377,9 +382,9 @@ class Access:
                     expect(token, "scope dichiarati non concessi al client di servizio, verificare IAM")
 
                     def ask(owner):
-                        endpoint = self.src.listener(table, "gateway", owner)
-                        return self.patience(endpoint.call, method, path, {"Authorization": "Bearer "+token}, None,
-                                             route.host).status
+                        endpoint = self.src.listener(table, "gateway", owner).named(
+                            route.host or self.src.site["access"]["privateHost"])
+                        return self.patience(endpoint.call, method, path, {"Authorization": "Bearer "+token}).status
                     crossed, own = ask(other), ask(caller)
                     # The owner can refuse an empty question, so a refusal here does not blame the certificate.
                     twin(report, 3, f"{point} usato da {other}", outsider(crossed),

@@ -171,6 +171,10 @@ class Connector(unittest.TestCase):
         obj.people.authorize.assert_called_once_with([*sorted(scopes), "codelist.doubt.decide"], "empty", reject=True)
         return obj.report
 
+    def test_tools_reserved_to_the_pages_are_not_expected_in_the_chat(self):
+        rows = {"semantic.propose":dict(client="ths"), "semantic.search":{}}
+        self.assertEqual(list(prove_access.chat_tools(Mock(document=lambda name: rows))), ["semantic.search"])
+
     def test_all_families_require_success_and_a_named_denial(self):
         report = self.probe()
         self.assertEqual(report.result()["codice"], 0)
