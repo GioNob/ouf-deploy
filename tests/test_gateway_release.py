@@ -749,6 +749,13 @@ class PublishedGateway(unittest.TestCase):
                     with self.assertRaises(mandate.Held):
                         operation.chatbot_routes(deepcopy(self.resources), self.values, "APERTO")
 
+    def test_published_reference_script(self):
+        from tools.site_profile import human, surfaces
+        doc, _ = publisher_zip(True)
+        route, = [r["body"] for r in doc["resources"] if r["id"] == human.REVIEW]
+        script = "/trusted-human/onboarding/references/review.js"
+        self.assertTrue(surfaces.covers(route, "GET", script), script)
+
     def test_reference_delivery(self):
         from tools.privileged_executor import gateway_policy as policy
         from tools.site_profile import first_features
@@ -770,7 +777,8 @@ class PublishedGateway(unittest.TestCase):
         from tools.site_profile import human, surfaces
         routes = {r["id"]:r["body"] for r in rows if r["kind"] == "routes"}
         page = routes[human.REVIEW]
-        for verb, suffix in (("GET", ""), ("POST", "/preview"), ("POST", "/decide")):
+        self.assertTrue(surfaces.covers(page, "GET", "/trusted-human/onboarding/references/"))
+        for verb, suffix in (("GET", ""), ("POST", "/prepare"), ("POST", "/preview"), ("POST", "/decide")):
             base = "/trusted-human/onboarding/api/{}/references"+suffix
             self.assertTrue(surfaces.covers(page, verb, base.format("00000000-0000-4000-8000-000000000002")))
             self.assertFalse(surfaces.covers(page, verb, base.format("x")))
@@ -778,6 +786,15 @@ class PublishedGateway(unittest.TestCase):
         ths = {"$installation": "iam.thsClientId"}
         self.assertTrue(policy.reference_routes_valid(rows, private, ths, True))
         self.assertFalse(policy.reference_routes_valid(rows, private, ths, False))
+        for name in (policy.REFERENCE_READ,policy.REFERENCE_ROUTE+"-preview"):
+            plugins = routes[name]["plugins"]
+            variants = plugins["request-validation"]["body_schema"]["oneOf"]
+            with patch.dict(variants[1]["properties"], samples={"maxItems":1}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+            with patch.dict(plugins["serverless-post-function"], functions=["guard"]):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+        with patch.dict(page["plugins"]["client-control"]["_meta"], pre_function=""):
+            self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
         for name in (policy.REFERENCE_ROUTE, policy.REFERENCE_ROUTE+"-preview"):
             with patch.dict(routes[name]["labels"], {"ouf-owner-key-env":{"$installation":"gateway.semanticReadOwnerKeyEnv"}}):
                 self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))

@@ -32,6 +32,7 @@ WAIT = "ouf.wait"
 TOOLS = {UPLOAD, UPLOAD+".status", "source.file.profile", "source.file.preview", "source.analysis.plan",
          READ, DECIDE, "source.onboarding.review.prepare", "source.onboarding.read", SEARCH, WAIT}
 ADDRESS = ontopia.ONTO+"CLV/Address"
+LABEL_PROPERTY = ontopia.ONTO+"CLV/fullAddress"
 KEY, LABEL, CITY, DATE, PRIVATE, OMIT = HEADER = [
     "codice_lotto", "indirizzo", "comune", "data_inizio", "cap", "scarto_interno"]
 PUBLIC = HEADER[1:4]
@@ -351,7 +352,7 @@ def feedback(obs, omitted=OMIT):
                and item.get("note") == NOTE for item in entries)
 
 
-def choose(step, previous, *, replace=False):
+def choose(step, previous, *, replace=False, identity=None):
     """Only complete offered templates. Never derive an operation from free text."""
     options = step.get("alternatives") or [step]
     calls = [o for o in options if o.get("tool") and isinstance(o.get("arguments"), dict)]
@@ -395,6 +396,13 @@ def choose(step, previous, *, replace=False):
     plans = [o for o in decisions if o["arguments"].get("rowAction") in
              ("PROPOSE", "PROPOSE_LOCAL", "CONTINUE_REVIEW")]
     if plans:
+        if identity:
+            # Exercise the governed material key through the same analysis decision.
+            proposal = one([o for o in plans if o["arguments"]["rowAction"] in ("PROPOSE","CONTINUE_REVIEW")])
+            args = proposal["arguments"]
+            if args["rowAction"] == "CONTINUE_REVIEW":
+                return proposal
+            return dict(proposal,arguments=dict(args,csvPlan=previous or identity))
         # Keep the source key, including when a row lacks it.
         local = [o for o in plans if o["arguments"]["rowAction"] == "PROPOSE_LOCAL" or
                  o["arguments"].get("csvPlan", {}).get("fields", {}).get(KEY, {}).get("target", {}).get("role") == "LOCAL_KEY"]
@@ -429,7 +437,7 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None, date_
             continue
         opened = field in public
         choice = dict(open=opened, checked=bool(opened and (card.get("personalWarnings") or {}).get(field)))
-        if field in (KEY, header[-1]):
+        if not i or field == header[-1]:
             choice.update(action="KEEP" if not i else "EXCLUDE")
         else:
             # Follow the catalog's first compatible proposal. Check the effective leaf before approval.
@@ -461,8 +469,9 @@ class Pilot:
               "meaning term_job publication preview finished").split()
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
     fields += ["selection","rename_command","renamed"]
-    fields += ["exclusion","file_preview","observed","rule_command","rule_receipt"]
-    rule_command = rule_receipt = None
+    fields += ["exclusion","file_preview","observed","rule_command","rule_receipt","pair"]
+    fields += ["ordinary_reviews"]
+    rule_command = rule_receipt = pair = None
     selection = rename_command = renamed = exclusion = file_preview = None
     predecessor = None
     finished = lost_decision = told_rows = told_pending = False
@@ -511,6 +520,14 @@ class Pilot:
         self.base = self.chat.public
         self.batch = load(root/"live/d213.json")
         self.catalog = self.batch["ontopia"]
+        catalog_file = root/"catalogo-collegamenti.json"
+        if catalog_file.exists():
+            acknowledged = load(catalog_file)
+            require(acknowledged["binding"] == ontopia.hash_json(self.batch),"Catalogo di altra installazione")
+            pin = acknowledged["pin"]
+            fields(pin,"publicationSetId catalogHash")
+            self.catalog = dict(self.catalog,publicationSetId=uuid(pin["publicationSetId"]),
+                                catalogHash=hash_ref(pin["catalogHash"]))
         path = root/"live/authorization.json"
         require(ontopia.file_hash(path) == self.batch["access"]["files"]["authorization.json"], "Piano")
         plan = load(path)
@@ -670,6 +687,15 @@ class Pilot:
             require(r.status_code in ((201,) if upload else (200,202)), "Risposta THS")
             if reserved:
                 if r.status_code == 202:
+                    if "/references/" in path:
+                        reply = _json(r.content,"THS")
+                        fields(reply,"contract ruleId optionId state reviewBatchId reviewHash expiresAt")
+                        require(reply["contract"] == "ReferencePreparationV1" and reply["ruleId"] == body["ruleId"]
+                                and all(reply[k] is None for k in ("reviewBatchId","reviewHash","expiresAt"))
+                                and (path.endswith("/prepare") and reply["state"] == "PREPARING"
+                                     and reply["optionId"] == body["optionId"]
+                                     or path.endswith("/decide") and reply["state"] in ("PUBLISHING","RECONCILING")),
+                                "REFERENCE_PREVIEW_CHANGED")
                     pending = TimeoutError()
                     pending.retry_after = r.headers.get("Retry-After")
                     raise pending
@@ -689,6 +715,9 @@ class Pilot:
                 print("Motivo Attesa stato upload", flush=True)
                 self.pause(2)
                 return None
+        if path.startswith("/trusted-human/semantic/api/") and path.endswith(("/decision","/publish")):
+            # No command key. The caller must reconcile the challenge before any other action.
+            return send()
         if path.endswith("/term-plan/decision"):
             # Never repeat a human approval after a lost response.
             try:
@@ -722,6 +751,19 @@ class Pilot:
                             and current["configuration_hash"] == body["configurationHash"], "Decisione cambiata")
                     return progress
             return self.retry(decide)
+        if "/references/" in path and path.endswith(("/prepare","/decide")):
+            def recover():
+                try:
+                    return send()
+                except TimeoutError:
+                    # Re-read before repeating the same idempotent command. Never create a new command key.
+                    current = self.references.questions(self)
+                    require(current["expectedVersion"] == body["expectedVersion"]
+                            and current["revision"] == body["revision"]
+                            and any(q["ruleId"] == body["ruleId"] for q in current["items"]),
+                            "REFERENCE_PREVIEW_CHANGED")
+                    raise
+            return self.retry(recover)
         return self.retry(send)
 
     def csv_context(self, query):
@@ -820,6 +862,7 @@ class Pilot:
         self.mark("rinomina")
         self.remember()
 
+    # Compatibility vector for the historical preview receipt.
     def validate_preview(self, page, binding, version):
         fields(page,"binding examples snapshotHash previewHash expectedVersion expiresAt")
         doc = {k:page[k] for k in ("binding","examples","snapshotHash")}
@@ -844,65 +887,15 @@ class Pilot:
             previous = n
 
     def reference(self, view):
-        card = view["card"]
-        version, revision = card["lockVersion"], card["rowModel"]["revision"]
-        path = REVIEW+"api/"+uuid(self.practice[1])+"/references"
-        proposals = self.get(path)
-        fields(proposals,"practiceRef revision expectedVersion configurationHash items")
-        require(proposals["practiceRef"] == self.practice[1] and positive(proposals["revision"])
-                and proposals["revision"] == revision and positive(proposals["expectedVersion"])
-                and proposals["expectedVersion"] == version and len(proposals["items"]) <= 512
-                and proposals["configurationHash"] == hash_ref(card["configuration_hash"]),
-                "REFERENCE_PREVIEW_CHANGED")
-        if not proposals["items"]:
-            # Nothing to approve. Continue the independent CSV checks and
-            # leave reference evidence missing for the final qualification.
-            print("D245 proposta THS NON_VERIFICATO",flush=True)
-            return
-        item, = [i for i in proposals["items"] if i["ordinal"] == 1]
-        fields(item,"ruleId ordinal state question")
-        rule = uuid(item["ruleId"])
-        require(type(item["ordinal"]) is int and 0 < len(item["question"]) <= 512,
-                "REFERENCE_COMPONENT_INVALID")
         if self.predecessor:
-            require(self.predecessor.rule_receipt and rule == self.predecessor.rule_receipt["ruleId"]
-                    and item["state"] == "DELIVERED", "REFERENCE_PREVIEW_CHANGED")
+            self.references.delivered(self, self.predecessor.rule_receipt)
+            self.rule_receipt = self.predecessor.rule_receipt
             self.mark("riuso_regola")
-            return
-        if not self.rule_command:
-            require(item["state"] in ("PROPOSED","PREVIEWED"), "REFERENCE_PREVIEW_CHANGED")
-            b, = [v for v in card["referenceBindings"] if v["ruleId"] == rule]
-            fields(b,"contract tenant sourceId practiceRef revision configurationHash ruleId expectedVersion spec")
-            spec = b["spec"]
-            fields(spec,"definitionId definitionVersion definitionHash direction target profileId components separator placeholders visibility precisionConfirmed")
-            iri = ontopia.ONTO+"CLV/fullAddress"
-            require(b["contract"] == "ReferenceBindingV1" and b["tenant"] == self.tenant
-                    and (b["sourceId"],b["practiceRef"]) == self.practice and positive(b["revision"])
-                    and b["revision"] == revision and b["configurationHash"] == card["configuration_hash"]
-                    and type(b["expectedVersion"]) is int and b["expectedVersion"] == 0
-                    and uuid(spec["definitionId"]) and positive(spec["definitionVersion"])
-                    and hash_ref(spec["definitionHash"]) and spec["direction"] == "OUTBOUND"
-                    and spec["target"] == dict(sourceId=None,type=ADDRESS)
-                    and spec["components"] == [{"ordinal":1,"from":iri,"to":iri}]
-                    and type(spec["components"][0]["ordinal"]) is int, "REFERENCE_COMPONENT_INVALID")
-            self.mark("proposta")
-            edited = dict(b,spec=dict(spec,separator=None,visibility="RESTRICTED",precisionConfirmed=True))
-            page = self.post(path+"/preview",view,edited)
-            self.validate_preview(page,edited,version)
-            require(all(row["effects"] == ["OPEN"] for row in page["examples"]), "REFERENCE_PREVIEW_CHANGED")
-            self.mark("anteprima_regola")
-            self.rule_command = dict(commandKey=self.command_id("rule/"+rule),expectedVersion=version,
-                                     revision=revision,ruleId=rule,previewHash=page["previewHash"],decision="CONFIRM")
-            self.remember()
-        require(self.rule_command["ruleId"] == rule and self.rule_command["expectedVersion"] == version
-                and self.rule_command["revision"] == revision, "REFERENCE_PREVIEW_CHANGED")
-        receipt = self.post(path+"/decide",view,self.rule_command)
-        fields(receipt,"ruleId version decisionRef state")
-        require(receipt["ruleId"] == rule and receipt["state"] == "APPROVED"
-                and positive(receipt["version"]) and UUID(uuid(receipt["decisionRef"])).int,
-                "REFERENCE_PREVIEW_CHANGED")
-        self.rule_receipt = receipt
-        self.mark("conferma_regola")
+        elif self.target and self.target.finished:
+            self.references.confirm_reference(self, view)
+        else:
+            self.references.no_questions(self)
+            self.mark("senza_regole")
         self.remember()
 
     def differences(self, view, revision, version):
@@ -1119,10 +1112,12 @@ class Pilot:
                 [dict((k,v) for k,v in c.items() if k != "ordinal") for c in columns], "Scelte confermate")
         require(card["meaningReview"]["settled"] and model["result"]["status"] == "PASS"
                 and card["configuration_hash"] == reply["configurationHash"]
-                and leaves[KEY]["target"]["role"] == "LOCAL_KEY" and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
+                and leaves[self.sample.header[0]]["target"]["role"] == (
+                    "IDENTITY" if hasattr(self.sample,"identity") else "LOCAL_KEY")
+                and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
                 and leaves[PRIVATE]["action"] != "EXCLUDE" and leaves[PRIVATE]["dataAccessLabel"] == "RESTRICTED"
                 and {k for k,v in leaves.items() if v["dataAccessLabel"] == "OPEN"} == set(self.sample.public_fields)
-                and leaves[LABEL]["target"]["propertyIri"] == ontopia.ONTO+"CLV/fullAddress"
+                and leaves[LABEL]["target"]["propertyIri"] == LABEL_PROPERTY
                 and leaves[PRIVATE]["target"]["propertyIri"] == ontopia.ONTO+"CLV/postCode"
                 and leaves[CITY]["target"]["propertyIri"] == ontopia.ONTO+"CLV/hasCity"
                 and leaves[DATE]["reader"] == self.sample.date_reader and leaves[CITY]["codelist"], "Piano finale")
@@ -1321,7 +1316,7 @@ class Pilot:
                 require(name == "source.analysis.plan" and not reopen, "CSV_REF")
                 step = self.destination(nxt,args)
             else:
-                step = choose(nxt, self.plan, replace=bool(self.predecessor))
+                step = choose(nxt, self.plan, replace=bool(self.predecessor), identity=getattr(self.sample,"identity",None))
             if "csvChoice" in step["arguments"] and step["arguments"] != args and not pending:
                 answer = step["arguments"]
                 require(nxt.get("reasonCode") == "DESTINATION_REQUIRED" and name == "source.analysis.plan"
@@ -1867,10 +1862,13 @@ def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
     pilot = Pilot(root, site, refresh,deadline=time.monotonic()+2280 if lab else None)
+    pilot.resume(root,"base")
     if lab:
         pilot.exercise_references = first_features.enabled("references")
+        if pilot.exercise_references:
+            pilot.references = lab
+            pilot.target = lab.companion(root,site,pilot)
         private = observe_versions(pilot)
-    pilot.resume(root,"base")
     if lab and not pilot.finished:
         from tools.site_profile.catalogues import configuration
         with lab.port_off(root,configuration(site)) as resume:
@@ -1883,6 +1881,8 @@ def run(root, site, refresh, phase, *, lab=None):
         pilot.remember()
     else:
         first = exercise_public(site,phase,pilot,initial=True)
+    if lab and pilot.exercise_references:
+        lab.installed_pair(root,site,pilot)
     if not first_features.enabled("csvVersion"):
         return first
     sample = pilot.sample.successor()
@@ -1890,6 +1890,7 @@ def run(root, site, refresh, phase, *, lab=None):
     update.predecessor = pilot
     if lab:
         update.exercise_references = pilot.exercise_references
+        update.references = lab
         observe_versions(update)
     update.resume(root, "aggiornamento")
     if not update.finished:
@@ -1909,11 +1910,19 @@ def run(root, site, refresh, phase, *, lab=None):
             update.finished = True
             update.remember()
     if lab:
+        if pilot.exercise_references:
+            lab.recompose(root,site,pilot,update)
+            version_logs(lab,pilot,pilot.target.private_markers,since)
         version_logs(lab,pilot,private,since)
         checked = set(pilot.observed) & {"nuovo","locale","pubblicazione","indirizzo",
                                           "proposta","anteprima_regola","conferma_regola","porta_spenta","riavvio_porta","attesa"}
         checked.update(set(update.observed) & {"aggiorna","rinomina","differenze","inesistente",
                                              "escluso","ritirato","riapertura","riuso_regola"})
+        if pilot.exercise_references:
+            checked.update(set(pilot.observed) & {"catalogo_relazioni","saturazione","ripresa_graduale","senza_regole","consegna","andata","ritorno","rottura",
+                                                  "ricomposizione","matrice","diniego_dubbio","dubbio","revoche","attesa_chiavi"})
+            if "senza_regole" in pilot.target.observed:
+                checked.add("senza_regole")
         if "indirizzo" in update.observed and update.exclusion:
             checked.add("continuita")
         if "pubblicazione" in update.observed:

@@ -151,6 +151,8 @@ def properties(site, ctx, directory, policy):
                    "ouf.semantic.")
     settings.update(flatten(first_features.switches("semantic"), "ouf.semantic."))
     if first_features.enabled("references"):
+        require(clients["udp"] and clients["onboarding"] and clients["udp"] != clients["onboarding"],
+                "Riferimenti: identità distinte per ricerca e lettura puntuale")
         settings[first_features.REFERENCE_DEFINITIONS] = "true"
         settings["ouf.semantic.reference-definitions.udp-client"] = clients["udp"]
     if "weekly" in policy:

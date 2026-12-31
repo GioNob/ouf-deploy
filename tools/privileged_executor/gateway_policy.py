@@ -542,6 +542,33 @@ REFERENCE_SCOPES = {
 }
 
 
+def reference_variant(plugins, request, response):
+    validation = plugins.get("request-validation", {})
+    variants = validation.get("body_schema", {}).get("oneOf", [])
+    matches = [v for v in variants if v.get("properties", {}).get("contract", {}).get("const") == request]
+    guards = plugins.get("serverless-pre-function", {}).get("functions", [])
+    answers = plugins.get("serverless-post-function", {}).get("functions", [])
+    if len(variants) != 2 or len(matches) != 1:
+        return False
+    schema, = matches
+    names = {"contract", "recordType", "targetType", "cursor"}
+    if request == "ReferenceKeysV1":
+        names.update(("binding", "targetSourceId", "relationIri"))
+        binding = schema["properties"].get("binding", {})
+        scope = {"tenant", "sourceId", "practiceRef", "revision", "configurationHash", "ruleId"}
+        if (binding.get("additionalProperties") is not False or set(binding.get("properties", {})) != scope
+                or set(binding.get("required", [])) != scope):
+            return False
+        samples = [v["properties"]["samples"] for v in variants if "samples" in v.get("properties", {})]
+        if len(samples) != 1 or samples[0].get("maxItems") != 0:
+            return False
+    else:
+        names.update(("properties", "links", "key"))
+    return (validation.get("max_req_body_size") == 1 << 20 and schema.get("additionalProperties") is False
+            and set(schema.get("required", [])) == set(schema["properties"]) == names
+            and any(request in hook for hook in guards) and any(response in hook for hook in answers))
+
+
 def reference_routes_valid(resources, private, ths, enabled):
     """Check publisher selectors and credentials. This does not qualify the IAM override."""
     seen = set()
@@ -551,6 +578,17 @@ def reference_routes_valid(resources, private, ths, enabled):
         name, body = item["id"], item["body"]
         labels = body.get("labels", {})
         paths = body.get("uris", [body.get("uri", "")])
+        if name == "trusted-human-onboarding-review":
+            plugins = body.get("plugins", {})
+            practice = plugins.get("client-control", {}).get("_meta", {}).get("pre_function", "")
+            guards = plugins.get("serverless-pre-function", {}).get("functions", [])
+            if enabled and (not all(c in practice for c in ("ReferenceQuestionsV1", "ReferencePreparationV1",
+                                                             "ReferenceLocalPreviewResultV1"))
+                            or not any("ReferencePrepareV1" in hook and "ReferenceLocalPreviewV1" in hook
+                                       for hook in guards)):
+                return False
+            if not enabled and "ReferenceQuestionsV1" in practice:
+                return False
         if name not in REFERENCE_ROUTES:
             if "ouf-reference" in labels or any(
                     p.startswith((REFERENCE_BASE, DOUBTS, "/api/udp/v1/governance/references/",
@@ -579,6 +617,12 @@ def reference_routes_valid(resources, private, ths, enabled):
                 and oidc.get("ssl_verify") is True and oidc.get("bearer_only") is True
                 and plugins.get("proxy-rewrite", {}).get("uri") == spec.paths[0]
                 and plugins.get("serverless-post-function", {}).get("functions")):
+            return False
+        if name == REFERENCE_READ and not reference_variant(
+                plugins, "ReferenceCandidatesV1", "ReferenceCandidatesPageV1"):
+            return False
+        if name == REFERENCE_ROUTE+"-preview" and not reference_variant(
+                plugins, "ReferenceKeysV1", "ReferenceKeysPageV1"):
             return False
         if name in (REFERENCE_ROUTE, REFERENCE_ROUTE+"-preview"):
             incoming, outgoing = (labels.get(k) for k in ("ouf-delegation-key-env", "ouf-owner-key-env"))

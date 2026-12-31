@@ -31,6 +31,17 @@
     "finalGrants": 148,
     "siteChanged": false
   },
+  "references1275": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_PARTIAL",
+    "document": "docs/OUF_3F_1275.md",
+    "fixtures": "tests/fixtures/reference-discovery/hashes.json",
+    "runtimeVerified": false,
+    "followUp": 1297,
+    "onboardingFixturesMatched": 22,
+    "offline": {"pythonPassed": 232, "pythonSkipped": 2, "browserPassed": 15, "saturationJava": "COMPILED_ONLY"},
+    "open": ["scopedOverride", "mcpQuestionFixture", "releasePins", "governedPublicationOnMachine", "saturationOnMachine", "rehearsal"]
+  },
   "installerD245": {
     "dateLocal": "2026-12-30",
     "status": "OFFLINE_ONLY",

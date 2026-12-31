@@ -38,7 +38,7 @@ if [[ $step == raccogli ]]; then
   args=(--input /lab/ci)
 fi
 # Only fixed milestones and source locations may leave the private process.
-retry sudo unshare --mount --propagation private bash -ec '
+retry sudo --preserve-env=OUF_REFERENCE_ORDER unshare --mount --propagation private bash -ec '
   mount --bind /usr/lib/postgresql/17/bin/psql "$(readlink -f /usr/bin/psql)"
   exec /usr/bin/python3 -B -u "$@"
 ' lab \

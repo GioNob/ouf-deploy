@@ -60,7 +60,8 @@ ACTIONS = {
 if "reference-doubts" in h.PAGES:
     ACTIONS["reference-doubts"] = ("review.js review.css api/page", "api/decide")
     get, post = ACTIONS["onboarding"]
-    ACTIONS["onboarding"] = (get+" api/x/references", post+" api/x/references/preview api/x/references/decide")
+    ACTIONS["onboarding"] = (get+" references/ references/review.js api/x/references",
+                             post+" api/x/references/prepare api/x/references/preview api/x/references/decide")
 if "table-review" in h.PAGES:
     ACTIONS["table-review"] = ("review.js review.css api/x api/x/semantic",
                                "api/x/patch api/x/submit api/x/confirm api/x/semantic/decision")

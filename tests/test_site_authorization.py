@@ -678,6 +678,20 @@ class Authorization(unittest.TestCase):
         plan = compile_at(self.stage)
         self.check_service_contract(sources[0], plan)
         grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]
+        for op in ("preview","write"):
+            scope = "ouf.udp.onboarding.references."+op
+            grant, = [g for g in grants if g["capabilityId"] == scope]
+            self.assertEqual(grant["servicePrincipalId"],plan["clients"]["onboarding"])
+            self.assertEqual(grant["constraints"],dict(effect="ALLOW",resourceType="source",
+                             resourceAttributes=dict(sourceMode="CSV",sourceState="APPROVED")))
+        scope = "ouf.semantic.reference-definition.read"
+        readers = [g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope
+                   and g["constraints"] == dict(effect="ALLOW",resourceType="semantic.reference-definition",
+                                                 resourceAttributes={"module":"SEMANTIC"})]
+        self.assertCountEqual(readers,[plan["clients"][k] for k in ("onboarding","udp")])
+        self.assertEqual({k for k,v in plan["scopes"].items() if scope in v},{"onboarding","udp"})
+        self.assertEqual({k for k,v in plan["scopes"].items() if "authority.override" in v},{"ths"})
+        self.assertNotIn("authority.override",{g["capabilityId"] for g in grants})
         for role, scope in (("onboarding","ouf.udp.mapping.check"), ("ingestion","udp.candidate.write")):
             self.assertEqual(plan["scopes"][role].count(scope), 1)
             self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope],

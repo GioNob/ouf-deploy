@@ -8,7 +8,7 @@ FILE_MEDIA_TYPES = "text/csv,application/vnd.openxmlformats-officedocument.sprea
 FEATURES = {
     "openData": (True, "D-204", "Preparare i cinque servizi. La pubblicazione richiede la decisione HUMAN.",
                  "semantic udp gateway mcp onboarding"),
-    "references": (True, "D-245", "Regole confermate in revisione e gestione dei dubbi fra elenchi.",
+    "references": (True, "D-245", "Ricerca delle chiavi UDP, proposte e conferma dei collegamenti fra elenchi.",
                    "ouf.udp.references.enabled"),
     "csvVersion": (True, "D-245", "Prima acquisizione o aggiornamento su scelta della persona.",
                    "onboarding.row-model.csv-version-enabled udp.csv-version.enabled "

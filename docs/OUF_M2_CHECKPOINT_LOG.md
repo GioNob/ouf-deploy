@@ -1874,3 +1874,19 @@ Spostato il grant diretto nella base approvata. Il compilatore accetta
 12 voci e restituisce i 148 grant previsti, con ID e vincoli invariati.
 Il laboratorio contratti controlla le coppie dopo l'espansione CSV.
 Nessuna prova HTTP sul sito o esecuzione dei due laboratori completi.
+
+## 31 dicembre 2026 · Collegamenti fra elenchi, task 1275
+
+[Prova generale 3f](OUF_3F_1275.md) estesa ai due ordini di arrivo dei CSV sintetici.
+Aggiunti controlli sul produttore, sui limiti della proposta di permessi e sulle risposte THS.
+Il confronto fra fixture rileva una differenza su ReferenceQuestionsV1. Prova con servizi reali ancora da eseguire.
+Nessuna modifica ai sigilli, alla distinta della prova o all’installazione.
+
+## 31 dicembre 2026 · Collegamenti fra elenchi, task 1297
+
+[Seconda prova 3f](OUF_3F_1275.md). Le 22 fixture coincidono con Onboarding, inclusi gli ordinali delle alternative.
+La prova propone e pubblica con THS la relazione e la sua inversa prima dei CSV. Estesi i controlli
+alle attese oltre soglia, alla saturazione e alle riprese distinte. Allineati gli inventari O V140, U V99 e S V63.
+Verifica locale con 232 test Python superati, 2 saltati e 15 test della pagina superati. Test Java aggiuntivo compilato.
+Restano la copia della domanda in MCP, la scelta sul singolo dubbio e la verifica su macchina con distinta aggiornata.
+Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.

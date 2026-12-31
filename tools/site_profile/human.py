@@ -101,8 +101,11 @@ REFERENCE_PAGE = Page("riferimenti", "Dubbi sui riferimenti fra elenchi",
 if first_features.enabled("references"):
     PAGES["reference-doubts"] = REFERENCE_PAGE
     page = PAGES["onboarding"]
-    PAGES["onboarding"] = page._replace(transport=(*page.transport, "ouf.managed-source.onboarding.read",
-                                                  "ouf.managed-source.onboarding.review.prepare"))
+    PAGES["onboarding"] = page._replace(
+        resource=page.resource+" e collegamenti anche dopo la pubblicazione",
+        transport=tuple(dict.fromkeys((*page.transport, "ouf.managed-source.onboarding.read",
+                                      "ouf.managed-source.onboarding.review.prepare", *PROPOSALS.values(),
+                                      "ouf.semantic.review", "ouf.semantic.approve", "ouf.semantic.publish"))))
 
 if first_features.enabled("certificates"):
     PAGES["onboarding/certificate-settings"] = Page(

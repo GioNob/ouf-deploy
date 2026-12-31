@@ -192,7 +192,7 @@ class Generation(unittest.TestCase):
             for key in ("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_DATASOURCE_URL", "SPRING_FLYWAY_URL"):
                 with self.assertRaises(contract.Held):
                     d213.admit(p, {"Env": [key + "=other"]}, {"apps": "1"*64})
-        self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1", "94", "98"])
+        self.assertEqual([r["version"] for r in batch["inventories"]["udp"]["history"]], ["1", "3.1", "94", "98", "99"])
 
     def test_drift(self):
         # A collision is visible before a receipt binds the database names.
@@ -335,15 +335,19 @@ def example(root, directories=None, *, certificates=False):
                 files = {"migration/V1__init.sql": script(i)}
                 if name == "onboarding":
                     files["migration/V138__csv_references.sql"] = script(138)
+                    files["migration/V139__csv_reference_discovery.sql"] = script(139)
+                    files["migration/V140__csv_reference_review_pending.sql"] = script(140)
                 if certificates and name == "onboarding":
                     files["migration/V122__certificate_settings.sql"] = script(122)
                 if name == "udp":
                     files["lot/V3_1__lot.sql"] = script(7)
                     files["lot/V94__lot_row_quarantine.sql"] = script(94)
                     files["lot/V98__reference_governance.sql"] = script(98)
+                    files["lot/V99__reference_keys.sql"] = script(99)
                 if name == "semantic":
                     files.update({f"migration/V{n}__test.sql": script(n) for n in range(2, 62)})
                     files["migration/V62__reference_definitions.sql"] = script(62)
+                    files["migration/V63__reference_discovery.sql"] = script(63)
                 if directories:
                     files = {path.parent.name + "/" + path.name: path.read_bytes()
                              for directory in directories[name] for path in Path(directory).glob("*.sql")}

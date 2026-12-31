@@ -95,6 +95,11 @@ def publisher(folder, site, *, live=False):
             body["vars"] = [["uri", "~~", "^/trusted-human/(?:"+"|".join(paths)+")$"]]
             body["plugins"]["serverless-pre-function"] = dict(functions=[
                 p.replace("-", "%-").replace(".", "%.")+"$" for p in paths])
+            if kit.first_features.enabled("references"):
+                body["plugins"]["client-control"] = {"_meta":{"pre_function":
+                    "ReferenceQuestionsV1 ReferencePreparationV1 ReferenceLocalPreviewResultV1"}}
+                body["plugins"]["serverless-pre-function"]["functions"].append(
+                    "ReferencePrepareV1 ReferenceLocalPreviewV1")
         if name == "semantic-human-decision":
             body["plugins"]["openid-connect"] = dict(required_scopes=["ouf.semantic.approve"])
         if name.startswith("r4a-ingestion-human-quarantine-"):

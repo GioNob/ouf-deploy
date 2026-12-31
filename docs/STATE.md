@@ -18,6 +18,12 @@ La pubblicazione HUMAN della base include ora la lettura delle definizioni
 Semantic per Onboarding. Il modello CSV resta nella scheda THS.
 Restano da verificare i laboratori estensioni e tls su una nuova installazione.
 
+31 dicembre 2026 · [Collegamenti fra elenchi, task 1297 e 1275](OUF_3F_1275.md).
+Confronto delle 22 fixture con Onboarding superato. Prova estesa a pubblicazione governata,
+attese D-155, saturazione e recupero graduale. Verifica offline, con 232 test Python e 15 della pagina superati.
+Restano la decisione sull’autorità per un singolo gruppo, la copia della fixture MCP e la prova
+su macchina con distinta aggiornata. Nessun aggiornamento del sito.
+
 30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
 La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.
 Posta facoltativa e registro filtrato dei tempi dell’API verificati con prove locali.
