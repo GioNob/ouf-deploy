@@ -269,7 +269,7 @@ def maintenance_units(python, digest):
             "After=docker.service ouf-platform-start.service\n"
             "[Service]\nType=oneshot\nTimeoutStartSec=45s\nMemoryMax=128M\nTasksMax=64\n"
             "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nUMask=0077\n"
-            "StandardOutput=null\nStandardError=null\n"
+            "StandardOutput=null\nStandardError=journal\nSuccessExitStatus=75\n"
             f"ExecStartPre=/usr/bin/sha256sum --check --status {DEST}/boot.sha256\n"
             f"ExecStartPre=/bin/sh -ec 'echo \"{digest}  {worker}\" | /usr/bin/sha256sum --check --status'\n"
             f"ExecStart={python} -I -B {worker}\n"),
@@ -318,7 +318,8 @@ esac
         writable += " " + meta["ontopia"] + "/ontopia-updates"
     files[UNITS / "ouf-guardian.service"] = (
         "[Unit]\nAfter=docker.service ouf-platform-start.service\n[Service]\nType=oneshot\n"
-        "TimeoutStartSec=10min\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
+        # 75 is a wait: another operation holds the lock. The timer observes again after five seconds.
+        "TimeoutStartSec=10min\nSuccessExitStatus=75\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
         f"ReadWritePaths={writable}\nExecStartPre={verify}\n"
         f"ExecStart={command.replace('MODE', 'watch')}\n").encode()
     files[UNITS / "ouf-guardian.timer"] = (
