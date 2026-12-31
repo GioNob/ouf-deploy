@@ -128,6 +128,8 @@ def properties(site, ctx, role):
             "server.ssl.client-auth": "want", "server.ssl.enabled": True}
     if role in ("onboarding", "semantic"):
         root["ouf.iam.actor-type-claim"] = "ouf_actor_type"
+    if role in ("onboarding", "ingestion"):
+        root["ouf.protected-log.tenant-id"] = tenant
     if role in ("onboarding", "udp", "ingestion"):
         root["spring.config.import"] = "configtree:/database/"
     if role in ("onboarding", "udp"):
@@ -138,6 +140,7 @@ def properties(site, ctx, role):
     if role != "onboarding":
         root["ouf.authorization.registry-token-file"] = tokens + "policy"
     if role == "semantic":
+        root["ouf.authorization.ths.public-origin"] = public
         # D-144 and the running worker must see the same identity across image changes.
         root["ouf.semantic.discovery-worker.frame-id"] = a["installationId"]
         if "nativeMode" in a["control"]:
@@ -201,6 +204,7 @@ def properties(site, ctx, role):
                      "ouf.authorization.delegation": dict(key_file="/config/owner", workload=c["mcp"]),
                      "ouf.authorization.ths": dict(enabled=True, public_origin=public),
                      "ouf.authorization.row-control.periodic-enabled": periodic,
+                     "ouf.authorization.row-control.revocation-gateway-sha256": gw,
                      "ouf.workflow.ths.gateway-base-url": urls["services"], "ouf.resolution.ths.gateway-base-url": urls["services"],
                      "ouf.managed-file-picker.gateway-upload-url": urls["services"] + "/api/managed-sources/v1/files"})
         udp = data["bindings"]["ouf.udp.open-data"]

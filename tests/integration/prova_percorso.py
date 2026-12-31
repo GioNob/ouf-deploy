@@ -1467,6 +1467,18 @@ class Pilot:
     def protected(self):
         query = "?practice="+str(UUID(self.practice[1]))
         self.get(DATA+query, page=True)
+        if self.sample.restricted:
+            # Nothing is open, so there are no rows to show. The same page still
+            # says what is closed and lets the approver change it or withdraw.
+            self.login()
+            r = self.retry(lambda: self.ths.send(self.base+DATA+"api/rows"+query, headers={"Accept":"application/json"},
+                                                 expected=(404,)))
+            require(r.status_code == 404 and _json(r.content,"rows")["code"] == "CSV_GENERATION_NOT_VISIBLE",
+                    "Righe riservate esposte")
+            page = self.withdrawal_page()
+            require(not page["selected"] and page["state"]["bundleRef"] == self.receipt[1], "Colonne aperte")
+            self.mark("protetta")
+            return
         page = self.get(DATA+"api/rows"+query)
         require(page["count"] == self.receipt[-1] and page["identity"] and not page.get("nextCursor")
                 and len(page["columns"]) == len(page["verified"]), "Pagina protetta")
@@ -1480,14 +1492,28 @@ class Pilot:
         self.sample.clean(json.dumps(rows))
         self.mark("protetta")
 
+    def withdrawal_page(self):
+        page = self.get(DATA+"api/visibility?practice="+str(UUID(self.practice[1])))
+        card = page["withdrawal"]
+        require(card["practice"] == self.practice[1] and card["bundleRef"] == self.receipt[1]
+                and card["rows"] == self.receipt[-1], "Scheda di ritiro")
+        self.sample.private(json.dumps(page))
+        return page
+
     def state(self, expected):
+        # As in the browser, only the first read asks for a new verification.
+        # Asking again at every poll would restart it before it can end.
+        refresh = "&refresh=true"
         while True:
-            page = self.get(OPEN+"?practice="+self.practice[1]+"&refresh=true")
+            page = self.get(OPEN+"?practice="+self.practice[1]+refresh)
+            refresh = ""
             require(page.get("result") != "REFUSED", "Bozza rifiutata")
             if not page.get("pending") and not page.get("waiting") and page.get("form"):
                 require(page["state"]["bundleRef"] == self.receipt[1], "Bundle internet")
                 if expected(page):
                     return page
+            print("Motivo Dati aperti", " ".join(k for k in ("pending","waiting","verifying","stopping","reason","state","form")
+                                                  if page.get(k)) or "vuoto", flush=True)
             self.pause(5)
 
     @property

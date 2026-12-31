@@ -298,10 +298,12 @@ class IntegrationTests(unittest.TestCase):
         p.practice = ("synthetic", str(check.uuid4()))
         p.state = Mock(side_effect=[dict(state=dict(published=dict(url=p.base+"/opendata/"+p.sample.name),
                                                     stateHash="hash", number=1)), dict(state={})])
-        p.get = Mock(return_value=dict(identity="identity"))
+        p.receipt = (None,"lotto",None,1,None,24)
+        p.get = Mock(return_value=dict(withdrawal=dict(practice=p.practice[1],bundleRef="lotto",rows=24,baseNumber=1,
+                                                       baseHash="base",cardId="card",cardHash="hash")))
         p.pause = Mock()
         p.anonymous = Mock()
-        events = []
+        events, sent = [], []
         key = "00000000-0000-4000-8000-000000000010"
         address = p.base+"/opendata/"+p.sample.name+"/oggetti/"+key
         p.preview = [["id","object_url",check.path.LABEL], [key, address, p.sample.rows[1][1]]]
@@ -317,8 +319,13 @@ class IntegrationTests(unittest.TestCase):
             events.append("check")
             return SimpleNamespace(status_code=expected[0], content=b"catalog", text="catalog")
         p.anonymous.send.side_effect = resume
-        p.post = lambda route, *_: events.append(route)
+        def post(route, view, body):
+            events.append(route)
+            sent.append(body)
+            return dict(commandId=body.get("commandId"), result="WITHDRAWING")
+        p.post = post
         p.withdraw()
+        self.assertEqual(sent[-1].keys(), set("practice commandId baseNumber baseHash cardId cardHash reason".split()))
         self.assertEqual(events, [check.path.OPEN+"/stop", "wait", "GET", "HEAD", *(["check"]*8),
                                   check.path.DATA+"api/withdraw", "GET", "HEAD"])
         self.assertFalse(p.audit.issues)
@@ -338,8 +345,11 @@ class IntegrationTests(unittest.TestCase):
         p.audit.stage = "ritiro"
         p.selector = {"publicationRef":"synthetic"}
         p.analysis = "synthetic"
-        p.rpc = Mock(side_effect=[{"structuredContent":{"state":"VISIBLE","count":24}},
-                                  {"structuredContent":{"state":"WITHDRAWN"}}])
+        told = dict(next=dict(action="BLOCKED",reasonCode="CSV_WITHDRAWN",userMessage="È stata ritirata."))
+        p.rpc = Mock(side_effect=[{"structuredContent":told},{"structuredContent":told}])
+        p.after_withdrawal()
+        self.assertFalse(p.audit.issues)
+        p.rpc = Mock(side_effect=[{"structuredContent":{"state":"VISIBLE","count":24}},{"structuredContent":told}])
         p.after_withdrawal()
         self.assertEqual(p.rpc.call_count, 2)
         self.assertIs(p.rpc.call_args_list[0].kwargs["arguments"], p.selector)

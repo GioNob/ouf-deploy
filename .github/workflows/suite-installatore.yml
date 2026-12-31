@@ -39,6 +39,7 @@ jobs:
             test_certificate_quorum
             test_check_format_e2e_receipts
             test_first_install_checks
+            test_install_settings
             test_module_install_frame_spec
             test_release_frontier
             test_semantic_t2_any_origin

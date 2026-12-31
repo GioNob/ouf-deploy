@@ -295,6 +295,12 @@ def validate_roles(roles, operator, first):
             "Ruoli distinti salvo openData e titolare, oggi inseparabili in Onboarding")
 
 
+def bootstrap_properties(issuer, tenant, roles):
+    return {"ouf.authorization.bootstrap." + k: v for k, v in
+                 (("admin-issuer", issuer), ("admin-tenant", tenant),
+                  ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
+
+
 def prepare(site, onboarding, mcp, gateway):
     fields(site["authorization"], "roles")
     roles = site["authorization"]["roles"]
@@ -380,9 +386,7 @@ def prepare(site, onboarding, mcp, gateway):
     require(sorted(map(digest, projected)) == sorted(map(digest, contract)), "Contratto rotte Onboarding")
     issuer = access.origins(site)["issuer"]
     registrations = [entries[k] for k in sorted(services | humans)]
-    bootstrap = {"ouf.authorization.bootstrap." + k: v for k, v in
-                 (("admin-issuer", issuer), ("admin-tenant", site["tenant"]),
-                  ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
+    bootstrap = bootstrap_properties(issuer, site["tenant"], roles)
     return site, dict(bootstrap=bootstrap, issuer=issuer, tenant=site["tenant"], clients=a["clients"],
                       registrations=registrations, operations=contract,
                       released=released(onboarding, registrations, certificates),

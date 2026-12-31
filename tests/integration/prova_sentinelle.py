@@ -489,18 +489,29 @@ class Pilot(path.Pilot):
         if getattr(self,"withdrawal",None):
             view = self.get(path.PICKER+"session")
         else:
-            view = self.get(path.DATA+"api/rows?practice="+practice)
-            self.withdrawal = dict(practice=practice,commandId=self.command_id("withdraw"),identity=view["identity"])
+            view = self.withdrawal_page()
+            card = view["withdrawal"]
+            self.withdrawal = dict({k:card[k] for k in ("baseNumber","baseHash","cardId","cardHash")},
+                                   practice=practice,commandId=self.command_id("withdraw"),reason="Prova conclusa")
             self.remember()
-        self.post(path.DATA+"api/withdraw",view,self.withdrawal)
+        answer = self.post(path.DATA+"api/withdraw",view,self.withdrawal)
+        require(answer["commandId"] == self.withdrawal["commandId"] and answer["result"] == "WITHDRAWING", "Ritiro")
         self.check_withdrawn_object()
 
     def after_withdrawal(self):
         for tool, args in ((path.SEARCH, self.selector), (path.READ, dict(analysisId=self.analysis, view="ROW_MODEL"))):
             try:
-                result = self.rpc("tools/call", name=tool, arguments=args)
-                body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
-                if tool == path.SEARCH and (body.get("state") not in ("WITHDRAWN", "NOT_FOUND") or body.get("count")):
+                for turn in range(24):
+                    result = self.rpc("tools/call", name=tool, arguments=args)
+                    body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+                    step = body.get("next") or {}
+                    # The withdrawal is delivered to every module before the practice declares it.
+                    if body.get("count") or step.get("reasonCode") == "CSV_WITHDRAWN":
+                        break
+                    self.pause(5)
+                # From the search and from the practice alike: withdrawn, in plain words and without a count.
+                if (step.get("action") != "BLOCKED" or step.get("reasonCode") != "CSV_WITHDRAWN" or body.get("count")
+                        or "ritirata" not in (step.get("userMessage") or "")):
                     self.audit.issue("mcp", "stato", "INATTESO")
             except Exception:
                 self.audit.issue("mcp")
