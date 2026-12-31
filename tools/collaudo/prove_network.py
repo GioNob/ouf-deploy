@@ -29,6 +29,9 @@ def present(status):
 
 def external(src, report, patience):
     for role, path in (("public", METADATA), ("iam", "/realms/"+src.site["realm"]+"/.well-known/openid-configuration")):
+        if role == "iam" and src.site["access"].get("iamKind") == "existing-iam":
+            # discovery() verifica il provider esterno. Caddy non serve questo nome.
+            continue
         with report.reading(3, "HTTPS esterno "+role):
             peer = src.ingress(role)
             conn = http.client.HTTPConnection(peer.address, 80, timeout=8)

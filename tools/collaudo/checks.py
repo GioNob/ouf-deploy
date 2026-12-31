@@ -7,7 +7,7 @@ import time
 from tools.module_release.contract import digest
 from tools.site_profile import access, authorization_step as auth, expiry, permission
 from .readers import permissions
-from .report import OK, BAD, UNKNOWN, Drift, expect
+from .report import OK, BAD, UNKNOWN, WAIT, Drift, expect
 
 
 def iam(plan, observed, report):
@@ -234,10 +234,15 @@ def tokens(src, report):
                                    permissions(Path(expected["publicKeyFile"]), 0, 0o440, profile["gid"]),
                                    "controllare i permessi della chiave pubblica")
             if "generation" in profile:
-                from tools.site_profile.renewal_state import summaries
+                from tools.site_profile import renewal_state as renewal
                 with report.reading(5, "stato rinnovi"):
-                    for title, healthy, detail in summaries(profile, name):
-                        report.add(5, "rinnovo "+title, OK if healthy else UNKNOWN, detail)
+                    for title, healthy, detail, state in renewal.summaries(profile, name, with_state=True):
+                        outcome = OK if healthy else UNKNOWN
+                        if state in (renewal.REQUESTING, renewal.WAITING):
+                            detail = WAIT + " · " + detail
+                        elif state == renewal.REFUSED:
+                            outcome = BAD
+                        report.add(5, "rinnovo "+title, outcome, detail)
             for j, (member, scope) in enumerate(sorted(profile["files"].items()), 1):
                 total += 1
                 point = f"token {i}.{j}"

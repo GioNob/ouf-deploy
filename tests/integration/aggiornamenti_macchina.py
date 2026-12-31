@@ -197,6 +197,19 @@ def dispatch(cfg, req, interrupt=None, *, before_pointer=False):
             sys.setprofile(None)
 
 
+def release_step(cfg, req, *args, **kwargs):
+    # Stessa attesa di .github/scripts/release_review.py:34-50, fuori dai lock.
+    # Il mandato verifica la ricevuta .retry e le approvazioni per la stessa richiesta.
+    import time
+    while True:
+        reply = dispatch(cfg, req, *args, **kwargs)
+        if reply["status"] != "RETRY":
+            return reply
+        if reply.get("automatic") is not True or reply.get("digest") != req["digest"]:
+            raise ValueError("RETRY senza ripresa automatica o con impronta diversa dalla richiesta A2")
+        time.sleep(15)
+
+
 def release(cfg, module, interrupt=None, *, before_pointer=False, predecessor=None):
     from module_release import operation
     import mandate
@@ -205,20 +218,20 @@ def release(cfg, module, interrupt=None, *, before_pointer=False, predecessor=No
     req = dict(operation="module-release", module=module, run=run, phase="plan",
                attempt="1", commit=cfg["commit"])
     req["digest"] = mandate.intent(req)
-    planned = dispatch(cfg, req)
+    planned = release_step(cfg, req)
     spec = cfg["moduleReleases"][module]
     p = cfg["modules"][module]
     require(planned["status"] == "PLANNED" and planned["candidateImageId"] == spec["ci"]["imageId"]
             and planned["predecessorImageId"] == (predecessor or p["ci"]["imageId"]))
     stamp = planned["digest"]
     tx = Path(p["journal"])/stamp
-    stage = dispatch(cfg, dict(req, phase="apply", digest=stamp))
+    stage = release_step(cfg, dict(req, phase="apply", digest=stamp))
     require(stage["status"] == "GATED" and stage["databaseReview"]["pending"] == []
             and stage["databaseReview"]["before"] == stage["databaseReview"]["after"])
     candidate = read(tx/"created.json")["cid"]
     target = dict(run=run, phase="migrate", planSha256=stamp)
     try:
-        result = dispatch(cfg, dict(req, phase="migrate", digest=stage["digest"]), interrupt, before_pointer=before_pointer)
+        result = release_step(cfg, dict(req, phase="migrate", digest=stage["digest"]), interrupt, before_pointer=before_pointer)
     except mandate.Held:
         if module != BROKEN:
             raise

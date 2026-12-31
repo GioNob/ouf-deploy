@@ -294,8 +294,8 @@ ROLLBACK;""")
         tools = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
         try:
-            from gateway_admin import connect
-            from gateway_operation import body_of, chatbot_routes
+            from gateway_admin import AdminRequestError, connect
+            from gateway_operation import body_of, chatbot_routes, unavailable
             from gateway_policy import valid_profile
             from mandate import Held as GatewayHeld
         finally:
@@ -313,8 +313,17 @@ ROLLBACK;""")
         self.disabled_routes = {r["id"] for r in bundle["resources"]
                                 if r["kind"] == "routes" and r["body"].get("status") == 0}
         check_public()
-        with connect(profile) as (admin, _):
-            return [(key, body_of(body)) for key, body in admin.list_routes().items()]
+        try:
+            with connect(profile) as (admin, _):
+                return [(key, body_of(body)) for key, body in admin.list_routes().items()]
+        except (GatewayHeld, OSError) as exc:
+            if unavailable(exc):
+                raise TimeoutError from None
+            if isinstance(exc, AdminRequestError):
+                raise Drift(f"lettura rotte APISIX respinta, HTTP {exc.status}") from None
+            if isinstance(exc, GatewayHeld):
+                raise Drift("inventario o identità APISIX discordante, verificare la generazione") from None
+            raise
 
     def tls_table(self):
         table = self.document("tls.json")
@@ -450,8 +459,14 @@ ROLLBACK;""")
         if role in ("public", "iam") and "caddy" in self.site.get("recovery", {}):
             # The host resolves these names internally for token producers.
             public = json.loads(read(self.base/"servizi/caddy.json"))
-            expect(public["tls"]["api" if role == "public" else "iam"] == parsed.hostname
-                   and public["tls"]["profilo"] in ("acme", "catena-fornita"), "Profilo pubblico discordante")
+            expect(public["tls"]["profilo"] in ("acme", "catena-fornita"), "Profilo pubblico discordante")
+            if role == "iam" and self.site["access"].get("iamKind") == "existing-iam":
+                chain = self.site["access"]["certificates"]["iam"]["chain"]
+                expect(public["tls"]["iam"] == "" and public.get("externalIam") == dict(
+                    host=parsed.hostname, chain=chain), "Profilo IAM esterno discordante")
+                return Endpoint(parsed.hostname, parsed.port or 443, parsed.hostname, chain)
+            expect(public["tls"]["api" if role == "public" else "iam"] == parsed.hostname,
+                   "Profilo pubblico discordante")
             return Endpoint(public["address"], 443, parsed.hostname, None)
         return Endpoint(parsed.hostname, parsed.port or 443, parsed.hostname,
                         self.site["access"]["certificates"][role]["chain"])
