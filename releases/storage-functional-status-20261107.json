@@ -11,7 +11,10 @@
     "document": "docs/OUF_3F_1275.md",
     "fixtures": "tests/fixtures/reference-discovery/hashes.json",
     "runtimeVerified": false,
-    "open": ["ReferenceQuestionsV1", "ordinaryRelation", "scopedOverride", "PAUSED_EXHAUSTED", "rehearsal"]
+    "followUp": 1297,
+    "onboardingFixturesMatched": 22,
+    "offline": {"pythonPassed": 232, "pythonSkipped": 2, "browserPassed": 15, "saturationJava": "COMPILED_ONLY"},
+    "open": ["scopedOverride", "mcpQuestionFixture", "releasePins", "governedPublicationOnMachine", "saturationOnMachine", "rehearsal"]
   },
   "installerD245": {
     "dateLocal": "2026-12-30",

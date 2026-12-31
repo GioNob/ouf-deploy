@@ -30,10 +30,11 @@ class FirstReference(unittest.TestCase):
         self.assertEqual(self.doc("decision")["previewHash"], self.doc("ReferenceLocalPreviewResultV1")["previewHash"])
         self.assertEqual(self.doc("install")["binding"], self.doc("ReferenceBindingV1"))
 
-    @unittest.skipUnless(os.getenv("OUF_ONBOARDING_SOURCE"),"Richiede le fixture della distinta")
+    @unittest.skipUnless(ONBOARDING.is_dir() or os.getenv("OUF_ONBOARDING_SOURCE"),"Richiede le fixture della distinta")
     def test_onboarding_contract(self):
         src = ONBOARDING/"src/test/resources/contracts/reference-discovery"
         import hashlib
+        self.assertEqual(self.doc("hashes"),json.loads((src/"hashes.json").read_bytes()))
         for name,expected in self.doc("hashes").items():
             doc = json.loads((src/(name+".json")).read_bytes())
             raw = json.dumps(doc,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
@@ -93,6 +94,27 @@ class FirstReference(unittest.TestCase):
                 self.pilot.post.reset_mock()
                 lab.delivered(self.pilot,self.receipt)
                 self.pilot.post.assert_not_called()
+
+    def test_alternative_columns_are_ordered_and_independent(self):
+        self.item.update(ordinals=[3,8])
+        self.item["options"].insert(0,dict(self.option,optionId=self.pr,ordinals=[3,8]))
+        self.assertEqual(self.exercise(),self.receipt)
+        self.assertEqual(self.pilot.post.call_args_list[0].args[2]["optionId"],self.option["optionId"])
+        self.assertEqual(lab.reference_ordinals([511,0,9]),[511,0,9])
+        self.assertEqual(lab.reference_ordinals(list(range(16))),list(range(16)))
+
+    def test_invalid_columns_and_human_only_never_auto_prepare(self):
+        for bad in (None,[],[3,3],[True],[3.0],[-1],[512],list(range(17))):
+            self.option["ordinals"] = bad
+            with self.assertRaises(ValueError):
+                self.exercise()
+        self.option.pop("ordinals")
+        with self.assertRaises(ValueError):
+            self.exercise()
+        self.option.update(ordinals=[3],label="Questa colonna rimanda a un altro elenco · Dato")
+        with self.assertRaises(ValueError):
+            self.exercise()
+        self.pilot.post.assert_not_called()
 
     def test_missing_producer_ambiguous_stale_or_already_active(self):
         for page in [dict(self.page,items=[]),dict(self.page,nextCursor="more"),
@@ -231,19 +253,113 @@ class ReferenceInstallation(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.no_seed(lambda module,statement: "f")
         lab.no_seed(lambda module,statement: "t")
-        old = dict(state="WAITING",attempts=8,incidents=1,remaining=420,active=0)
-        paused = dict(old,state="PAUSED_EXHAUSTED",attempts=128)
+        old = dict(state="WAITING",attempts=8,incidents=0,remaining=420,active=0,due=700)
+        threshold = dict(old,attempts=128,incidents=1)
+        later = dict(threshold,attempts=129,remaining=0,due=1800)
         lab.recovery(old,dict(old,remaining=200,active=2))
-        lab.recovery(paused,paused)
-        lab.recovery(old,dict(old,state="BLOCKED"),revoked=True)
+        lab.recovery(old,threshold)
+        lab.recovery(old,dict(old,remaining=0,incidents=1))
+        lab.recovery(threshold,later)
+        lab.recovery(later,dict(later,state="DONE",incidents=0,due=None))
+        revoked = dict(old,state="BLOCKED",due=None)
+        lab.recovery(old,revoked,revoked=True)
         for bad in (dict(old,attempts=0),dict(old,incidents=2),dict(old,active=3),
-                    dict(old,attempts=128),dict(old,remaining=0),dict(paused,incidents=0)):
+                    dict(old,attempts=128),dict(old,remaining=0),dict(later,incidents=0),
+                    dict(threshold,due=None),dict(later,state="STOPPED"),dict(later,state="BLOCKED",due=None)):
             with self.assertRaises(ValueError):
                 lab.recovery(old,bad)
         with self.assertRaises(ValueError):
-            lab.recovery(paused,old)
+            lab.recovery(revoked,old)
         with self.assertRaises(ValueError):
-            lab.recovery(old,dict(old,state="DONE"),revoked=True)
+            lab.recovery(old,dict(old,state="DONE",due=None),revoked=True)
+
+    def test_saturated_peer_and_gradual_resume(self):
+        page = FirstReference().doc("ReferenceQuestionsV1")
+        pilot = Mock(practice=("a",page["practiceRef"]))
+        target = pilot.target
+        target.practice = ("b",page["items"][0]["ruleId"])
+        pilot.get.return_value = dict(page,state="WAITING",items=[])
+        target.get.return_value = dict(page,state="WAITING",practiceRef=target.practice[1],items=[])
+        slow = dict(state="WAITING",attempts=4,dependency="UDP",due=400,now=100,
+                    remaining=84000,incidents=0,affected=2,active=0)
+        fast = dict(slow,attempts=1,due=106)
+        state = Mock(side_effect=[dict(slow,attempts=3,due=99),slow,fast,slow])
+        with patch("prova_percorso.receipts") as independent:
+            self.assertEqual(lab.saturation(pilot,state),(slow,fast))
+            independent.assert_called_once_with(target)
+        self.assertEqual(pilot.get.call_count,9)
+        with patch("prova_percorso.receipts"), self.assertRaises(ValueError):
+            lab.saturation(pilot,Mock(side_effect=[slow,fast,dict(slow,attempts=5)]))
+        done = dict(fast,state="DONE",attempts=2,now=145,due=None)
+        single = dict(slow,now=146,affected=1)
+        last = dict(done,now=401,attempts=5)
+        target.get.return_value["state"] = "READY"
+        for wrong in (last,dict(single,attempts=5),dict(single,due=200),dict(single,affected=2)):
+            with self.assertRaises(ValueError):
+                lab.gradual_recovery(pilot,Mock(side_effect=[done,wrong]),slow,fast)
+        pilot.get.side_effect = [pilot.get.return_value,page]
+        lab.gradual_recovery(pilot,Mock(side_effect=[done,single,last]),slow,fast)
+        pilot.pause.assert_called_with(254)
+        pilot.post.assert_not_called()
+        target.post.assert_not_called()
+
+    def test_governed_pair_and_reconciliation(self):
+        from uuid import uuid4
+        from prova_percorso import ADDRESS
+        terms = {"namespace":"https://lab.invalid/id/terms/","owner-ref":"owner","authority-ref":"authority"}
+        inverse,relation = lab.ordinary_relations({"access":{"csvTerms":terms}})
+        self.assertEqual(relation["definition"],dict(domainRefs=[ADDRESS],rangeRefs=[ADDRESS],
+                                                       inverseRef=inverse["semanticId"]))
+        tools = ["semantic.propose","semantic.review.prepare","semantic.approval.request"]
+        pilot = Mock(ordinary_reviews={},tools=tools)
+        pilot.command_id.side_effect = lambda _:str(uuid4())
+        for spec in (inverse,relation):
+            self.assertEqual(spec["artifactType"],"RELATIONSHIP")
+            self.assertNotIn("contract",spec["definition"])
+            revision,run,challenge,decision,publication = [str(uuid4()) for _ in range(5)]
+            draft = dict(revisionId=revision,rowVersion=0,state="DRAFT")
+            valid = dict(draft,state="VALIDATED",currentValidationRunId=run)
+            review = dict(valid,state="UNDER_REVIEW",currentChallenge=dict(challengeId=challenge))
+            pilot.rpc.side_effect = [dict(structuredContent=doc) for doc in (draft,valid,review)]
+            card = dict(challenge_id=challenge,revision_id=revision,semantic_id=spec["semanticId"],
+                        artifact_type="RELATIONSHIP",revision_no=1,label_json=spec["labels"],
+                        definition_json=spec["definition"],target_content_hash="c"*64,owner_ref="owner",
+                        authority_ref="authority",status="OPEN",revision_status="UNDER_REVIEW")
+            approved = dict(card,decision="APPROVED",status="APPROVED",approvalDecisionId=decision)
+            active = dict(approved,revision_status="ACTIVE",publicationSetId=publication)
+            pilot.get.side_effect = [dict(card=x) for x in (card,approved,active,active)]
+            pilot.post.side_effect = [TimeoutError(),TimeoutError()]
+            lab.publish_relation(pilot,spec)
+            lab.publish_relation(pilot,spec)
+            self.assertEqual([c.kwargs["name"] for c in pilot.rpc.call_args_list],tools)
+            self.assertEqual(pilot.rpc.call_args_list[-1].kwargs["arguments"]["validationRunId"],run)
+            path = "/trusted-human/semantic/api/"+challenge
+            self.assertEqual([(c.args[0],c.args[2]) for c in pilot.post.call_args_list],[
+                (path+"/decision",dict(decision="APPROVED",expectedContentHash="c"*64)),
+                (path+"/publish",dict(approvalDecisionId=decision,contentHash="c"*64))])
+            pilot.reset_mock()
+            for bad in (card,approved,dict(card,target_content_hash="d"*64),dict(card,definition_json={}),
+                        dict(card,revision_id=str(uuid4())),dict(card,status="REJECTED",decision="REJECTED")):
+                pilot.get.side_effect = [dict(card=bad)]
+                with self.assertRaises(ValueError):
+                    lab.publish_relation(pilot,spec)
+                pilot.post.assert_not_called()
+
+    def test_catalogue_waits_for_ack_on_current_revision(self):
+        from uuid import uuid4
+        import prova_percorso
+        revision,publication = str(uuid4()),str(uuid4())
+        pilot = Mock(tenant="comune",batch={"site":"lab"},catalog={"liveFiles":True})
+        digest = "sha256:"+"b"*64
+        with patch.object(lab,"lab_query",side_effect=["",json.dumps([publication,digest])]) as query, \
+                patch.object(prova_percorso,"save_private") as save:
+            lab.reference_catalog(Path("lab"),pilot,revision)
+        self.assertIn(revision,query.call_args.args[2])
+        self.assertIn("ACKED",query.call_args.args[2])
+        self.assertIn(b"comune".hex(),query.call_args.args[2])
+        pilot.pause.assert_called_once_with(5)
+        self.assertEqual(pilot.catalog,dict(liveFiles=True,publicationSetId=publication,catalogHash=digest))
+        save.assert_called_once()
 
     def test_delivery_matches_the_only_active_semantic_revision(self):
         binding = FirstReference().doc("ReferenceBindingV1")

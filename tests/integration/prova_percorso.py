@@ -470,6 +470,7 @@ class Pilot:
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
     fields += ["selection","rename_command","renamed"]
     fields += ["exclusion","file_preview","observed","rule_command","rule_receipt","pair"]
+    fields += ["ordinary_reviews"]
     rule_command = rule_receipt = pair = None
     selection = rename_command = renamed = exclusion = file_preview = None
     predecessor = None
@@ -519,6 +520,14 @@ class Pilot:
         self.base = self.chat.public
         self.batch = load(root/"live/d213.json")
         self.catalog = self.batch["ontopia"]
+        catalog_file = root/"catalogo-collegamenti.json"
+        if catalog_file.exists():
+            acknowledged = load(catalog_file)
+            require(acknowledged["binding"] == ontopia.hash_json(self.batch),"Catalogo di altra installazione")
+            pin = acknowledged["pin"]
+            fields(pin,"publicationSetId catalogHash")
+            self.catalog = dict(self.catalog,publicationSetId=uuid(pin["publicationSetId"]),
+                                catalogHash=hash_ref(pin["catalogHash"]))
         path = root/"live/authorization.json"
         require(ontopia.file_hash(path) == self.batch["access"]["files"]["authorization.json"], "Piano")
         plan = load(path)
@@ -706,6 +715,9 @@ class Pilot:
                 print("Motivo Attesa stato upload", flush=True)
                 self.pause(2)
                 return None
+        if path.startswith("/trusted-human/semantic/api/") and path.endswith(("/decision","/publish")):
+            # No command key. The caller must reconcile the challenge before any other action.
+            return send()
         if path.endswith("/term-plan/decision"):
             # Never repeat a human approval after a lost response.
             try:
@@ -1850,13 +1862,13 @@ def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
     pilot = Pilot(root, site, refresh,deadline=time.monotonic()+2280 if lab else None)
+    pilot.resume(root,"base")
     if lab:
         pilot.exercise_references = first_features.enabled("references")
         if pilot.exercise_references:
             pilot.references = lab
             pilot.target = lab.companion(root,site,pilot)
         private = observe_versions(pilot)
-    pilot.resume(root,"base")
     if lab and not pilot.finished:
         from tools.site_profile.catalogues import configuration
         with lab.port_off(root,configuration(site)) as resume:
@@ -1907,7 +1919,7 @@ def run(root, site, refresh, phase, *, lab=None):
         checked.update(set(update.observed) & {"aggiorna","rinomina","differenze","inesistente",
                                              "escluso","ritirato","riapertura","riuso_regola"})
         if pilot.exercise_references:
-            checked.update(set(pilot.observed) & {"senza_regole","consegna","andata","ritorno","rottura",
+            checked.update(set(pilot.observed) & {"catalogo_relazioni","saturazione","ripresa_graduale","senza_regole","consegna","andata","ritorno","rottura",
                                                   "ricomposizione","matrice","diniego_dubbio","dubbio","revoche","attesa_chiavi"})
             if "senza_regole" in pilot.target.observed:
                 checked.add("senza_regole")

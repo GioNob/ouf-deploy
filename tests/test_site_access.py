@@ -974,5 +974,8 @@ class SiteInventories(unittest.TestCase):
             dest = folder / "result"
             self.assertEqual(d213.main(["--require-access", str(source), str(dest)]), 0)
             batch = load(dest / "d213.json")
-            self.assertEqual(sum(len(x["history"]) for x in batch["inventories"].values()), 370)
+            for name, (_, _, count, last) in d213.JAVA.items():
+                history = batch["inventories"][name]["history"]
+                self.assertEqual((len(history),history[-1]["version"]),(count,last),name)
+            self.assertIn(len(batch["inventories"]["mcp"]["history"]),d213.bootstrap.MCP_INVENTORIES)
             self.assertEqual(len(load(dest/"rotte.json")["routes"]), 22)

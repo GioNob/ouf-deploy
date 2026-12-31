@@ -108,6 +108,8 @@ jobs:
           with TemporaryDirectory() as work:
               artifacts.check_contracts(Path(work))
               env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
+                         OUF_AUTHORIZATION_SOURCES=os.pathsep.join(str(Path(work)/name)
+                             for name in ("onboarding","mcp","gateway")),
                          OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"),
                          OUF_ONBOARDING_SOURCE=str(Path(work)/"onboarding"))
               from xml.etree import ElementTree
@@ -116,9 +118,13 @@ jobs:
                   "semantic": ("SEM", "ReferenceCandidatesTest,ReferenceCandidatesRuntimeTest,ReferenceDefinitionApiTest"),
                   "udp": ("UDP", "ReferenceKeysTest,ReferenceKeysPostgresTest,ReferenceIngressTest,LotReferencesServingTest,"
                                  "LotReferencesProcessTest,LotCsvVersionScaleTest#frozenReferencePagesRecheckVisibility+governedReferencesResumeAndDecideAtomically"),
-                  "onboarding": ("ONB", "ReferenceDiscoveryTest,ReferencePostgresTest,ReferenceDoubtsTest,"
+                  "onboarding": ("ONB", "ReferenceSaturationTest,ReferenceDiscoveryTest,ReferencePostgresTest,ReferenceDoubtsTest,"
                                         "ReferenceBindingTest,ReferenceReviewTest,ReferenceThsApiTest"),
               }
+              # Only the temporary checkout receives the additional deployment test.
+              fixture, = (Path(work)/"onboarding/src/test/java").rglob("RowCsvPracticeFixture.java")
+              with fixture.with_name("ReferenceSaturationTest.java").open("xb") as test:
+                  test.write(Path("tests/integration/ReferenceSaturationTest.java").read_bytes())
               for service, (prefix, classes) in suites.items():
                   cwd = Path(work)/service
                   db = "OUF_"+prefix+"_DB_"
@@ -143,6 +149,7 @@ jobs:
                               "test_prova_generale.FirstReference"],env=env,check=True)
 
               subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                              "test_site_authorization.Authorization.test_bootstrap",
                               "test_gateway_release.PublishedGateway.test_reference_delivery",
                               "test_gateway_release.PublishedGateway.test_published_reference_script",
                               "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
