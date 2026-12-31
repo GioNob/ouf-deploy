@@ -66,6 +66,30 @@ class Server(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "foreign")
         self.assertGreater(site.clock_health().level, 0)
 
+    def test_neighbours_get_no_answer(self):
+        path = self.path.parent.parent/"resolved.conf.d/90-ouf.conf"
+        state = dict(active="active", ports="udp UNCONN 0 0 0.0.0.0:5355")
+        def run(*args):
+            if args[:2] == ("systemctl", "restart"):
+                state["ports"] = ""
+            return state["ports"] if args[0] == "ss" else state["active"]
+        self.command.side_effect = run
+        with patch.object(machine, "NAMES", path), patch.object(machine.stat, "S_IMODE", return_value=0o644), \
+             patch.object(type(path), "lstat", lambda p: Mock(st_mode=machine.stat.S_IFREG, st_uid=0, st_gid=0)):
+            machine.configure_names()
+            self.assertIn("LLMNR=no", path.read_text())
+            machine.configure_names()
+            self.assertEqual([c.args for c in self.command.call_args_list].count(
+                ("systemctl", "restart", "systemd-resolved.service")), 1)
+            path.write_text("foreign")
+            with self.assertRaises(machine.Stop):
+                machine.configure_names()
+        path.unlink()
+        state["active"] = "inactive"
+        with patch.object(machine, "NAMES", path):
+            machine.configure_names()
+        self.assertFalse(path.exists())
+
     def test_poll_override_or_failure_cannot_pass(self):
         self.poll.return_value = 2048
         with self.assertRaisesRegex(machine.Stop, "Intervallo di sincronizzazione"):

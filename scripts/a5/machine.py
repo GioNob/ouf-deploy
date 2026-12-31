@@ -309,25 +309,51 @@ def clock(c):
     raise TimeoutError(m8clock.WAIT)
 
 
+def publish_setting(path, data, refusal):
+    """Un file di configurazione dell'host. Mai sopra uno diverso già presente."""
+    seed.trusted(path.parent.parent)
+    if not os.path.lexists(path.parent):
+        path.parent.mkdir()
+        path.parent.chmod(0o755)
+    seed.trusted(path.parent)
+    if os.path.lexists(path):
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        out.flush()
+        Path(out.name).chmod(0o644)
+        os.fsync(out.fileno())
+    require(not os.path.lexists(path), refusal)
+    os.replace(out.name, path)
+    seed.sync_directory(path.parent)
+    return True
+
+
+RESOLVER = "systemd-resolved.service"
+NAMES = Path("/etc/systemd/resolved.conf.d/90-ouf.conf")
+NAMES_CONFIG = b"# OUF: i nomi arrivano dal DNS, nessuna risposta ai vicini di rete.\n[Resolve]\nLLMNR=no\nMulticastDNS=no\n"
+
+
+def configure_names():
+    """Alcune immagini Debian accendono la ricerca dei nomi fra vicini, che apre porte verso la rete."""
+    if run("systemctl", "show", RESOLVER, "-p", "ActiveState", "--value") != "active":
+        return
+    refusal = "File dei nomi OUF diverso"
+    publish_setting(NAMES, NAMES_CONFIG, refusal)
+    info = NAMES.lstat()
+    require(stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (0, 0)
+            and stat.S_IMODE(info.st_mode) == 0o644 and NAMES.read_bytes() == NAMES_CONFIG, refusal)
+    # Il taglio può aver preceduto il riavvio. Lo dicono le porte, non il file.
+    if run("ss", "-H", "-ltun", "( sport = :5355 or sport = :5353 )"):
+        try:
+            run("systemctl", "restart", RESOLVER)
+        except subprocess.CalledProcessError:
+            raise TimeoutError("Attesa del servizio dei nomi") from None
+
+
 def configure_clock():
     if m8clock.active():
-        path = m8clock.DROPIN
-        seed.trusted(path.parent.parent)
-        if not os.path.lexists(path.parent):
-            path.parent.mkdir()
-            path.parent.chmod(0o755)
-        seed.trusted(path.parent)
-        new = not os.path.lexists(path)
-        if new:
-            # Pubblicazione senza sovrascrivere configurazioni locali.
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-                out.write(m8clock.CONFIG)
-                out.flush()
-                Path(out.name).chmod(0o644)
-                os.fsync(out.fileno())
-            require(not os.path.lexists(path), "File orologio OUF diverso")
-            os.replace(out.name, path)
-            seed.sync_directory(path.parent)
+        new = publish_setting(m8clock.DROPIN, m8clock.CONFIG, "File orologio OUF diverso")
         require(m8clock.installed(), "File orologio OUF diverso")
         # Anche se il file esiste, il taglio può aver preceduto il riavvio.
         if new or m8clock.poll_seconds() > m8clock.POLL_SECONDS:
@@ -698,6 +724,7 @@ class Host:
         if step == "pacchetti":
             install_packages(c, self.bundle)
             configure_clock()
+            configure_names()
         elif step == "utenti":
             accounts(c, True, apply=True)
         elif step == "docker":

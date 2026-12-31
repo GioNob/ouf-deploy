@@ -136,7 +136,7 @@ def inputs(site, folder, inbox=None):
             "Dominio, ente, IAM o porta Gateway non validi — gestore")
 
 
-JAVA = {"onboarding": ("ONB", "ouf_onboarding", 140, "143"),
+JAVA = {"onboarding": ("ONB", "ouf_onboarding", 141, "144"),
         "udp": ("UDP", "ouf_udp", 98, "99"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
         "semantic": ("SEM", "ouf_sem", 63, "63")}
