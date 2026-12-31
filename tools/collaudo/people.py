@@ -68,7 +68,9 @@ class Session:
             raise TimeoutError("HTTP_CONNECTION_FAILED") from None
         if self.observe:
             self.observe(url, r)
-        if r.status_code in expected:
+        if r.status_code >= 500 and r.headers.get("X-OUF-Retryable") == "false":
+            raise Drift(refusal(r))
+        if r.status_code in expected and not (r.status_code in (401, 403, 404) and "Retry-After" in r.headers):
             return r
         try:
             step.http_result(r.status_code, r.headers.get("Retry-After"))

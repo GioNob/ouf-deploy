@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - Task 1327. [Risposte dell’installatore](OUF_RISPOSTE_INSTALLATORE_1327.md).
+Confrontati i sei moduli alle revisioni installate e alle teste indicate nel resoconto.
+Corrette le letture di A5, collaudo e banco degli aggiornamenti. 303 prove offline superate, una saltata per permessi POSIX.
+Riprendere dall’apertura sulla macchina. Per il task 1326 resta da riconciliare l’impronta delle righe con quella esposta da UDP.
+
 31 dicembre 2026 - Task 1315. Kit per versione, 60 test offline superati.
 Il kit verifica runner, livelli delle immagini e copie dei sorgenti A5.
 Resta da verificare su GitHub la raccolta reale e il nuovo esito delle 119 segnalazioni.

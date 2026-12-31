@@ -13,6 +13,10 @@ ADMITTED, REFUSED, UNCLEAR = "ammessa", "respinta", "non chiara"
 WAITS = (TimeoutError, ConnectionError, subprocess.TimeoutExpired, flow.Pending)
 
 
+class ResumeLater(TimeoutError):
+    """Il servizio governa la ripresa. Ripetere la prova fuori da questo ciclo."""
+
+
 class Patience:
     """Bounded retries. The budget returns after a success, so a stopped service is not awaited at every check."""
     def __init__(self, seconds=240, sleep=time.sleep):
@@ -28,7 +32,11 @@ class Patience:
             started = time.monotonic()
             try:
                 result = work(*args)
-            except WAITS:
+            except ResumeLater:
+                raise
+            except WAITS as exc:
+                if getattr(exc, "retry_after", None) is not None:
+                    raise
                 self.left -= time.monotonic()-started+pause
                 if self.left <= 0:
                     raise TimeoutError from None
@@ -67,16 +75,24 @@ class Endpoint(NamedTuple):
                 conn.request(method, path, body, {"Host": f"{host or self.host}:{self.port}",
                                                   "Connection": "close", **(headers or {})})
                 with conn.getresponse() as response:
+                    fields = {k.lower(): v for k, v in response.getheaders()}
+                    if response.status >= 500 and fields.get("x-ouf-retryable") == "false":
+                        raise Drift(f"errore definitivo del servizio, HTTP {response.status}")
+                    if response.status >= 400 and "retry-after" in fields:
+                        error = ResumeLater()
+                        error.retry_after = fields["retry-after"]
+                        raise error
                     if response.status >= 500 or response.status in (408, 425, 429):
                         raise TimeoutError
-                    return Reply(response.status, {k.lower(): v for k, v in response.getheaders()},
-                                 response.read(4 << 20))
+                    return Reply(response.status, fields, response.read(4 << 20))
 
     def call(self, method, path, headers=None, body=None, host=None):
         try:
             return self.exchange(self.context(), method, path, headers, body, host)
         except ssl.SSLCertVerificationError:
             raise Drift("certificato non valido, controllare catena e nome") from None
+        except ResumeLater:
+            raise
         except (OSError, http.client.HTTPException):
             raise TimeoutError from None
 

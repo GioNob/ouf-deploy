@@ -653,9 +653,12 @@ def read_chat(client, token, tool, arguments):
         raise TimeoutError
     details = body.get("doubts")
     fields = ("valueCount","rowCount")
-    require(action == "DONE" and body.get("notice") is False and isinstance(details,list)
+    require(action == "DONE" and body.get("notice") is False and isinstance(details,list) and len(details) <= 200
+            and type(body.get("columnsTruncated", False)) is bool
             and all(isinstance(item,dict) and item.keys() <= {*fields,"sourceId","columnTitle"} for item in details)
-            and all(type(item.get(k)) is int and item[k] >= 0 for item in [body,*details] for k in fields),
+            and all(isinstance(item[k], str) and item[k].strip() and len(item[k].encode("utf-8")) <= 512
+                    for item in details for k in ("sourceId", "columnTitle") if k in item)
+            and all(type(item.get(k)) is int and 0 <= item[k] <= 9007199254740991 for item in [body,*details] for k in fields),
             "Riepilogo dei dubbi incompleto, verificare i conteggi e lo stato SUMMARY")
     summary = {k:body[k] for k in fields}
     if not summary["valueCount"]:
@@ -688,6 +691,7 @@ def chat(host, plan, session, args):
 
 
 def verify_csv(state, preview, bundle, url, count, excluded, raw, *, objects=False):
+    require(state.get("status") != "STOPPED", "Pubblicazione STOPPED, verificare revoca e permessi in THS")
     if state.get("waiting") or state.get("pending"):
         raise TimeoutError
     published = state.get("published") or {}
@@ -697,7 +701,11 @@ def verify_csv(state, preview, bundle, url, count, excluded, raw, *, objects=Fal
             and published.get("url") == url and published.get("rows") == count > 0
             and published.get("notIncluded") == excluded >= 0,
             "Controllare stato ACTIVE, pubblicazione, URL, righe e scarti nella scheda THS")
-    require(preview["draftHash"] and not preview["nextCursor"] and len(preview["items"]) == count,
+    cursor = preview["nextCursor"]
+    if preview.get("partial") is True and isinstance(cursor, str) and cursor.strip() and len(cursor) <= 4096:
+        raise TimeoutError
+    require(preview["draftHash"] and preview.get("partial", False) is False and cursor is None
+            and isinstance(preview["items"], list) and len(preview["items"]) == count <= 50,
             "Usare l’anteprima FILE completa della bozza approvata")
     if objects:
         from tools.site_profile import public_objects
@@ -713,7 +721,7 @@ def verify_csv(state, preview, bundle, url, count, excluded, raw, *, objects=Fal
 
 def internet(host, args):
     page = services.private(args.stato)
-    if page.get("pending") or page.get("waiting"):
+    if page.get("pending") or page.get("waiting") or page.get("verifying"):
         print("Pubblicazione in corso, aggiornare la scheda THS e ripetere la verifica")
         raise TimeoutError
     data = access.open_data_settings(host.site["access"]["openData"])

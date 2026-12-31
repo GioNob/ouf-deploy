@@ -1921,3 +1921,9 @@ con le immagini e le ricevute reali.
 [Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
 Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
 Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.
+
+31 dicembre 2026 - Task 1327. [Confronto delle risposte dell’installatore](OUF_RISPOSTE_INSTALLATORE_1327.md).
+Corrette le attese HTTP, MCP e dei rinnovi, la verifica delle pubblicazioni, l’accesso IAM esterno,
+la classificazione degli errori Admin e la ripresa degli aggiornamenti automatici sul banco.
+303 prove superate e una saltata per permessi POSIX. Nessuna azione sui servizi.
+Resta il confronto fra impronte UDP per il task 1326.
