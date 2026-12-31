@@ -324,7 +324,7 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
             record["boundRead"] = sorted(v["toolName"] for v in tools if v["operationClass"] == "READ" and v != item)
             require(record["boundRead"], "Nessuna lettura delegabile")
             return record
-        # These tools still appear in tools/list. Their scopes belong exclusively to THS.
+        # MCP keeps these out of the chat. Their scopes belong exclusively to THS.
         client = "ths" if permission in authorization.human.PROPOSALS.values() else "human"
         if client == "ths":
             require(permission == "ouf."+name and permission not in plan["scopes"]["human"],

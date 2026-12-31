@@ -285,7 +285,7 @@ class Pair(unittest.TestCase):
         for name in ("server", "client"):
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
                             "-keyout", str(cls.folder/(name+".key")), "-out", str(cls.folder/(name+".pem")),
-                            "-subj", "/CN="+name, "-addext", "subjectAltName=DNS:localhost"],
+                            "-subj", "/CN="+name, "-addext", "subjectAltName=DNS:localhost,DNS:exchange.test,DNS:private.test"],
                            check=True, capture_output=True, timeout=60)
 
     def serve(self, private=False, context=None, **state):
@@ -305,6 +305,17 @@ class Pair(unittest.TestCase):
 
     def rows(self, report, state=BAD):
         return [r["punto"] for r in report.rows if r["esito"] == state]
+
+
+class Names(Pair):
+    def test_a_real_client_uses_one_name(self):
+        seen = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.sni_callback = lambda channel, name, ctx: seen.append(name)
+        _, endpoint = self.serve(context=context)
+        endpoint.named("exchange.test").call("GET", "/")
+        endpoint.call("GET", "/")
+        self.assertEqual(seen, ["exchange.test", "localhost"])
 
 
 class Routes(Pair):

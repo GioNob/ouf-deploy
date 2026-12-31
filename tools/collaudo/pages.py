@@ -171,9 +171,13 @@ def review_routes(session):
         expect(response.status_code == 403, "scrittura senza CSRF non rifiutata")
 
     as_user(NOBODY)
-    for kind in ("discovery", "quarantine", "materialization"):
+    for kind in ("discovery", "quarantine"):
         expect(person.send(recovery+kind, expected=(403,)).status_code == 403,
                "elenco accessibile senza ruolo operatore")
+    # UDP decides row by row: without the role the list is empty and offers nothing.
+    jobs = person.send(recovery+"materialization", expected=(403,))
+    expect(jobs.status_code == 403 or jobs.status_code == 200 and jobs.json().get("items") == []
+           and jobs.json().get("canWrite") is False, "elenco accessibile senza ruolo operatore")
     # Everyone can see their own mandates. Only the operator can revoke them.
     own = person.send(recovery+"mandates")
     expect(own.status_code == 200 and own.json().get("canWrite") is False,
@@ -184,7 +188,8 @@ def review_routes(session):
         page = person.send(recovery+kind)
         expect(page.status_code == 200 and isinstance(page.json().get("items"), list),
                "elenco recuperi non disponibile")
-        expect(page.json().get("canWrite") is True, "operatore senza permesso di intervento")
+        expect(page.json().get("canWrite") is (kind != "materialization" or bool(page.json()["items"])),
+               "operatore senza permesso di intervento")
         rejected(recovery+kind+"/"+challenge)
     report.add(2, "recuperi operatore e diniego senza CSRF", OK)
     as_user(session.plan["roles"]["titolare"])

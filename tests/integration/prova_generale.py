@@ -2169,6 +2169,9 @@ def position(exc):
         return
     import traceback
     frames = traceback.extract_tb(exc.__traceback__)
+    from tools.collaudo.report import Drift
+    if isinstance(exc, Drift):
+        reason(str(exc))
     if sys.argv[1:2] in (["percorso"], ["sentinelle"], ["estensioni"]):
         for frame in reversed(frames):
             name = Path(frame.filename).name

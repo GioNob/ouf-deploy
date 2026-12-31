@@ -695,6 +695,7 @@ class PublishedGateway(unittest.TestCase):
         rows = gateway.declared(self.resources, site)
         for status in (401, 200):
             inside = Mock()
+            inside.named.return_value = inside
             inside.call.return_value.status = status
             report = Report("prova")
             prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))

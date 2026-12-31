@@ -55,7 +55,7 @@ def external(src, report, patience):
                            "I metadati cambiano con intestazioni fornite dal chiamante")
 
 
-def review_denials(rows, inside, domain, report, patience):
+def review_denials(rows, inside, private, report, patience):
     from tools.site_profile.surfaces import NEW_SCOPES
     from tools.site_profile.access import QUARANTINE_ROUTES
     indexed = {r.id:r for r in rows}
@@ -74,7 +74,7 @@ def review_denials(rows, inside, domain, report, patience):
                 continue
             method, = route.methods
             headers, data = route.message(method)
-            status = patience(inside.call, method, path, headers, data, route.host or domain).status
+            status = patience(inside.named(route.host or private).call, method, path, headers, data).status
             report.compare(2, point+" senza credenziale", status in (401, 403),
                            "diniego IAM non verificato")
 
@@ -116,7 +116,7 @@ def routes(src, report, patience):
     client = table["rows"]["gateway"]["verify"]
     inside = src.listener(table, "gateway", client)
     if "nativeMode" in src.site["access"].get("control", {}):
-        review_denials(rows, inside, src.site["domain"], report, patience)
+        review_denials(rows, inside, src.site["access"]["privateHost"], report, patience)
     for route in rows:
         if not route.internal:
             continue
@@ -128,7 +128,7 @@ def routes(src, report, patience):
                 continue
             host = route.host or src.site["access"]["privateHost"]
             for method in route.methods:
-                positive = present(patience(inside.call, method, path, None, None, host).status)
+                positive = present(patience(inside.named(host).call, method, path).status)
                 status = ask(method, path, host)
                 # With strict SNI, Caddy refuses a Host for the private listener before routing.
                 seen = [REFUSED if status == 421 and "caddy" in src.site.get("recovery", {}) else absent(status)]

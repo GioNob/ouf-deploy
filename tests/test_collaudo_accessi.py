@@ -99,8 +99,9 @@ class Access(Pair):
             report = Report("prova")
             def listener(table, role, owner):
                 self.assertEqual(role, "gateway")
-                return SimpleNamespace(call=lambda method, path, headers, body, host: SimpleNamespace(
-                    status=200 if owner == "ingestion" or not bound else 403))
+                call = lambda method, path, headers: SimpleNamespace(
+                    status=200 if owner == "ingestion" or not bound else 403)
+                return SimpleNamespace(named=lambda host: SimpleNamespace(call=call))
             with patch.object(self.src, "listener", listener):
                 prove_access.Access(self.src, report, quick()).workloads()
             self.assertEqual([(r["punto"], r["esito"]) for r in report.rows],

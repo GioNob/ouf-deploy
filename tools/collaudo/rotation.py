@@ -40,17 +40,17 @@ def observe(src, expected):
     # Replay only the contract's read-only, empty catalog request. Use the
     # installed token, Onboarding's mTLS identity and the actual Gateway.
     catalog = read(Path(profile["directory"])/"catalog", 65536).decode("ascii")
-    gateway = src.listener(src.tls_table(), "gateway", "onboarding")
+    gateway = src.listener(src.tls_table(), "gateway", "onboarding").named(src.site["access"]["exchangeHost"])
     props = read(src.base/"onboarding.properties")
     expect(d213.sha(props) == src.files["onboarding.properties"], "configurazione Onboarding cambiata")
     prefix = "ouf.onboarding.row-model.catalog-url="+access.origins(src.site)["exchange"]
     route, = [line[len(prefix):] for line in props.decode("ascii").splitlines() if line.startswith(prefix+"/")]
     response = gateway.call("POST", route,
                             {"Authorization": "Bearer "+catalog, "Content-Type": "application/json"},
-                            b"", src.site["access"]["exchangeHost"])
+                            b"")
     if response.status in (401, 403):
         raise TimeoutError
-    expect(response.status == 200 and json.loads(response.body), "lettura del catalogo CSV respinta")
+    expect(response.status == 200 and json.loads(response.body), f"lettura del catalogo CSV respinta, HTTP {response.status}")
     return read(Path(profile["keeper"]["publicKeyFile"]), 65536)
 
 
