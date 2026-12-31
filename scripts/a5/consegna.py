@@ -30,8 +30,7 @@ SUMS = "SHA256SUMS"
 IMAGES = ("postgres", "weed", "apisix", "etcd", "keycloak", "m8", "control")
 SOURCES = {
     "onboarding": [*(["catalogue/certificate-settings-capabilities.json"] if first_features.enabled("certificates") else []),
-                   "contracts/row-control-routes.schema.json",
-                   *("catalogue/"+n+".json" for n in authorization.ONBOARDING_CATALOGUES)],
+                   *authorization.ONBOARDING_SOURCES],
     "gateway": ["control-endpoints.json", "contracts/ouf.codelist-exchange.v1/routes.json", "tools/operational_incidents.py",
                 "tools/gateway_operational_collector.py",
                 *(["contracts/row-control-routes.schema.json"] if first_features.enabled("references") else []),
@@ -528,6 +527,8 @@ def main(argv=None):
         if args.action == "importa":
             code, file = "A5_IMPORT", "parametri.json e SHA256SUMS"
             message = "verificare parametri, revisione e distinta del kit"
+        elif args.action == "raccogli":
+            message += " · controllo "+diagnostics.position(exc)
         elif args.action in ("github","runner"):
             code, file = "A5_RUNNER" if args.action == "runner" else "A5_GITHUB", "routes.json"
             message = "verificare repository, ramo, run, rotte e accesso amministrativo"
