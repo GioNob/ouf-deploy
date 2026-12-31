@@ -2269,7 +2269,7 @@ with bench.observe(host,"apertura"):
             self.assertEqual("public-open-data" in public,stage=="APERTO")
             self.assertEqual("public-open-data-object-refusal" in public,stage=="APERTO")
             self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
-            self.assertNotIn("row-model-destinations",public)
+            self.assertFalse(public & {"row-model-destinations","row-model-destination-selection"})
             for role in lab.READERS:
                 readers = [r["body"] for r in rows if r["body"].get("upstream",{}).get("nodes",[{}])[0].get("host")
                            == site["access"]["installationId"]+"-"+role]

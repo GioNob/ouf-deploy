@@ -846,7 +846,8 @@ class PublishedGateway(unittest.TestCase):
         for name, changes in (
                 ("public-open-data", [dict(status=0), dict(host=self.values[operation.INTERNAL]),
                                       dict(methods=["GET","POST"]), dict(uri="/*"), dict(labels={})]),
-                ("row-model-destinations", [dict(status=0), dict(host=self.values[operation.PUBLIC])]),
+                *((name, [dict(status=0), dict(host=self.values[operation.PUBLIC])]) for name in
+                  ("row-model-destinations", "row-model-destination-selection")),
                 ("row-model-csv-version-lists", [dict(plugins={}), dict(methods=["GET"])])):
             for change in changes:
                 with self.subTest(name=name, key=next(iter(change))), self.assertRaises(mandate.Held):

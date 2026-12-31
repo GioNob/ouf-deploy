@@ -76,12 +76,12 @@ class FeatureProfile(unittest.TestCase):
         self.assertTrue(first_features.enabled("csvVersion"))
         self.assertFalse(first_features.enabled("publication"))
         self.assertEqual(first_features.gateway_options(["--csv-version"]).count("--csv-version"), 1)
-        for name in ("create", "destinations", *("csv-version-"+op for op in
+        for name in ("create", "destinations", "destination-selection", *("csv-version-"+op for op in
                      ("start", "group", "resume", "finish", "lookup", "differences", "lists"))):
             route = policy.ROUTES["row-model-"+name]
             self.assertEqual((route.host, route.methods), (policy.INTERNAL, "POST"))
-        self.assertEqual(policy.ROUTES["row-model-destinations"].minimum,
-                         policy.ROUTES["row-model-create"].minimum)
+        for name in ("destinations", "destination-selection"):
+            self.assertEqual(policy.ROUTES["row-model-"+name].minimum, policy.ROUTES["row-model-create"].minimum)
 
     def test_csv_version_off(self):
         from unittest.mock import patch

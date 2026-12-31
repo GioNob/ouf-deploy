@@ -464,13 +464,15 @@ CSV_BASE = "/api/internal/v1/udp/csv-version"
 CSV_OPERATIONS = ("start", "group", "resume", "finish", "lookup", "differences", "lists")
 CSV_ROUTES = {"row-model-csv-version-"+op: Route(
     AVVIO, INTERNAL, "POST", (CSV_BASE+"/"+op,), "ouf-udp-object-resolution") for op in CSV_OPERATIONS}
-CSV_ROUTES["row-model-destinations"] = Route(
-    APERTO, INTERNAL, "POST", ("/api/internal/v2/onboarding/row-model/destinations",), "ouf-onboarding")
+CSV_LISTS = tuple("/api/internal/v2/onboarding/row-model/"+op for op in ("destinations", "destination-selection"))
+CSV_ROUTES.update({"row-model-"+path.rsplit("/", 1)[1]: Route(
+    APERTO, INTERNAL, "POST", (path,), "ouf-onboarding") for path in CSV_LISTS})
 
 
 CSV_GRANTS = {
     "row-model-create": (None, "ouf.managed-source.onboarding.create"),
     "row-model-destinations": (None, "ouf.managed-source.onboarding.read"),
+    "row-model-destination-selection": (None, "ouf.managed-source.onboarding.read"),
     "row-model-ingestion-mapping-compatibility": ("onboarding", "ouf.ingestion.mapping.check"),
     "row-model-udp-mapping-compatibility": ("onboarding", "ouf.udp.mapping.check"),
     "row-model-udp-onboarding-install": ("onboarding", "ouf.udp.lot.onboarding.install"),
@@ -491,7 +493,7 @@ def version_routes_valid(resources, private, enabled):
         if not isinstance(labels, dict) or not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
             return False
         if not (name in CSV_ROUTES or "ouf-csv-version" in labels or "ouf-csv-version-sha256" in labels
-                or any("/csv-version" in path or path.endswith("/row-model/destinations") for path in paths)):
+                or any("/csv-version" in path or path in CSV_LISTS for path in paths)):
             continue
         if not enabled or name not in CSV_GRANTS or name in seen:
             return False
