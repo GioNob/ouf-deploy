@@ -474,7 +474,7 @@ class FirstSite(unittest.TestCase):
             site = self.render()
             site["access"]["control"].pop("nativeMode", None)
             site["liveCatalog"] = "configured"
-            plan = dict(self.page_plan(site), target=None, audience=site["audience"])
+            plan = dict(self.page_plan(site), target=None, released=[], audience=site["audience"])
             card, = plan["proposals"]
             if case == "scope":
                 plan["scopes"]["ths"].remove("ouf.semantic.discovery")
