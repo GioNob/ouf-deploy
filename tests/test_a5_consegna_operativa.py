@@ -141,8 +141,8 @@ class Operazioni(unittest.TestCase):
             self.assertTrue(artifacts.selected_sql(role,"c"*40,get),role)
             if role == "onboarding":
                 self.assertTrue(artifacts.selected_sql(role,"c"*40,get, live=True))
-                discovery = paths[-3:]
-                del paths[-3:]
+                discovery = paths[-4:]
+                del paths[-4:]
                 self.assertTrue(artifacts.selected_sql(role,"c"*40,get))
                 self.assertFalse(artifacts.selected_sql(role,"c"*40,get,live=True))
                 paths.extend(discovery)
