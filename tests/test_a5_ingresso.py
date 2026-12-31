@@ -725,6 +725,24 @@ class Ingresso(unittest.TestCase):
                     self.fail("partial grant")
             self.assertEqual([c.args[1] for c in revoke.call_args_list],list(names)+list(reversed(names)))
 
+    def test_closes_sessions_in_every_format_of_the_issuer(self):
+        from scripts.a5 import ingresso
+        for ident in ("Pu4QSNkRinop2qRtAOiy97lz","8ba61cd9-bb5b-4e70-8cec-dee8c70ba439"):
+            calls=[]
+            def admin(path,method="GET",**_):
+                calls.append((method,path))
+                return Mock(json=lambda:[dict(id=ident,userId="person")])
+            with patch.object(ingresso,"client_path",return_value="clients/x"):
+                ingresso.retire(Mock(admin=admin),"CLOSE_BOOTSTRAP_SESSION",dict(id="person"))
+                self.assertEqual(calls[-1],("DELETE","sessions/"+ident))
+                with self.assertRaises(services.Stop):
+                    ingresso.retire(Mock(admin=admin),"CLOSE_BOOTSTRAP_SESSION",dict(id="another"))
+        for ident in ("../clients","",None):
+            with self.subTest(ident), patch.object(ingresso,"client_path",return_value="clients/x"), \
+                    self.assertRaises(services.Stop):
+                ingresso.retire(Mock(admin=lambda *_:Mock(json=lambda:[dict(id=ident,userId="person")])),
+                                "CLOSE_BOOTSTRAP_SESSION",dict(id="person"))
+
     def test_browser_pkce_without_socket(self):
         import base64
         import hashlib

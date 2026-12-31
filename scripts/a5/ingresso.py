@@ -545,7 +545,9 @@ def retire(session, op, person):
     else:
         for row in session.admin(client+"/user-sessions").json():
             require(row["userId"] == person["id"], "Chiudere le altre sessioni THS prima di procedere")
-            session.admin("sessions/"+uuid(row["id"]), "DELETE")
+            # The issuer chooses this format. Recent Keycloak versions no longer use a UUID.
+            require(isinstance(row["id"], str) and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", row["id"]), "Sessione IAM non valida")
+            session.admin("sessions/"+row["id"], "DELETE")
 
 
 def authorize(host, batch, plan, session, args, final, *, authenticate=None, confirm=None):
