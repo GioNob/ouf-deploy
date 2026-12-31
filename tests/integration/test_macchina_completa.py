@@ -436,6 +436,10 @@ class Lab(unittest.TestCase):
         lines = out.getvalue().splitlines()
         bad = [context+"/secret", context+" value=private", context.replace("gateway-head", PIN)]
         guest_result = guest.diagnostics(lines+bad)
+        custody = guest.diagnostics(["Fase moduli", "Custode sintetico: decisione rifiutata",
+                                     "Punto custode_macchina.py:199 ingresso.py:556"])
+        self.assertEqual("custode", custody["reason"])
+        self.assertIn("Punto custode_macchina.py:199 ingresso.py:556", bench.diagnosis(json.dumps(custody))["giornale"])
         self.assertEqual(guest_result["code"], "RELEASE_JOURNAL_UNVERIFIED")
         self.assertEqual(guest_result["log"], [context, "Punto "+point])
         guest_result["log"].extend(bad)

@@ -221,8 +221,10 @@ def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
                 vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"))
             except (TimeoutError, ConnectionError, sp.TimeoutExpired):
                 return 75
-            except Exception:
+            except Exception as exc:
+                from scripts.a5.diagnostics import position  # Names and lines only, never values.
                 print("Custode sintetico: decisione rifiutata")
+                print("Punto "+position(exc))
                 return 2
         if vote:
             print("APPROVATO", *vote)
@@ -543,7 +545,7 @@ def diagnostics(lines):
             result["log"].append(line)
         if re.fullmatch(r"Motivo [A-Z][A-Z0-9_]{1,59}", line):
             result["code"] = line.split()[1]
-        if re.fullmatch(CODE, line) or re.fullmatch(CONTEXT, line):
+        if any(re.fullmatch(p, line) for p in (CODE, CONTEXT, POINT)):
             result["log"].append(line)
         for prefix, code in rules:
             if line.startswith(prefix) and not (code == "attesa" and result["reason"] in ("custode", "a2")):
