@@ -280,7 +280,7 @@ class T2Release(unittest.TestCase):
         self.enterContext(patch.object(gateway.operation, "package",
                                      side_effect=lambda profile, *_: (ci, gateway.bundle.verify(raw, ci, profile["values"]))))
         self.enterContext(patch.object(gateway.operation, "connect",
-                                     side_effect=lambda _: nullcontext((admin, "fixture-generation"))))
+                                     side_effect=lambda _: nullcontext((admin, dict(cid="fixture-generation", pid=1)))))
         self.enterContext(patch.object(gateway.store, "trusted", side_effect=lambda path, **_: path))
         self.enterContext(patch.object(gateway.store, "sync_dir"))
 
