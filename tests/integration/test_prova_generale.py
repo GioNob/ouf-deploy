@@ -1581,12 +1581,24 @@ class Rehearsal(unittest.TestCase):
         active = {}
         admin = Mock()
         admin.get.side_effect = lambda row: active.get(row["id"])
-        admin.write.side_effect = lambda row, body: active.update({row["id"]:body})
+        def write(row, body):
+            active[row["id"]] = body
+            return body
+        def rewritten(row, body):
+            write(row, body)
+            return body | dict(uri="/rewritten")
         admin.list_routes.return_value = active
         tools = lab.REPO/"tools"
         with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]), \
                 patch("gateway_admin.connect", side_effect=lambda profile:contextlib.nullcontext((admin, dict(cid="gateway")))), \
                 patch("gateway_operation.publish_ingress") as relay:
+            # A field changed only in the write answer stops the real installer, so it stops the rehearsal.
+            admin.write.side_effect = rewritten
+            with self.assertRaisesRegex(ValueError, "Risorse Gateway diverse"):
+                lab.publish(root, site, out, "AVVIO")
+            relay.assert_not_called()
+            active.clear()
+            admin.write.side_effect = write
             for stage in ("AVVIO", "APERTO"):
                 lab.publish(root, site, out, stage)
                 public = {row["id"] for row in relay.call_args.args[1]}

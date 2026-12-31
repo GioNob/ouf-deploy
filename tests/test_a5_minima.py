@@ -266,6 +266,11 @@ class Composition(TestCase):
         with patch.dict(config["nginx_config"], http_configuration_snippet="deny all;"), self.assertRaises(ValueError):
             minima.gateway_config(config, "gateway", self.readers)
         self.assertEqual(config["apisix"]["lua_module_hook"], "ouf_json_precision")
+        # Encrypted fields would make every OIDC route differ from what the installer wrote.
+        with patch.dict(config["apisix"]):
+            del config["apisix"]["data_encryption"]
+            with self.assertRaises(ValueError):
+                minima.gateway_config(config, "gateway", self.readers)
         self.assertEqual(config["nginx_config"]["http"]["client_max_body_size"], str(csv_limits.BYTES))
         with self.assertRaises((ValueError, contract.Held)):
             minima.applications(site, profiles, self.readers, stage, routes, dict(pg, evidenceRoles={}))

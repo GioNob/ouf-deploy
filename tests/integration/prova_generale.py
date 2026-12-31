@@ -731,16 +731,21 @@ def publish(root, site, out, stage):
                                                "ths-reference-doubts-")) for rid in public), "Esposizione pubblica discordante")
     with connect(profile) as (admin, identity):
         require(identity["cid"] == load(root/"gateway.cid"), "Gateway sostituito")
+        answers = {}
         for item in resources:
             current = admin.get(item)
             if not conforms(current, item["body"]):
-                admin.write(item, item["body"])
+                answers[item["kind"], item["id"]] = admin.write(item, item["body"])
         active = admin.list_routes()
         wanted = {r["id"]:r["body"] for r in resources if r["kind"] == "routes"}
         require(active.keys() == wanted.keys() and all(conforms(body_of(active[k]), body)
                 for k, body in wanted.items()), "Rotte Gateway discordanti")
         # The installer refuses every field APISIX adds or rewrites. Name them all in one run, never their values.
         different = strict_differences(resources, admin.get, window_matches, field_differences)
+        # The write answer is checked too: APISIX can rewrite a field there and restore it when read.
+        written = [item for item in resources if (item["kind"], item["id"]) in answers]
+        different += ["scrittura "+line for line in strict_differences(
+            written, lambda item: answers[item["kind"], item["id"]], window_matches, field_differences)]
         for line in different:
             print("Motivo Gateway", line, flush=True)
         require(not different, "Risorse Gateway diverse da quelle scritte")
