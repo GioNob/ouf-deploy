@@ -401,9 +401,9 @@ class FirstSite(unittest.TestCase):
                 self.assertEqual([(g["constraints"]["externalRoleRef"], g["validUntil"]) for g in rows
                                   if g["capabilityId"] == cap], [(role, UNTIL_REVOKED)])
 
-    def page_plan(self):
+    def page_plan(self, site=None):
         from tools.site_profile import human
-        s = self.render()
+        s = self.render() if site is None else site
         a = s["access"]
         a["eligibleFrom"] = "2030-01-01T00:00:00Z"
         plan = dict(tenant=s["tenant"], roles=s["authorization"]["roles"], issuer=access.origins(s)["issuer"],
@@ -415,7 +415,96 @@ class FirstSite(unittest.TestCase):
         plan["bundle"]["capabilities"] = [dict(capabilityId=c, requiredScope=c, allowedActors=["HUMAN"])
                                          for c in caps | {human.ADMIN}]
         plan["bootstrap"] = {"ouf.authorization.bootstrap.superadmin-role":plan["roles"]["amministratore"]}
+        if not first_features.discovery_v2(first_features.live_catalog(s)):
+            plan["scopes"]["ths"].remove("ouf.semantic.discovery")
+        else:
+            for descriptor in plan["bundle"]["capabilities"]:
+                if descriptor["capabilityId"] == self.adopt:
+                    descriptor["requiredScope"] = "ouf.semantic.discovery"
         return plan
+
+    adopt = "ouf.semantic.discovery.adopt"
+    limits = dict(effect="ALLOW", resourceType="semantic.proposalcommand",
+                  resourceAttributes={"module":"SEMANTIC"})
+
+    def test_adoption_switch(self):
+        from unittest.mock import patch
+        site = dict(self.render(), liveCatalog="configured")
+        features = first_features.FEATURES
+        with patch.dict(features, discoveryV2=(False, *features["discoveryV2"][1:])):
+            off = self.page_plan(site)
+            self.assertNotIn("europei", json.dumps(off["proposals"], ensure_ascii=False))
+        self.assertEqual(self.page_plan()["proposals"], off["proposals"])
+        # Semantic checks the explicit type also when OntoPiA is the only source.
+        for plan in (off, self.page_plan(site)):
+            card, = plan["proposals"]
+            roles = card["arguments"]["entries"][0]["roleCatalogue"]["roles"]
+            self.assertEqual([(r["roleId"], p.get("constraints")) for r in roles for p in r["permissions"]
+                              if p["capabilityId"] == self.adopt], [("titolare", self.limits)])
+            self.assertEqual([g["constraints"] for g in plan["bundle"]["grants"] + card["members"]
+                              if g["capabilityId"] == self.adopt],
+                             [dict(self.limits, externalRoleRef=plan["roles"]["titolare"])])
+            human.rights("onboarding", plan)
+
+    def test_adoption_card(self):
+        plan = self.page_plan(dict(self.render(), liveCatalog="configured"))
+        args = plan["proposals"][0]["arguments"]
+        for text in (args["reason"], args["entries"][0]["reason"], plan["table"][0]["azione"]):
+            for word in ("titolare", "adottare", "cataloghi europei", "proprie analisi", "persona", "conferma"):
+                self.assertIn(word, text.lower())
+
+    def test_adoption_active(self):
+        plan = self.page_plan(dict(self.render(), liveCatalog="configured"))
+        active = dict(plan["bundle"], version=2, grants=copy.deepcopy(
+            plan["bundle"]["grants"] + plan["proposals"][0]["members"]))
+        grant, = [g for g in active["grants"] if g["capabilityId"] == self.adopt]
+        ref = plan["roles"]["titolare"]
+        grant["constraints"] = dict(self.limits, externalRoleRef=ref, resourceId=None)
+        human.rights("onboarding", plan, active=active)
+        for limits in ({}, dict(resourceAttributes={"module":"SEMANTIC"}), dict(self.limits, resourceType="source"),
+                       dict(self.limits, resourceId="analysis"), dict(self.limits, resourceAttributes={})):
+            grant["constraints"] = dict(limits, effect="ALLOW", externalRoleRef=ref)
+            with self.subTest(limits=limits), self.assertRaisesRegex(ValueError, "adozione"):
+                human.rights("onboarding", plan, active=active)
+
+    def test_adoption_installed(self):
+        from unittest.mock import Mock, patch
+        from tools.collaudo import checks, report
+        for case in ("legacy", "scope", "grant", "catalogue", "current"):
+            site = self.render()
+            site["access"]["control"].pop("nativeMode", None)
+            site["liveCatalog"] = "configured"
+            plan = dict(self.page_plan(site), target=None, audience=site["audience"])
+            card, = plan["proposals"]
+            if case == "scope":
+                plan["scopes"]["ths"].remove("ouf.semantic.discovery")
+            if case == "legacy":
+                for row in card["members"]:
+                    if row["capabilityId"] == self.adopt:
+                        row["constraints"] = dict(effect="ALLOW", externalRoleRef=plan["roles"]["titolare"])
+                for row in card["arguments"]["entries"][0]["roleCatalogue"]["roles"]:
+                    for item in row["permissions"]:
+                        if item["capabilityId"] == self.adopt:
+                            item.pop("constraints")
+            active = dict(plan["bundle"], version=2, grants=copy.deepcopy(plan["bundle"]["grants"] + card["members"]))
+            catalogue = copy.deepcopy(card["arguments"]["entries"][0]["roleCatalogue"])
+            if case == "grant":
+                grant, = [g for g in active["grants"] if g["capabilityId"] == self.adopt]
+                del grant["constraints"]["resourceType"]
+            if case == "catalogue":
+                permission, = [p for r in catalogue["roles"] for p in r["permissions"] if p["capabilityId"] == self.adopt]
+                del permission["constraints"]
+            src = Mock(site=site)
+            src.document.return_value = plan
+            src.policy.return_value = dict(policy=active, registered=[], closed=True,
+                bindings=[dict(tenant=plan["tenant"], issuer=plan["issuer"], role=plan["roles"]["amministratore"], revision=0)],
+                catalogues=[dict(tenant=plan["tenant"], payload=catalogue)])
+            result = report.Report("prova")
+            with patch("time.time_ns", return_value=2_000_000_000_000_000_000):
+                checks.policy(src, result)
+            self.assertEqual(result.result()["codice"], 0 if case == "current" else 2)
+            if case != "current":
+                self.assertTrue(any("adozione dei significati" in row["motivo"] for row in result.rows))
 
     def test_page_without_decider(self):
         from tools.site_profile import human

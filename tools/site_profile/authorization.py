@@ -445,9 +445,14 @@ def compile_policy(site, plan):
         grants.extend(members)
 
     catalogue = dict(issuer=plan["issuer"], roles=[], assignments=[])
+    discovery = first_features.discovery_v2(first_features.live_catalog(site))
+    adoption = (" Il titolare CSV del Comune può adottare significati dai cataloghi europei per le proprie analisi. "
+                "Una persona conferma ogni adozione in THS." if discovery else "")
     table = plan["table"] = []
     members = []
     for key, (title, action, why, caps) in role_specs(roles).items():
+        if key == "titolare" and discovery:
+            action += "." + adoption
         if key == "amministratore" and "certificateSettings" in a:
             caps += " " + access.MANAGE
             action += " e modifica i tempi dei certificati"
@@ -463,7 +468,7 @@ def compile_policy(site, plan):
                 permission["constraints"] = dict(effect="ALLOW", **limits)
             permissions.append(permission)
             members.append(grant(gid, cap, externalRoleRef=roles[key], **limits))
-    step("Assegna i ruoli dell'ente per le pratiche CSV.", members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
+    step("Assegna i ruoli dell'ente per le pratiche CSV."+adoption, members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
 
     def stable(row):
         item = service(row)
@@ -486,7 +491,7 @@ def compile_policy(site, plan):
         step(reason, members, operation="UPSERT", grantId=name, grant=dict(members[0], grantId=name))
     for row in STABLE[3:]:
         stable(row)
-    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV.", entries=entries)
+    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV."+adoption, entries=entries)
     check_installation(change)
     plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
     plan["confirmations"] = 1

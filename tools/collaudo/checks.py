@@ -5,7 +5,7 @@ import re
 import time
 
 from tools.module_release.contract import digest
-from tools.site_profile import access, authorization_step as auth, expiry, permission
+from tools.site_profile import access, authorization_step as auth, expiry, first_features, human as h, permission
 from .readers import permissions
 from .report import OK, BAD, UNKNOWN, Drift, expect
 
@@ -52,6 +52,16 @@ def policy(src, report):
     snapshot = src.policy()
     active = snapshot["policy"]
     expect(active is not None, "policy assente, verificare la pubblicazione")
+    if h.ADOPT in caps:
+        # An older installation can agree with its saved plan and still lack the explicit permission.
+        limits = dict(effect="ALLOW", **h.constraints("titolare", h.ADOPT))
+        published = [(role["roleId"], p.get("constraints")) for row in auth.compact(snapshot["catalogues"])
+                     for role in row["payload"]["roles"] for p in role["permissions"]
+                     if p["capabilityId"] == h.ADOPT]
+        offered = first_features.discovery_v2(first_features.live_catalog(site))
+        report.compare(1, "adozione dei significati", published == [("titolare", limits)]
+                       and h.adoption_granted(plan, auth.compact(active["grants"]))
+                       and (not offered or "ouf.semantic.discovery" in plan["scopes"]["ths"]), h.ADOPTION_DRIFT)
     if "nativeMode" in site["access"].get("control", {}):
         from . import pages
         with report.reading(1, "continuità delle pagine"):

@@ -27,6 +27,9 @@ WRITE = "ouf.onboarding.configuration.write"
 UPLOAD = "ouf.managed-source.file.upload"
 ADMIN = "authorization.policy.admin"
 REJECT = "ouf.semantic.reject"
+ADOPT = "ouf.semantic.discovery.adopt"
+ADOPTION_DRIFT = ("Il permesso di adozione dei significati manca o è diverso da quello previsto "
+                  "per il titolare CSV. Riesaminare i ruoli in THS.")
 DISCOVERY = "ouf.semantic.discovery.operations."
 MATERIALIZE = "udp.materialization.retry"
 PROPOSALS = {"create": "ouf.semantic.propose", "validate": "ouf.semantic.review.prepare",
@@ -147,6 +150,9 @@ THS_ONLY.discard("ingestion.run.read")
 
 
 def constraints(role, cap):
+    # Semantic and Onboarding require the explicit type for every adoption, OntoPiA included.
+    if role == "titolare" and cap == ADOPT:
+        return dict(resourceType="semantic.proposalcommand", resourceAttributes={"module":"SEMANTIC"})
     if role == "recuperoFile":
         return dict(resourceType="managed-profile-job", allowedDetailLevels=["TENANT_OPERATIONAL"])
     if cap == "ouf.semantic.row-model.retry":
@@ -159,6 +165,15 @@ def constraints(role, cap):
                     allowedDataLabels=["ANONYMOUS", "OPEN", "PERSONAL", "RESTRICTED", "SENSITIVE"],
                     allowedDetailLevels=["PUBLIC_OPERATIONAL", "RESTRICTED_OPERATIONAL", "SECURITY_SENSITIVE", "TENANT_OPERATIONAL"])
     return {}
+
+
+def adoption_granted(plan, grants):
+    expected = dict(effect="ALLOW", externalRoleRef=plan["roles"]["titolare"],
+                    **constraints("titolare", ADOPT))
+    rows = [g for g in grants if g["capabilityId"] == ADOPT]
+    return (len(rows) == 1 and rows[0]["tenantId"] == plan["tenant"]
+            and rows[0].get("constraints") == expected
+            and not rows[0].get("subjectId") and not rows[0].get("servicePrincipalId"))
 
 
 def rights(name, plan, active=None):
@@ -184,15 +199,18 @@ def rights(name, plan, active=None):
             require(plan["bootstrap"].get("ouf.authorization.bootstrap.superadmin-role") == ref,
                     name+" — amministratore non designato")
             return
-        expected = dict(effect="ALLOW", externalRoleRef=ref, **constraints(key, cap))
-        require(any(g["capabilityId"] == cap and g["tenantId"] == plan["tenant"]
-                    and g.get("constraints") == expected and not g.get("subjectId") and not g.get("servicePrincipalId")
-                    for g in grants), name+" — manca chi può usare "+cap)
+        limits = constraints(key, cap)
+        expected = dict(effect="ALLOW", externalRoleRef=ref, **limits)
+        if cap == ADOPT:
+            require(adoption_granted(plan, grants), name+" — "+ADOPTION_DRIFT)
+        else:
+            require(any(g["capabilityId"] == cap and g["tenantId"] == plan["tenant"]
+                        and g.get("constraints") == expected and not g.get("subjectId") and not g.get("servicePrincipalId")
+                        for g in grants), name+" — manca chi può usare "+cap)
         if active is None and not any(g["capabilityId"] == cap and g.get("constraints") == expected
                                       for g in catalogue["grants"]):
             card, = plan["proposals"]
             roles, = [e["roleCatalogue"] for e in card["arguments"]["entries"] if e["operation"] == "REPLACE_ROLES"]
-            limits = constraints(key, cap)
             permission = dict(capabilityId=cap)
             if limits:
                 permission["constraints"] = dict(effect="ALLOW", **limits)
@@ -212,6 +230,10 @@ def rights(name, plan, active=None):
         check(cap, page.role, "ths")
     for cap in page.transport:
         check(cap, "titolare", "ths")
+    if name == "onboarding":
+        # The page asks for the scope only when it can offer European meanings.
+        if first_features.discovery_v2("ouf.semantic.discovery" in plan["scopes"]["ths"]):
+            check(ADOPT, "titolare", "ths")
     if page.link:
         check(page.link, "titolare", "ths")
     return dict(resource=page.resource, reader=plan["roles"][reader], decider=role, read=list(page.read), decide=list(page.decide),
