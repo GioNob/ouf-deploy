@@ -897,8 +897,9 @@ class Host:
                 "Verificare identità e registrazione del runner")
         return self.r["label"]
 
-    def next_job(self, batch):
-        flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
+    def next_job(self, batch, *, flow=None):
+        if flow is None:
+            flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
         upcoming = flow["next"]
         print("Prossimo passo", upcoming["step"], upcoming.get("workflow") or "")
         if self.local:
@@ -1062,7 +1063,18 @@ class Host:
             if expected or installed and (A2/"state/gateway-head").exists():
                 batch = self.compile(self.created)
                 require(contract.digest(batch) == done["banche"], "Distinta delle banche cambiata")
-                recovery.resume_modules(batch, A2/"state", roles=roles if expected else installed)
+                try:
+                    recovery.resume_modules(batch, A2/"state", roles=roles if expected else installed)
+                except recovery.GatewayWait:
+                    # AVVIO belongs to the same phase. Let its owner resume the
+                    # existing run or report its recorded refusal, then replan.
+                    if not expected and installed == {"onboarding"}:
+                        flow = window.window(batch, A2/"state", routes=self.inputs["routes"])
+                        job = flow["next"]
+                        if (not flow["steps"][4]["done"] and job["workflow"] == "gateway-release.yml"
+                                and job.get("phase", "apply") == "apply"):
+                            self.next_job(batch, flow=flow)
+                    raise
                 if expected:
                     return service.m8(expected)
             batch = load(self.created/"d213.json")
@@ -1237,6 +1249,9 @@ Vedere docs/OUF_A5_SERVIZI.md per materiali, approvazioni e collaudo.""")
         return 0
     except Exception as exc:
         wait = diagnostics.transient(exc)
+        if isinstance(exc, profile.Held) and str(exc) == "RELEASE_JOURNAL_UNVERIFIED":
+            from scripts.a5.local_a2 import journal_context
+            journal_context(exc)
         print(diagnostics.stop(getattr(exc, "a5_phase", "servizi"), exc, wait=wait), file=sys.stderr)
         return 75 if wait else 2
 

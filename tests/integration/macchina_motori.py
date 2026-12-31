@@ -14,10 +14,11 @@ import time
 import uuid
 
 from scripts.a5.diagnostics import MESSAGES, POINT, STOP_LINE, UNIT
+from scripts.a5.local_a2 import CONTEXT
 
 HERE = Path(__file__).resolve().parent
 A5 = HERE.parents[1]/"scripts/a5"
-GUEST = (f"SOURCE_POINT = {POINT!r}\nSTOP_LINE = {STOP_LINE!r}\n"
+GUEST = (f"SOURCE_CONTEXT = {CONTEXT!r}\nSOURCE_POINT = {POINT!r}\nSTOP_LINE = {STOP_LINE!r}\n"
          f"UNIT = {UNIT!r}\nMESSAGES = {sorted(MESSAGES)!r}\n".encode()
          + (HERE/"macchina_guest.py").read_bytes())
 IMAGE = "debian-13-generic-amd64.qcow2"

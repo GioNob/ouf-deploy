@@ -24,8 +24,24 @@ def vote(work, name, pin, plan):
 
 REFUSAL = r"([A-Z][A-Z0-9_]{2,59})(/[A-Za-z]{1,40}@[a-z0-9_]{1,40}(?:[.]py)?:[0-9]{1,5})?"
 # Which Gateway resource, HTTP status and field names. The executor builds it without values.
-CONTEXT = (r"stage=[a-z-]{1,40} resource=[a-z_]{1,30}/[A-Za-z0-9._-]{1,120}(?: http=[0-9]{3})?"
-           r"(?: fields=[A-Za-z0-9_.$,\[\]-]{1,340})?")
+GATEWAY_CONTEXT = (r"stage=[a-z-]{1,40} resource=[a-z_]{1,30}/[A-Za-z0-9._-]{1,120}(?: http=[0-9]{3})?"
+                   r"(?: fields=[A-Za-z0-9_.$,\[\]-]{1,340})?")
+JOURNAL_CONTEXT = (r"journal=[A-Za-z]{1,40} source=[a-z0-9_]{1,40}[.]py:[0-9]{1,5}"
+                   r"(?: missing=(?![a-f0-9]{12,})[a-z][a-z0-9_.-]{0,47})?")
+CONTEXT = f"(?:{GATEWAY_CONTEXT}|{JOURNAL_CONTEXT})"
+
+
+def show_context(context):
+    if isinstance(context, str) and re.fullmatch(CONTEXT, context):
+        print("Contesto "+context, flush=True)
+
+
+def journal_context(error):
+    point = getattr(error, "refused", None)
+    if point:
+        kind, _, source = point.partition(" ")
+        missing = getattr(error, "missing", None)
+        show_context(f"journal={kind} source={source}" + (" missing="+missing if missing else ""))
 
 
 def refused(state, reason, context=None):
@@ -34,8 +50,7 @@ def refused(state, reason, context=None):
     error = m.Stop("A2 locale — controllare il giornale "+str(state)+(". Contesto: "+context if context else ""))
     if found:
         print("Codice "+found[0], flush=True)
-        if isinstance(context, str) and re.fullmatch(CONTEXT, context):
-            print("Contesto "+context, flush=True)
+        show_context(context)
         error.code = found[1]
     return error
 

@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+30 dicembre 2026 · Task 1281. In fase moduli il primo ripristino del Gateway
+può lasciare `gateway-head` a `null`. A5 rimanda la transazione al Gateway
+prima di ripianificare. [Prova offline](../tests/test_a5_consegna.py)
+con custode locale. Il contenuto del puntatore della macchina resta da verificare.
+
 30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
 La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.
 Posta facoltativa e registro filtrato dei tempi dell’API verificati con prove locali.

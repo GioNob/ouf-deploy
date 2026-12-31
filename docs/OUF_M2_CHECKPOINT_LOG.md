@@ -1841,3 +1841,11 @@ distingue la consegna locale dalla pubblicazione confermata.
 [Guida](INSTALLARE_OUF.md#copia) aggiornata per la copia cifrata su richiesta,
 la scelta esplicita dei timer, gli avvisi SMTP e i tempi dell’API.
 Prove locali con servizi simulati. Nessun intervento sul sito o sulla postazione del custode.
+
+## 30 dicembre 2026 · Task 1281, ripresa moduli A5
+
+Il banco ha riprodotto `RELEASE_JOURNAL_UNVERIFIED` dopo la compensazione
+del primo rilascio del Gateway. La ripresa attende con puntatore nullo o
+`PENDING` e verifica di nuovo i registri dopo `APPLIED`. La mancanza di
+`signal.json` resta bloccante. Verificati offline anche i filtri del resoconto.
+Nessuna osservazione diretta del sito.

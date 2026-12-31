@@ -657,6 +657,12 @@ class LiveDelivery(unittest.TestCase):
 
 class LocalExecutor(unittest.TestCase):
     def test_database_votes_and_first_module_retry(self):
+        self.first_module()
+
+    def test_resume_after_first_gateway_compensation(self):
+        self.first_module(resume=True)
+
+    def first_module(self, resume=False):
         import copy
         import sys
         from types import SimpleNamespace
@@ -733,6 +739,67 @@ class LocalExecutor(unittest.TestCase):
         plan.assert_called_once()
         self.assertEqual(apply.call_count,2)
         self.assertEqual(apply.call_args.args[1],digest(body))
+        if resume:
+            from test_gateway_release import Phases
+            from test_platform_restart import Engine
+            from tools.platform_restart import identity, profile as restart
+            from tools.site_profile import recovery
+            p = final["modules"]["onboarding"]
+            name = p["container"]
+            engine = Engine(dict(levels=[dict(containers=[dict(containerName=name)])], governedElsewhere=[]))
+            row = engine.rows[name]
+            row.update(running=True, status="running", memory=64<<20)
+            final["recovery"] = dict(reserveMiB=1, services=dict(onboarding=dict(name=name, memoryBytes=row["memory"])))
+            install.engine.return_value.inspect.return_value = dict(Id=row["cid"], State=dict(Running=True))
+            apply.return_value = dict(operation="module-install", status="READY", cid=row["cid"],
+                                      imageId=p["ci"]["imageId"], frameSha256="b"*64,
+                                      planSha256=digest(body), readyHttp=p["readiness"]["acceptStatus"][0])
+            with patch.object(install, "snapshot", return_value="b"*64):
+                local_a2.execute(host,cfg,final,flow,state)
+            store.save(f.root/"profile.json", cfg)
+            gateway = Phases()
+            self.addCleanup(gateway.doCleanups)
+            gateway.setUp()
+            gateway.root = state
+            request = gateway.plan()
+            # Inspect the real pending head during the first write, then lose the response.
+            def resume_modules():
+                recovery.resume_modules(final, state, roles={"onboarding"})
+            def fail_once(*args):
+                gateway.admin.on_write = lambda *_: None
+                with self.subTest(head="pending"), self.assertRaises(TimeoutError):
+                    resume_modules()
+                raise RuntimeError("lost reply")
+            gateway.admin.on_write = fail_once
+            def docker(cfg):
+                engine.cfg = cfg
+                return engine
+            with (patch.object(recovery, "STATE", f.root/"platform"),
+                  patch.object(recovery, "Docker", docker), patch.object(recovery.install, "filehash", return_value="a"*64),
+                  patch.object(restart, "custody"), patch.object(restart, "private_dir"),
+                  patch.object(identity, "custody"), patch.object(identity, "maintenance_lock"),
+                  patch("os.sysconf", create=True, return_value=1<<20)):
+                with self.assertRaisesRegex(gateway_operation.Held, "GATEWAY_WRITE_FAILED_RESTORED"):
+                    gateway.phase(request)
+                self.assertIsNone(store.read(state/"gateway-head"))
+                with self.assertRaises(TimeoutError):
+                    resume_modules()
+                self.assertEqual(engine.changes, [])
+                with patch.dict(row, cid="b"*64), self.assertRaisesRegex(restart.Held, "GENERATION_CID_DRIFT"):
+                    resume_modules()
+                # A missing file and a damaged head are not the restored JSON null.
+                head = state/"gateway-head"
+                head.unlink()
+                with self.assertRaisesRegex(restart.Held, "^RELEASE_JOURNAL_UNVERIFIED$") as absent:
+                    resume_modules()
+                self.assertEqual(absent.exception.missing, "gateway-head")
+                self.assertRegex(absent.exception.refused, r"^FileNotFoundError identity.py:[0-9]+$")
+                head.write_text("NOT_PUBLIC")
+                with self.assertRaisesRegex(restart.Held, "^RELEASE_JOURNAL_UNVERIFIED$") as damaged:
+                    resume_modules()
+                self.assertRegex(damaged.exception.refused, r"^JSONDecodeError identity.py:[0-9]+$")
+                self.assertNotIn("NOT_PUBLIC", str(vars(damaged.exception)))
+            return
         # The first refusal can be lost with the connection. Every later attempt reads it back.
         apply.return_value = dict(status="HELD",reason="READINESS_NOT_UP")
         with self.assertRaisesRegex(Exception,"READINESS_NOT_UP"):

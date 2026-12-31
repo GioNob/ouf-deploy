@@ -411,6 +411,33 @@ class Lab(unittest.TestCase):
                 guest.custody()
             self.assertFalse((lab/"consegna").exists())
 
+    def test_journal_diagnostic_through_services_and_both_filters(self):
+        import contextlib
+        from tools.platform_restart import identity
+        with tempfile.TemporaryDirectory() as private, patch.object(identity, 'custody'):
+            try:
+                identity.read_head(Path(private)/"gateway-head")
+            except FileNotFoundError as cause:
+                error = identity.journal_error(cause)
+        error.a5_phase = "moduli"
+        out = io.StringIO()
+        with (patch.object(services, "require", side_effect=error),
+              contextlib.redirect_stderr(out), contextlib.redirect_stdout(out)):
+            self.assertEqual(services.main(["prepara", "private"]), 2)
+        point = error.refused
+        self.assertRegex(point, r"^FileNotFoundError (profile|identity).py:[0-9]+$")
+        context = "Contesto journal="+point.replace(" ", " source=")+" missing=gateway-head"
+        self.assertNotIn(private, out.getvalue())
+        lines = out.getvalue().splitlines()
+        bad = [context+"/secret", context+" value=private", context.replace("gateway-head", PIN)]
+        guest_result = guest.diagnostics(lines+bad)
+        self.assertEqual(guest_result["code"], "RELEASE_JOURNAL_UNVERIFIED")
+        self.assertEqual(guest_result["log"], [context, "Punto "+point])
+        guest_result["log"].extend(bad)
+        shown = bench.diagnosis(json.dumps(guest_result))["giornale"]
+        self.assertEqual([line for line in shown if line.startswith(("Contesto ", "Punto "))],
+                         [context, "Punto "+point])
+
     def test_redaction_both_sides_and_archive(self):
         marker = "DO_NOT_PRINT"
         obj = guest.diagnostics(["Fase iam", "Fermo. "+marker, "Fase "+marker, "password="+marker])
