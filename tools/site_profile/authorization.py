@@ -134,7 +134,8 @@ RELEASER = "src/main/java/it/comune/trieste/ouf/onboarding/authorization/Release
 # Declared by Onboarding behind switches that this installer never turns on.
 UNRELEASED = {"original-custody-capabilities"}
 # Everything this module reads from Onboarding, shipped as is by the delivery.
-ONBOARDING_SOURCES = tuple(dict.fromkeys((RELEASER, "contracts/row-control-routes.schema.json",
+ATTRIBUTES = "catalogue/resource-attributes-capabilities.json"
+ONBOARDING_SOURCES = tuple(dict.fromkeys((RELEASER, ATTRIBUTES, "contracts/row-control-routes.schema.json",
     *("catalogue/"+name+".json" for name in (*ONBOARDING_CATALOGUES, *RELEASED)))))
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
@@ -161,6 +162,17 @@ def role_specs(roles):
                             "Vede identità anche sensibili e può revocare mandati di analisi.",
                             " ".join(human.OPERATOR))
     return result
+
+
+def applicable(onboarding, roles):
+    """Refuse here a limit that Onboarding would refuse when the proposal is confirmed."""
+    declared = load(onboarding/ATTRIBUTES)["capabilities"]
+    for role, (*_, caps) in role_specs(roles or {}).items():
+        for cap in caps.split():
+            limits = human.constraints(role, cap)
+            for field, attribute in (("allowedDetailLevels", "detailLevel"), ("allowedDataLabels", "dataAccessLabel")):
+                require(not limits.get(field) or cap not in declared or attribute in declared[cap],
+                        "Onboarding non applica il vincolo "+field+" del permesso "+cap)
 
 
 def catalogue(onboarding, mcp, gateway, certificates=False, roles=None):
@@ -291,6 +303,7 @@ def prepare(site, onboarding, mcp, gateway):
     validate_roles(roles, site["access"]["operatorRole"], first)
     certificates = "certificateSettings" in site["access"]
     entries = catalogue(onboarding, mcp, gateway, certificates, roles)
+    applicable(onboarding, roles)
     humans = human_ids(roles)
     services = {cap for _, cap, *_ in BASE + STABLE} | {cap for _, _, cap in DRAFT + EXECUTION}
     if "control" in site["access"]["clients"]:
