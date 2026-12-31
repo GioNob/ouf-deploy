@@ -896,6 +896,7 @@ def health(out, name, *, expected_image=None):
 def check_health(root):
     """Il banco installa i cinque moduli, senza l'avvio systemd del sito A5."""
     from scripts.a5 import salute
+    from prova_percorso import restart_module
     base = root/"new"
     live = base/"servizi/live"
     live.mkdir(parents=True, exist_ok=True)
@@ -921,16 +922,8 @@ def check_health(root):
     try:
         expect_health(2)
     finally:
-        rt.start(cid)
+        restart_module(root, plan, rt, doc, doc["State"]["StartedAt"], lambda: rt.start(cid))
         until = time.monotonic()+60
-        while time.monotonic() < until:
-            current = rt.inspect(cid)
-            if rt.process(current, gated=True):
-                rt.signal(cid)
-                break
-            time.sleep(.25)
-        else:
-            raise TimeoutError
     while True:
         try:
             health(root/"live", "mcp")
@@ -1514,7 +1507,8 @@ def pause_discovery(root,pilot):
 
     # Stop only the signed lab instance. Do not edit retry clocks, fences or budgets.
     plan = load(root/"created/udp.json")
-    doc = instance.Docker(plan).inspect(plan["container"])
+    rt = instance.Docker(plan)
+    doc = rt.inspect(plan["container"])
     cid = doc["Id"]
     containers = set(docker("ps","-q","--no-trunc").splitlines())
     require(cid in containers and doc["Image"] == plan["ci"]["imageId"]
@@ -1535,7 +1529,7 @@ def pause_discovery(root,pilot):
             slow,fast = saturation(pilot,state)
             revoke()
         finally:
-            docker("start",cid)
+            csv.restart_module(root, plan, rt, doc, doc["State"]["StartedAt"], lambda: docker("start",cid))
             pilot.retry(lambda:health(root/"created","udp"))
     gradual_recovery(pilot,state,slow,fast)
     pilot.mark("saturazione")

@@ -96,7 +96,7 @@ def units(site, gateway, etcd=None):
     return {name:body.encode("ascii") for name,body in files.items()}
 
 
-def observed(root, now, required=("APISIX", "ETCD")):
+def observed(root, now, required=("APISIX", "ETCD"), *, etcd_since=None):
     path = root/"control-store"/STORE
     if not path.exists():
         raise TimeoutError
@@ -115,6 +115,6 @@ def observed(root, now, required=("APISIX", "ETCD")):
     for key in required:
         if key not in evidence:
             raise TimeoutError("Attesa osservazione "+key)
-        age = now - datetime.fromisoformat(evidence[key]).astimezone(timezone.utc).timestamp()
-        if not 0 <= age < FRESH:
+        sample = datetime.fromisoformat(evidence[key]).astimezone(timezone.utc).timestamp()
+        if not 0 <= now - sample < FRESH or (key == "ETCD" and etcd_since is not None and sample < etcd_since):
             raise TimeoutError("Attesa osservazione "+key)

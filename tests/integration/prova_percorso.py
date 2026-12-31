@@ -1622,6 +1622,51 @@ class Pilot:
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 
+def restart_module(root, plan, rt, doc, previous, restart):
+    """The bench installs directly, so the owner is its saved READY receipt and approval."""
+    from tools.module_release import contract, supervised_gate
+    from tools.platform_restart import controller, docker, install
+    name, container, cid = plan["module"], plan["container"], doc["Id"]
+    approval = load(root/(name+".approval"))
+    receipt = load(root/(name+".receipt"))
+    stamp = approval["stamp"]
+    require(approval["profile"] == contract.digest(plan) and receipt["planSha256"] == stamp
+            and receipt["status"] == "READY" and receipt["cid"] == cid
+            and receipt["imageId"] == plan["ci"]["imageId"] and plan["resilience"]["restart"],
+            "Ricevuta di installazione diversa")
+
+    def verify(current):
+        require(current["Id"] == cid and current["State"]["Running"] and current["Image"] == receipt["imageId"]
+                and current["Config"]["Labels"]["ouf.install.plan"] == stamp, "Servizio estraneo")
+
+    verify(doc)
+    binary = "/usr/bin/docker"
+    cfg = dict(receipts=str(root), levels=[], dockerSocket=plan["dockerSocket"],
+               docker=dict(path=binary, sha256=install.filehash(binary)))
+    ctl = controller.Controller(cfg, approval["profile"], docker.Docker(cfg))
+    ctl.gates = {container: dict(entrypoint=supervised_gate.ENTRY, command=plan["gate"]["command"],
+                                 imageId=receipt["imageId"])}
+    step = dict(containerName=container, observation=dict(cid=cid, startedAt=previous),
+                release=dict(planSha256=stamp))
+    fresh = doc["State"]["StartedAt"] == previous
+    if fresh:
+        path, binding = ctl.gate_intent(step)
+        save_private(path, dict(binding, phase="starting", previousStartedAt=previous))
+        restart()
+    else:
+        step["observation"]["startedAt"] = doc["State"]["StartedAt"]
+    current = rt.inspect(container)
+    verify(current)
+    require(current["State"]["StartedAt"] != previous, "Riavvio")
+    for bind in plan["install"]["binds"]:
+        if "sha256" in bind:
+            rt.verify_mounted_bind(current, bind)
+    # On a lost reply open_gate rechecks the start witness or recognises an admitted application.
+    since, _ = ctl.open_gate(step, {}, "start" if fresh else "skip", time.monotonic()+60, {})
+    require(current["State"]["StartedAt"] == since, "Riavvio")
+    return since
+
+
 def restart_service(pilot, root, lab, name, containers):
     require(name in ("onboarding","mcp"), "Servizio inatteso")
     installed = root/("live" if name == "mcp" else "created")
@@ -1637,11 +1682,12 @@ def restart_service(pilot, root, lab, name, containers):
     before = pilot.restarts.setdefault(name,[cid,doc["State"]["StartedAt"]])
     require(before[0] == cid, "Container cambiato durante la ripresa")
     pilot.remember()
-    if doc["State"]["StartedAt"] == before[1]:
-        lab.docker("restart", "--time", "15", cid, timeout=30)
+    require(plan["module"] == name, "Modulo inatteso")
+    since = restart_module(root, plan, rt, doc, before[1],
+                           lambda: lab.docker("restart", "--time", "15", cid, timeout=30))
     pilot.retry(lambda: lab.health(installed, name))
     current = rt.inspect(plan["container"])
-    require(current["Id"] == cid and current["State"]["StartedAt"] != before[1], "Riavvio")
+    require(current["Id"] == cid and current["State"]["StartedAt"] == since, "Riavvio")
 
 
 class TermPilot(Pilot):

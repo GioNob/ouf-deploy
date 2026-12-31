@@ -2,6 +2,10 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - [Task 1307, macchina sintetica](OUF_PROVA_MACCHINA_1307.md).
+Ripresa HUMAN, gate, timer, TLS, collector e grant verificati offline.
+Da provare i riavvii reali e il collaudo di installazione. Pratica e lotto UDP restano fuori da questa prova.
+
 31 dicembre 2026 · Task 1281, secondo giro. A5 conserva il contesto pubblico
 del Gateway nel `.held` e riporta il motivo anche alla ripresa. Il primo
 AVVIO dopo Onboarding arriva ad APPLIED [nella prova offline](../tests/test_a5_consegna.py).
