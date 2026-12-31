@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from unittest.mock import patch
 import os
+import re
 from pathlib import Path
 import unittest
 from uuid import uuid4
@@ -383,7 +384,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.plan["confirmations"], 1)
         change = card["arguments"]
         self.assertEqual(change["operation"], "INSTALL_CSV_POLICY")
-        self.assertEqual(len(change["entries"]), 13)
+        self.assertEqual(len(change["entries"]), 12)
         self.assertEqual([x.get("grantId") for x in change["entries"][4:6]], ["csv-draft-v2", "csv-execution-v2"])
         self.assertTrue(all(x["reason"] for x in change["entries"]))
         post = self.advance()
@@ -419,7 +420,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.current()["approvalPath"], self.status["approvalPath"])
         self.q.update(state="REJECTED",revision=1)
         self.status.update(state="REJECTED",revision=1,reviewOutcome="CHANGES_REQUESTED",
-                           feedback=dict(entry=13,comment="confirm\n$(exit)"))
+                           feedback=dict(entry=12,comment="confirm\n$(exit)"))
         result = self.current()
         self.assertEqual(result["action"], "CHANGES_REQUESTED")
         self.assertEqual(result["untrustedFeedback"], self.status["feedback"])
@@ -611,6 +612,42 @@ class Authorization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inseparabili"):
             auth.prepare(self.site, None, None, None)
 
+    def check_service_contract(self, onboarding, plan):
+        # PermissionProposalService.compile checks affected grants after expansion.
+        # Base grants and human assignments are outside this uniqueness check.
+        root = onboarding / "src/main/java/it/comune/trieste/ouf/onboarding/authorization"
+        service = (root/"PermissionProposalService.java").read_text(encoding="utf-8")
+        self.assertIn("services.add(List.of(g.servicePrincipalId(),g.capabilityId()))",
+                      re.sub(r"\s+", "", service))
+        proposal, = plan["proposals"]
+        entries = proposal["arguments"]["entries"]
+        limit = re.search(r"entries\.size\(\)\s*>\s*(\d+)", service)
+        self.assertLessEqual(len(entries), int(limit[1]))
+        self.assertEqual(len(entries), len({row.get("grantId") for row in entries}))
+        rule = (root/"CsvExecutionRule.java").read_text(encoding="utf-8")
+        constants = dict(re.findall(r'String\s+(\w+)\s*=\s*"([^"]+)"', rule))
+
+        def capabilities(name):
+            values = re.search(rf"\b{name}\s*=\s*List\.of\((.*?)\);", rule, re.S)[1]
+            return [item.strip('"') if item.startswith('"') else constants[item]
+                    for item in map(str.strip, values.split(","))]
+
+        expected = [("authorization" if ".authorization." in cap else "onboarding", cap)
+                    for cap in capabilities("OUTBOUND") + capabilities("REMINDERS")]
+        for role in ("ingestion", "udp"):
+            expected.extend((role, cap) for cap in capabilities(role.upper()))
+        if auth.first_features.enabled("openData"):
+            expected.append(("onboarding", constants["INTERNET"]))
+        if auth.first_features.enabled("references"):
+            expected.extend(("onboarding", cap) for cap in capabilities("REFERENCES"))
+        prefix = constants["ID"] + ":"
+        members = [g for g in proposal["members"] if g.get("servicePrincipalId")]
+        self.assertCountEqual([(plan["clients"][role], cap) for role, cap in expected],
+                              [(g["servicePrincipalId"], g["capabilityId"]) for g in members
+                               if g["grantId"].startswith(prefix)])
+        pairs = [(g["servicePrincipalId"], g["capabilityId"]) for g in members]
+        self.assertCountEqual(pairs, set(pairs), "AUTH_POLICY_SERVICE_CONFLICT")
+
     @unittest.skipUnless(os.getenv("OUF_AUTHORIZATION_SOURCES"), "Three read-only checkouts")
     def test_bootstrap(self):
         sources = list(map(Path, os.environ["OUF_AUTHORIZATION_SOURCES"].split(os.pathsep)))
@@ -639,6 +676,7 @@ class Authorization(unittest.TestCase):
             return load(stage/"authorization.json")
 
         plan = compile_at(self.stage)
+        self.check_service_contract(sources[0], plan)
         grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]
         for role, scope in (("onboarding","ouf.udp.mapping.check"), ("ingestion","udp.candidate.write")):
             self.assertEqual(plan["scopes"][role].count(scope), 1)
@@ -651,7 +689,7 @@ class Authorization(unittest.TestCase):
             self.assertEqual([g["servicePrincipalId"] for g in grants if g["capabilityId"] == scope],
                              [plan["clients"]["onboarding"]])
         self.assertEqual(plan["confirmations"], 1)
-        self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 13)
+        self.assertEqual(len(plan["proposals"][0]["arguments"]["entries"]), 12)
         self.assertIn("ouf.authorization.bootstrap.superadmin-role="+site["authorization"]["roles"]["amministratore"],
                       (self.stage / "onboarding.properties").read_text())
         for page in human.MATRIX:

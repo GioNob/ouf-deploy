@@ -1476,6 +1476,9 @@ def reason(text):
 
 def position(exc):
     """Where it stopped: our own frames and a reason without values."""
+    if refusal := diagnostics.module_http(exc):
+        print("Motivo", refusal, flush=True)
+        return
     if isinstance(exc, artifacts.shared_contracts.ContractError):
         for line in str(exc).splitlines():
             print("Motivo", line, flush=True)

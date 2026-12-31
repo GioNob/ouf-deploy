@@ -5,6 +5,15 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "d213PermissionProposal1282": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "onboarding": "0600944a768790055315df6fe99232ea2b8d9011",
+    "originalRejection": "AUTH_POLICY_SERVICE_CONFLICT",
+    "proposalEntries": 12,
+    "finalGrants": 148,
+    "siteChanged": false
+  },
   "installerD245": {
     "dateLocal": "2026-12-30",
     "status": "OFFLINE_ONLY",

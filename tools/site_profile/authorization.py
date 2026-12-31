@@ -105,9 +105,12 @@ READERS = {"udp": [CONFIG, CANDIDATE, "ouf.onboarding.lot-run.read"],
 if first_features.enabled("references"):
     OUTBOUND["onboarding"].extend(("ouf.udp.onboarding.references.preview", "ouf.udp.onboarding.references.write",
                                    "ouf.semantic.reference-definition.read"))
-    # Semantic authorizes the definition itself, independently of the CSV execution grant.
-    STABLE.extend((role, "ouf.semantic.reference-definition.read", "semantic.reference-definition", "SEMANTIC")
-                  for role in ("onboarding", "udp"))
+    # Semantic checks the definition itself. CsvExecutionRule also grants Onboarding
+    # the same capability on an approved source. Only one grant per service and
+    # capability may be proposed, so include the definition in the approved base.
+    definition = ("ouf.semantic.reference-definition.read", "semantic.reference-definition", "SEMANTIC")
+    BASE.append(("onboarding", *definition))
+    STABLE.append(("udp", *definition))
     ROLES["riferimenti"] = ("Responsabile riferimenti", "Esamina i dubbi fra elenchi",
                             "La decisione richiede anche l'autorità sul singolo gruppo.",
                             " ".join((*human.REFERENCE_PAGE.read, *human.REFERENCE_PAGE.decide)))

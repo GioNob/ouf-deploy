@@ -9,10 +9,26 @@ import time
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 from tools.row_model_profiles import require, uuid
-from scripts.a5.diagnostics import address
+from scripts.a5.diagnostics import MODULE_CODE
 from tools.site_profile import access, authorization_step as step
 from .readers import read
 from .report import BAD, Drift, expect
+
+
+def refusal(response):
+    status = f"HTTP {response.status_code}"
+    try:
+        body = response.json()
+    except (AttributeError, ValueError, RecursionError):
+        return status
+    if isinstance(body, dict):
+        # ProblemDetail can wrap the specific refusal in a generic bad-request code.
+        fields = ("detail", "code") if body.get("code") == "ONB_BAD_REQUEST" else ("code", "detail", "title")
+        for field in fields:
+            value = body.get(field)
+            if isinstance(value, str) and re.fullmatch(MODULE_CODE, value):
+                return status + " " + value
+    return status
 
 
 class Session:
@@ -54,12 +70,18 @@ class Session:
             self.observe(url, r)
         if r.status_code in expected:
             return r
-        step.http_result(r.status_code, r.headers.get("Retry-After"))
+        try:
+            step.http_result(r.status_code, r.headers.get("Retry-After"))
+        except TimeoutError as error:
+            if 400 <= r.status_code < 500:
+                error.args = (refusal(r),)
+            raise
         if r.status_code in accept or r.status_code == 409 and url.startswith(self.internal+step.CARDS):
             return r
         if r.status_code in (409, 412) or (url.startswith(self.iam+"/") and r.status_code in (401, 404)):
-            raise TimeoutError
-        require(r.status_code < 400, f"HTTP {r.status_code} {address(urlsplit(url).path)}")
+            raise TimeoutError(refusal(r))
+        if r.status_code >= 400:
+            raise ValueError(refusal(r))
         return r
 
     def read(self, role):

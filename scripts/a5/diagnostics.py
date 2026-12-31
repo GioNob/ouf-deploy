@@ -143,19 +143,21 @@ UNIT = (rf"Unità {UNIT_NAME} (?:sta partendo|fallisce a ripetizione|fallita|non
 UNIT = f"(?:{UNIT}|{MISSING})"
 
 
-# Which request was refused. Identifiers in the address are masked by the sender, query strings never enter.
-HTTP = r"HTTP [1-5][0-9]{2} (?:/(?:[a-z][a-z0-9.:_-]{0,60}|\*)){1,12}/?"
+MODULE_CODE = r"[A-Z][A-Z0-9_]{2,59}"
+MODULE_HTTP = rf"HTTP 4[0-9]{{2}}(?: {MODULE_CODE})?"
 
 
-def address(path):
-    """The public shape of an address: a segment that is not a plain fixed word becomes *."""
-    parts = [p if re.fullmatch(r"[a-z][a-z.:_-]{0,60}|v[0-9]{1,2}", p) else "*" for p in path.split("/")[1:13] if p]
-    return "/"+"/".join(parts or ["*"])
+def module_http(exc):
+    if isinstance(exc, (ValueError, TimeoutError)) and len(exc.args) == 1:
+        text = exc.args[0]
+        if isinstance(text, str) and re.fullmatch(MODULE_HTTP, text):
+            return text
+    return ""
 
 
 def public(detail):
     return isinstance(detail, str) and bool(detail in MESSAGES or code(detail) or re.fullmatch(UNIT, detail)
-                                            or re.fullmatch(HTTP, detail))
+                                            or re.fullmatch(MODULE_HTTP, detail))
 
 
 class ChildStop(Stop):

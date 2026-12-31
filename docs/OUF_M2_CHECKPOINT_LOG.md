@@ -1841,3 +1841,14 @@ distingue la consegna locale dalla pubblicazione confermata.
 [Guida](INSTALLARE_OUF.md#copia) aggiornata per la copia cifrata su richiesta,
 la scelta esplicita dei timer, gli avvisi SMTP e i tempi dell’API.
 Prove locali con servizi simulati. Nessun intervento sul sito o sulla postazione del custode.
+
+## 31 dicembre 2026 ? D-213, proposta permessi 1282
+
+Riprodotto offline il rifiuto della proposta del run 52790070486 con
+PermissionProposalService.compile, riga 245 di Onboarding 0600944a.
+Il modello CSV e il grant diretto ripetevano la coppia Onboarding e
+`ouf.semantic.reference-definition.read` su risorse diverse.
+Spostato il grant diretto nella base approvata. Il compilatore accetta
+12 voci e restituisce i 148 grant previsti, con ID e vincoli invariati.
+Il laboratorio contratti controlla le coppie dopo l'espansione CSV.
+Nessuna prova HTTP sul sito o esecuzione dei due laboratori completi.

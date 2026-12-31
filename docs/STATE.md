@@ -2,6 +2,12 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 ? D-213, proposta iniziale dei permessi (1282).
+Il compilatore di Onboarding 0600944a accetta offline la proposta di 12 voci.
+La pubblicazione HUMAN della base include ora la lettura delle definizioni
+Semantic per Onboarding. Il modello CSV resta nella scheda THS.
+Restano da verificare i laboratori estensioni e tls su una nuova installazione.
+
 30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
 La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.
 Posta facoltativa e registro filtrato dei tempi dell’API verificati con prove locali.
