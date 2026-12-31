@@ -5,6 +5,8 @@ Questo repository fa parte di **ouf**, piattaforma aperta per dare significato, 
 - **Autore:** Giovanni Enrico Nobili
 - **Licenza:** [Apache 2.0](LICENSE)
 - **Da dove cominciare:** [installare ouf](docs/INSTALLARE_OUF.md)
+- **Perché ouf è fatto così:** [Blue Paper](https://github.com/GioNob/ouf-blue-paper), il framework teorico in 25 capitoli
+- [Progetti esecutivi tecnologici dei moduli](docs/baseline/v1.7/package/docs/l1) e [documenti d'insieme](docs/baseline/v1.7/package/docs/l0).
 
 ---
 

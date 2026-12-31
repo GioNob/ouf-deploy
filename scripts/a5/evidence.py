@@ -131,6 +131,7 @@ def start(service, batch, expected):
     cid = peer["postgresCid"]
     require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"]))
             and instance.system_id(peer, cid) == peer["system"], "Istanza lettori")
+    from scripts.a5.endpoints import ready
     ctx = gateway_context(host.root)
     receipts = {}
     for role, row in batch["readers"].items():
@@ -146,6 +147,6 @@ def start(service, batch, expected):
         require(not result.returncode and result.stdout.strip() == b"1", "Ruolo SQL lettore "+module)
         reader = service.start(role, row["args"], row["image"], expected and expected[role]["cid"])
         receipts[role] = dict(cid=reader, profile=contract.digest(row))
-        check_reader(row, ctx)
+        ready(lambda: check_reader(row, ctx))
     verify(host, batch, receipts)
     return receipts

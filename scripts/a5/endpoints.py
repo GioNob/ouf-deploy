@@ -314,6 +314,11 @@ class Services:
         peer = Path(storage["root"])/storage["spaces"]["mcp.config"]["name"]
         ctx.load_cert_chain(peer/"mcp.pem", peer/"mcp.key")
         path = "/health/ready" if operational else "/health/live"
-        if request(self.a["m8Ip"],self.a["m8Port"],path,ctx,self.a["m8Host"])[0] != 204:
-            raise TimeoutError
+        def answered():
+            if request(self.a["m8Ip"],self.a["m8Port"],path,ctx,self.a["m8Host"])[0] != 204:
+                raise TimeoutError
+        if operational:
+            answered()
+        else:
+            ready(answered)
         return cid

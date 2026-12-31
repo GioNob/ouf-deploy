@@ -215,8 +215,21 @@ class Services(unittest.TestCase):
             answers["/health/ready"] = 204
             self.assertEqual(service.m8("cid",operational=True),"cid")
             answers["/health/live"] = 503
-            with self.assertRaises(TimeoutError):
+            with patch.object(endpoints,"READY_SECONDS",0), self.assertRaises(TimeoutError):
                 service.m8("cid")
+
+    def test_m8_just_started_is_waited_for_in_the_same_step(self):
+        service = endpoints.Services.__new__(endpoints.Services)
+        service.a = dict(m8Ip="192.0.2.9",m8Port=9443,m8Host="m8.example.test",
+                         storage=dict(root="/s",spaces={"mcp.config":dict(name="mcp")}))
+        service.s, service.images, service.gen, service.root = {}, dict(m8="image"), "g", Path("/r")
+        service.h = SimpleNamespace(created=Path("/c"))
+        with patch.object(endpoints.base,"m8_args",return_value=[]), \
+                patch.object(service,"start",return_value="cid") as start, \
+                patch.object(endpoints.ssl,"create_default_context"), patch.object(endpoints.time,"sleep"), \
+                patch.object(endpoints,"request",side_effect=[TimeoutError,(503,b""),(204,b"")]):
+            self.assertEqual(service.m8(None),"cid")
+        start.assert_called_once()
 
     def test_model_and_help_offline(self):
         def cli(arg):

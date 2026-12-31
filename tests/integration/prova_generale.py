@@ -214,9 +214,14 @@ def prepare(root, cfg, label):
                     "--entrypoint", "id", pg, "-u", "postgres")
     settings = dict(zone=prefix+".test", nativeMode="disabled", nativeSources={}, tenant="lab", realm="lab",
                     observer="lab_reader", adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator")
+    modules = cfg["modules"]
     if cfg.get("meaningVerification"):
         settings["liveCatalog"] = catalog_parameters()
-    site = first_site.make(base, prefix, prefix, dict(cfg, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
+        # The catalogue pair costs 1664 MiB and the runner has 16 GiB. Measured use stays the proof.
+        from tools.site_profile.minima import BENCH
+        modules = {name:dict(row,memoryMiB=min(row["memoryMiB"],BENCH.get(name,row["memoryMiB"])))
+                   for name,row in modules.items()}
+    site = first_site.make(base, prefix, prefix, dict(cfg, modules=modules, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox", settings)
     if first_features.live_catalog(settings):
         from scripts.a5.consegna import bind_catalog
@@ -743,6 +748,9 @@ def publish(root, site, out, stage):
 
 
 def install(root, out, name):
+    # Readers hold sessions on these databases. Like the installer, do not plan an accepted module again.
+    if (root/(name+".receipt")).exists() and any((root/(role+".cid")).exists() for role in READERS):
+        return
     p = load(out/(name+".json"))
     result = apply(root, name, install_operation, p, "READY")
     save(root/(name+".receipt"), result)

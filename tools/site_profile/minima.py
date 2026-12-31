@@ -25,7 +25,8 @@ LIMITS = {
 
 # The disposable bench shares 16 GiB with the runner. Only the rehearsal program
 # can ask for these, by an in-process argument: no site file or command line can.
-BENCH = {"iam": 1024}
+# The laboratory with the optional catalogue pair also lowers these two module limits.
+BENCH = {"iam": 1024, "semantic": 1200, "ingestion": 1200}
 RESERVE, BENCH_RESERVE = 2048, 1024
 
 
