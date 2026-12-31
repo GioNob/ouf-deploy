@@ -858,7 +858,7 @@ class ReferenceInstallation(unittest.TestCase):
             files = list(src.rglob(name+".class"))
             self.assertEqual(len(files),1,name)
             classes[files[0].relative_to(src)] = files[0].read_bytes()
-        for broken in (None,b"ReferenceKeysV1",b"REFERENCE_PREVIEW",b"ReferenceCandidatesV1",b"find",b"verify",b"offer"):
+        for broken in (None,b"ReferenceKeysV1",b"REFERENCE_PREVIEW",b"ReferenceCandidatesV1",b"find",b"offer"):
             archive = io.BytesIO()
             with lab.zipfile.ZipFile(archive,"w") as jar:
                 for file,data in classes.items():

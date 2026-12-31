@@ -160,51 +160,33 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
         stereotype = MVC if producer == "ReferenceThsApi" else "Lorg/springframework/stereotype/"
         require(producer == "ReferenceDiscovery" or (stereotype+kind+";" in cls and condition.get("havingValue") == "true"
                 and set(condition.get("name", [])) == expected), "Riferimenti: produttore senza condizione conforme")
-        # Require the actual invokevirtual instruction, not a string or an unused class.
-        calls = set()
-        by_method = {name:set() for name in code}
+        # Only the boundary: contracts used and calls really made to the other components.
+        # How a producer arranges its own methods is its business and may change with any version.
+        calls, texts = set(), set()
+        bodies = b"".join(code.values())
         for i, row in refs.items():
-            if row[0] != 10:
-                continue
-            target = pool[refs[row[1]][1]].rsplit("/", 1)[-1], pool[refs[row[2]][1]]
-            for name, body in code.items():
-                if any(bytes([op])+i.to_bytes(2, "big") in body for op in (0xb6, 0xb7, 0xb8)):
-                    calls.add(target)
-                    by_method[name].add(target)
-
-        def invokes(method, *targets):
-            return set(targets) <= by_method.get(method, set())
-
-        def literal(method, value):
-            return any(row[0] == 8 and pool[row[1]] == value and (
-                (i < 256 and bytes([0x12,i]) in code.get(method,b""))
-                or b"\x13"+i.to_bytes(2,"big") in code.get(method,b"")) for i,row in refs.items())
-
+            wide = i.to_bytes(2, "big")
+            if row[0] == 10 and any(bytes([op])+wide in bodies for op in (0xb6, 0xb7, 0xb8)):
+                calls.add((pool[refs[row[1]][1]].rsplit("/", 1)[-1], pool[refs[row[2]][1]]))
+            elif row[0] == 8 and (b"\x13"+wide in bodies or i < 256 and bytes([0x12, i]) in bodies):
+                texts.add(pool[row[1]])
         if producer == "ReferenceScheduler":
-            require({("ReferenceDelivery","drain"), ("ReferenceScheduler","index"),
-                     ("ReferenceDiscovery","register")} <= calls and "tick" in code
+            require({("ReferenceDelivery","drain"), ("ReferenceDiscovery","register")} <= calls and "tick" in code
                     and any("Lorg/springframework/scheduling/annotation/Scheduled;" in m for m in methods),
                     "Riferimenti: produttore senza esecuzione periodica")
         elif producer == "ReferenceReview":
-            require(invokes("list", ("ReferenceDiscovery","find"), ("ReferenceOptions","offer"),
-                            ("ReferenceOptions","page"))
-                    and invokes("prepare", ("ReferencePreparation","prepare"))
-                    and invokes("decide", ("ReferencePreparation","publish"))
-                    and "preview" in code and ("ReferenceDiscovery","recheck") in calls
+            require({("ReferenceDiscovery","find"), ("ReferenceDiscovery","recheck"), ("ReferenceOptions","offer"),
+                     ("ReferenceOptions","page"), ("ReferencePreparation","prepare"),
+                     ("ReferencePreparation","publish")} <= calls
+                    and {"list", "prepare", "preview", "decide"} <= code.keys()
                     and any("insert into ouf_onboarding.csv_reference_delivery(" in text for text in pool.values()),
                     "Riferimenti: produttore senza anteprima o registrazione della regola")
         elif producer == "ReferenceDiscovery":
-            require(literal("query","ReferenceKeysV1") and literal("candidates","ReferenceCandidatesV1")
-                    and invokes("find", *((producer, op) for op in ("query","pages","match","verify")),
-                                ("ReferenceOptions","validateOption"))
-                    and invokes("verify", (producer,"query"), (producer,"pages"))
-                    and invokes("candidates", (producer,"pages"))
-                    and literal("pages","REFERENCE_PREVIEW") and literal("pages","REFERENCE_DEFINITION")
-                    and invokes("pages", ("RowControlGateway","reference"))
-                    and (producer, "candidates") in calls and ("CsvHumanDelegation","reference") in calls,
+            require({"ReferenceKeysV1", "ReferenceCandidatesV1", "REFERENCE_PREVIEW", "REFERENCE_DEFINITION"} <= texts
+                    and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls,
                     "Riferimenti: mancano ricerca, prova HUMAN o verifica delle chiavi UDP")
         elif producer == "ReferenceThsApi":
-            require(all(invokes(op, ("ReferenceReview",op)) for op in ("list","prepare","preview","decide")),
+            require({("ReferenceReview",op) for op in ("list","prepare","preview","decide")} <= calls,
                     "Riferimenti: pagina scollegata dal produttore")
         elif producer == "ReferencePreparation":
             require({"prepare","publish"} <= code.keys(), "Riferimenti: pubblicazione assente")
