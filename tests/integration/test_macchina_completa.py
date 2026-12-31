@@ -1,5 +1,6 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
 import base64
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -526,21 +527,35 @@ class Lab(unittest.TestCase):
         path.write_text("synthetic")
         self.assertEqual(audit.examine((path,"ingressi/example.json")),"senza segnalazioni")
 
-    def test_certificate_summary_distinguishes_policy_from_tls(self):
+    def test_certificate_summary_requires_every_row(self):
         items = {role:{"level":None} for role in (*bench.ROLES, "ca", "storage-ca", "authorization")}
-        items["policy"] = dict(level="da verificare")
+        items["postgres"] = dict(level="da verificare")
         def status():
-            return (json.dumps(dict(items=items), indent=2)+"\npolicy da verificare.\n").encode()
+            return (json.dumps(dict(items=items), indent=2)+"\npostgres da verificare.\n").encode()
         with self.assertRaises(ValueError):
             guest.certificate_status(75, status())
-        items["policy"] = dict(level=None, state="ACTIVE")
+        items["postgres"] = dict(level=None)
         good = lambda: json.dumps(dict(items=items)).encode()
         guest.certificate_status(0, good())
         for value in (dict(level=7), dict(level="da verificare"), dict(level=None,phase="in attesa")):
             with patch.dict(items,{"gateway":value}), self.assertRaises(ValueError):
                 guest.certificate_status(0, good())
         with self.assertRaises(ValueError):
-            guest.certificate_status(75, status()+b"postgres da verificare.\n")
+            guest.certificate_status(75, status())
+
+    def test_permissions_are_read_from_their_own_observation(self):
+        cfg = dict(root=str(self.work), generation="lab", policy=dict(target=dict(database="new"), bundle="b", version=2))
+        (self.work/"tls.json").write_text(json.dumps(dict(inventory=cfg)))
+        folder = self.work/"journal/policy"
+        folder.mkdir(parents=True)
+        good = dict(cfg["policy"], temporary=[], completedAt=datetime.now(timezone.utc).isoformat())
+        (folder/"status.json").write_text(json.dumps(good))
+        guest.policy_status(self.work)
+        for value in (dict(state="REVIEW", completedAt=good["completedAt"]), dict(good, version=1),
+                      dict(good, completedAt="2026-01-01T00:00:00Z"), dict(good, temporary=[good["completedAt"]])):
+            (folder/"status.json").write_text(json.dumps(value))
+            with self.subTest(value=value), self.assertRaises((KeyError, ValueError)):
+                guest.policy_status(self.work)
 
     def test_probe_failure_survives_without_private_details(self):
         with patch.object(guest,"inventory",return_value=PIN), patch.object(guest,"run",side_effect=["running",""]), \

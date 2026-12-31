@@ -291,16 +291,20 @@ def expected_levels(root, profile):
 
 def certificate_status(status, output):
     # 'stato' prints a complete JSON document followed by summary lines.
-    # The durable observation and the independent ACTIVE/IAM read must both agree.
+    # Permissions valid until revoked have no expiry row here, see policy_status.
     text = output.decode()
     data, end = json.JSONDecoder().raw_decode(text)
     items = data["items"]
     require({"ca", "storage", "storage-ca", "gateway", "control", "iam", "public", "postgres", "m8"} <= items.keys())
     require(all(row["level"] is None and not row.get("pending") and row.get("phase") != "in attesa"
-                for key, row in items.items() if key != "policy"))
-    lines = text[end:].strip().splitlines()
-    require(status == 0 and not lines and items["policy"]["level"] is None
-            and items["policy"]["state"] == "ACTIVE")
+                for row in items.values()))
+    require(status == 0 and not text[end:].strip())
+
+
+def policy_status(root):
+    """The installed reader must have a recent, exact observation of the published permissions."""
+    from tools.site_profile import expiry
+    require(expiry.policy(read(root/"tls.json")["inventory"], time.time()) == [])
 
 
 def inventory(small, restart, root=None, *, ids_after=None):
@@ -321,6 +325,7 @@ def inventory(small, restart, root=None, *, ids_after=None):
         profile = read(PROFILE)
         ids = profile["generation"]["active"] if ids_after is None else ids_after
         levels = expected_levels(root, profile)
+        policy_status(root)
     require(run("systemctl", "is-enabled", unit) == "enabled")
     if restart:
         # L'unità OUF è oneshot senza RemainAfterExit. Result da solo vale

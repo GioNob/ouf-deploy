@@ -57,7 +57,7 @@ def policy(src, report):
         with report.reading(1, "continuità delle pagine"):
             pages.inspect(src, report, plan, active)
     report.compare(1, "registro capacità", sorted(map(digest, snapshot["registered"])) ==
-                   sorted(map(digest, plan["registrations"])),
+                   sorted(map(digest, plan["registrations"] + plan["released"])),
                    "capacità mancante o in più, riconciliare il registro con i contratti")
     report.compare(1, "chiusura bootstrap", snapshot["closed"] is True and snapshot["bindings"] == [
         dict(tenant=plan["tenant"], issuer=plan["issuer"], role=plan["roles"]["amministratore"], revision=0)],
