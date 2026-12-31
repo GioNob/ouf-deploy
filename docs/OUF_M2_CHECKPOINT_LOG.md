@@ -1941,3 +1941,8 @@ Corrette le attese HTTP, MCP e dei rinnovi, la verifica delle pubblicazioni, lâ€
 la classificazione degli errori Admin e la ripresa degli aggiornamenti automatici sul banco.
 303 prove superate e una saltata per permessi POSIX. Nessuna azione sui servizi.
 Resta il confronto fra impronte UDP per il task 1326.
+
+31 dicembre 2026 - [Task 1329, orologio M8](OUF_OROLOGIO_M8_1329.md).
+Limite M8 invariato a 1.000 ms. Intervallo massimo di 512 s per timesyncd attivo, verifica della misura nel collaudo e nella salute.
+Il banco QEMU sintetico riceve lâ€™ora via guestfwd e SNTP. Rimosso il campione SSH.
+332 prove locali superate e una saltata per permessi POSIX. Restano da verificare le perdite consecutive sul server e i riavvii, i tagli e la sospensione sul banco.

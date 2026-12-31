@@ -126,6 +126,13 @@ ONBOARDING_CATALOGUES = ("r4a-managed-profile-recovery", "chatbot-source-review-
                  "r4a-managed-file-intake", "r4a-onboarding-lifecycle", "r4a-udp-published-execution", "r4a-udp-search")
 if first_features.enabled("references"):
     ONBOARDING_CATALOGUES += ("reference-capabilities",)
+# Onboarding registers these files by itself at startup, even for functions that are still off.
+RELEASED = ("chatbot-source-review-capabilities", "r4a-semantic-human-capabilities", "semantic-table-discovery-capabilities",
+            "file-expiry-capabilities", "source-api-capabilities", "row-model-capabilities", "row-model-v2-capabilities",
+            "quarantine-reminder-capabilities", "open-data-capabilities", "codelist-doubts-capabilities")
+RELEASER = "src/main/java/it/comune/trieste/ouf/onboarding/authorization/ReleaseCapabilityRegistration.java"
+# Declared by Onboarding behind switches that this installer never turns on.
+UNRELEASED = {"original-custody-capabilities"}
 GATEWAY_CAPABILITIES = ("datalake.write", "udp.candidate.write", "urban.object.read", "ouf.semantic.consultation.read")
 
 
@@ -202,6 +209,23 @@ def catalogue(onboarding, mcp, gateway, certificates=False, roles=None):
     # UDP CsvLinks also checks this read when displaying linked objects.
     add("udp", "urban.relationship.read", "READ", "HUMAN")
     return entries
+
+
+def released(onboarding, planned, certificates):
+    """Exact descriptors that Onboarding adds to the planned ones. They grant nothing by themselves."""
+    source = (onboarding / RELEASER).read_text(encoding="utf-8")
+    optional = {"reference-capabilities": first_features.enabled("references"),
+                "certificate-settings-capabilities": certificates}
+    declared = set(re.findall(r'"catalogue/([a-z0-9-]+)\.json"', source))
+    require(declared == {*RELEASED, *optional, *UNRELEASED}, "Cataloghi registrati da Onboarding diversi")
+    known = {row["descriptor"]["capabilityId"]: row for row in planned}
+    extra = {}
+    for name in (*RELEASED, *(k for k, on in optional.items() if on)):
+        for item in load(onboarding / "catalogue" / (name + ".json")):
+            fields(item, "ownerRef descriptor")
+            cap = item["descriptor"]["capabilityId"]
+            require(known.get(cap, item) == item and extra.setdefault(cap, item) == item, "Collisione capability " + cap)
+    return [extra[k] for k in sorted(extra.keys() - known.keys())]
 
 
 def human_ids(roles=None):
@@ -336,11 +360,13 @@ def prepare(site, onboarding, mcp, gateway):
     projected = [dict({k: r[k] for k in keys}, path=urlsplit(r["url"]).path) for r in generated]
     require(sorted(map(digest, projected)) == sorted(map(digest, contract)), "Contratto rotte Onboarding")
     issuer = access.origins(site)["issuer"]
+    registrations = [entries[k] for k in sorted(services | humans)]
     bootstrap = {"ouf.authorization.bootstrap." + k: v for k, v in
                  (("admin-issuer", issuer), ("admin-tenant", site["tenant"]),
                   ("superadmin-role", roles["amministratore"]), ("superadmin-subject", ""))}
     return site, dict(bootstrap=bootstrap, issuer=issuer, tenant=site["tenant"], clients=a["clients"],
-                      registrations=[entries[k] for k in sorted(services | humans)], operations=contract,
+                      registrations=registrations, operations=contract,
+                      released=released(onboarding, registrations, certificates),
                       temporaryScope=BOOT, iamKind=a["iamKind"], roles=roles)
 
 

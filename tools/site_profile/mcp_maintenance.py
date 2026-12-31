@@ -1,8 +1,15 @@
-"""One MCP cycle under the boot and A2 publication locks."""
+"""One MCP cycle under the boot and A2 publication locks.
+
+The guardian, a restart or a copy may hold them for a while. That is a wait, not a fault.
+"""
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+
+BUSY = 75
+PATIENCE = 20  # Seconds. The unit is stopped after 45.
 
 DEST = Path("/opt/ouf-platform")
 if __name__ == "__main__":
@@ -10,6 +17,20 @@ if __name__ == "__main__":
     from platform_restart import docker, identity, profile
 else:
     from tools.platform_restart import docker, identity, profile
+
+
+def patient(cycle, clock=time.monotonic, pause=time.sleep):
+    """The locks are taken before any effect, so a refused attempt can always be repeated."""
+    deadline = clock() + PATIENCE
+    while True:
+        try:
+            cycle()
+            return 0
+        except (BlockingIOError, identity.OpenTransaction):
+            if clock() >= deadline:
+                print("Manutenzione MCP in attesa, un'altra operazione di ouf è in corso", file=sys.stderr)
+                return BUSY
+        pause(0.5)
 
 
 def execute(cfg, runtime):
@@ -24,10 +45,11 @@ def execute(cfg, runtime):
         subprocess.run([cfg["docker"]["path"], "--host", "unix://"+cfg["dockerSocket"],
                         "exec", "--user", "10005:10005", "--env", "MCP_MAINTENANCE_BATCH=50",
                         "--env", "MCP_MAX_UNKNOWN_HOLD=24h", cid, "/usr/local/bin/ouf-mcp",
-                        "maintenance-worker", "--once"], check=True, env={"LC_ALL":"C", "DOCKER_API_VERSION":"1.44"})
+                        "maintenance-worker", "--once"], check=True, stderr=subprocess.DEVNULL,
+                       env={"LC_ALL":"C", "DOCKER_API_VERSION":"1.44"})
 
 
-if __name__ == "__main__":
+def cycle():
     import fcntl
     receipts = Path("/var/lib/ouf-platform/receipts")
     profile.private_dir(receipts)
@@ -41,3 +63,7 @@ if __name__ == "__main__":
         execute(cfg, docker.Docker(cfg))
     finally:
         os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(patient(cycle))

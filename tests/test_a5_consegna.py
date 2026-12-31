@@ -252,6 +252,8 @@ class Delivery(unittest.TestCase):
         out = StringIO()
         with patch.object(postgres, "resources", return_value=(65536, 16)), redirect_stdout(out):
             self.assertEqual(destinazione.install(self.folder, plan_only=True), 0)
+        self.assertIn("PollIntervalMaxSec=512", out.getvalue())
+        self.assertIn("1000 ms", out.getvalue())
         plan = kit.m.parse(out.getvalue().split("Piano PostgreSQL ", 1)[1].encode())
         self.assertEqual(plan["values"], options)
         self.assertEqual(plan["settings"]["max_wal_size"], "1536MB")

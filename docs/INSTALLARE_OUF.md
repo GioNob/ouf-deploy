@@ -204,6 +204,8 @@ sha256sum --strict --quiet -c SHA256SUMS
 sh installa.sh --piano-postgres
 ```
 
+Il piano mostra anche la modifica all'orologio. Se `systemd-timesyncd` è attivo, A5 prepara `/etc/systemd/timesyncd.conf.d/90-ouf.conf` con `PollIntervalMaxSec=512` e verifica il massimo applicato dal servizio. Un file diverso nello stesso percorso richiede una verifica. Con chrony o altri servizi A5 legge la sincronizzazione del kernel e lascia la gestione dell'intervallo all'amministratore.
+
 Entrambi i controlli devono uscire con 0. Cerca `Piano PostgreSQL`. Confronta `reservedMiB`, `values` e `reasons` con le risorse disponibili. Questa opzione si ferma prima dell'installazione. Se manca memoria aumenta le risorse e ripeti il piano. Se cambia la consegna verifica da capo le impronte.
 
 ```sh
@@ -211,6 +213,8 @@ sh installa.sh
 ```
 
 Il programma verifica nuovamente la consegna, prepara pacchetti, utenti, motore, reti, autorità e materiali locali. Installa il codice, carica le immagini e avvia i servizi per fasi. Vedrai `Fase` e il nome della fase corrente. Per seguire il lavoro apri una seconda console root.
+
+Se leggi `Attesa sincronizzazione orologio` (75), verifica la fonte dell'ora e riprendi la stessa consegna. A installazione conclusa, `ouf-salute leggi` mostra la misura del kernel e il margine per M8. Il [calcolo e i controlli](OUF_OROLOGIO_M8_1329.md) distinguono il margine attuale da quello previsto dopo due risposte perse.
 
 ```sh
 GEN=enteuno

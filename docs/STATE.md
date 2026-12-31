@@ -2,6 +2,10 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - [Task 1329, orologio M8 e banco QEMU](OUF_OROLOGIO_M8_1329.md).
+A5 limita timesyncd attivo a 512 s e conserva l’attesa per sincronizzazione. Il banco sintetico usa una fonte SNTP legata all’host.
+332 prove locali superate e una saltata per permessi POSIX. Da verificare sul server e su VM nuova in Actions e WSL.
+
 31 dicembre 2026 - Task 1326. [Letture delle banche e scrittori dei moduli](OUF_LETTURE_BANCHE_1326.md).
 Corrette le letture di catalogo, worker, frame, indici, pratica, lotto, testimoni UDP e salute MCP.
 Prove locali con 639 superate e 17 saltate, poi 126 superate e una saltata sulla ripresa.

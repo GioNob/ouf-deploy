@@ -675,6 +675,24 @@ class FirstSite(unittest.TestCase):
         for term in ("mcp_maintenance.py", "b"*64, "TimeoutStartSec=", "MemoryMax="):
             self.assertIn(term, service)
         self.assertNotIn("a"*64, service)
+        self.assertIn("\nSuccessExitStatus=75\n", service)
+
+    def test_maintenance_waits_for_another_operation(self):
+        from unittest.mock import Mock
+        from tools.site_profile import mcp_maintenance as worker
+        clock = [0.0]
+        def pause(seconds):
+            clock[0] += seconds
+        busy = (BlockingIOError(), worker.identity.OpenTransaction("executor-lock"))
+        cycle = Mock(side_effect=[*busy, None])
+        self.assertEqual(worker.patient(cycle, lambda: clock[0], pause), 0)
+        self.assertEqual(cycle.call_count, 3)
+        self.assertEqual(worker.patient(Mock(side_effect=BlockingIOError), lambda: clock[0], pause), worker.BUSY)
+        self.assertLess(clock[0], 45, "The unit would be stopped by its own time limit")
+        broken = Mock(side_effect=ValueError)
+        with self.assertRaises(ValueError):
+            worker.patient(broken, lambda: clock[0], pause)
+        broken.assert_called_once()
 
     def test_current_mcp_under_lock(self):
         from contextlib import contextmanager

@@ -15,7 +15,7 @@ class NegativeAck(ValueError):
 
 # Only these codes cross the worker boundary. Service names come from
 # the approved inventory, never from a path, exception or Docker response.
-TRANSIENT = frozenset("STOPPED STARTING PROCESS CHANGED DOCKER CONNECT READINESS LEAF TIMEOUT BUSY".split())
+TRANSIENT = frozenset("STOPPED STARTING PROCESS CHANGED DOCKER CONNECT READINESS CLOCK LEAF TIMEOUT BUSY".split())
 PERMANENT = frozenset(("IDENTITY NETWORK MOUNT RECEIPT GATE FILE CA APISIX APISIX_SIZE SNI CLIENT_CA "
                        "JAVA_TRUST EPOCH PROC PERMISSION RELOAD RESTART PROOF CERTIFICATE "
                        "NAMESPACE CLIENT TLS HTTP PIN QUORUM TRUST PROBE WORKER").split())
@@ -42,6 +42,8 @@ def failure(name, check):
 
 
 def reason(role, error):
+    if isinstance(error, Pending) and error.args == ("m8", "CLOCK"):
+        return "Attesa sincronizzazione orologio"
     if isinstance(error, (Pending, Blocked)):
         return ".".join((role, *error.args))
     return type(error).__name__

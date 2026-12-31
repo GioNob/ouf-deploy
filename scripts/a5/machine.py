@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("a5_guest", HERE / "installer-seed.guest.py")
@@ -23,6 +22,7 @@ spec.loader.exec_module(seed)
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE.parents[1]))
 
+from tools.analysis_mandate_deploy import clock as m8clock
 from tools.cert_autorenew import settings, table
 from tools.module_release import frame_spec
 from tools.site_profile.d213 import FIRST_SECRETS as ACCESS_SECRETS, MODULES
@@ -306,17 +306,39 @@ def run(*args):
 def clock(c):
     if run("timedatectl", "show", "-p", "NTPSynchronized", "--value") == "yes":
         return
-    # In an isolated lab the custodian can supply a fresh UTC observation over
-    # the authenticated management channel. Never set the clock or fake NTP.
-    ref = Path("/run/ouf-a5-clock.json")
-    if c["custodian"] == "laboratorio" and c["dnsName"].endswith(".test") and ref.exists():
-        sample = seed.private_record(ref)
-        elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - sample["uptime"]
-        if (sample["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                and sample["host"] == c["dnsName"] and 0 <= elapsed <= 3600
-                and abs(time.time() - sample["utc"] - elapsed) <= 10):
-            return
-    raise TimeoutError("Attesa sincronizzazione orologio")
+    raise TimeoutError(m8clock.WAIT)
+
+
+def configure_clock():
+    if m8clock.active():
+        path = m8clock.DROPIN
+        seed.trusted(path.parent.parent)
+        if not os.path.lexists(path.parent):
+            path.parent.mkdir()
+            path.parent.chmod(0o755)
+        seed.trusted(path.parent)
+        new = not os.path.lexists(path)
+        if new:
+            # Pubblicazione senza sovrascrivere configurazioni locali.
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                out.write(m8clock.CONFIG)
+                out.flush()
+                Path(out.name).chmod(0o644)
+                os.fsync(out.fileno())
+            require(not os.path.lexists(path), "File orologio OUF diverso")
+            os.replace(out.name, path)
+            seed.sync_directory(path.parent)
+        require(m8clock.installed(), "File orologio OUF diverso")
+        # Anche se il file esiste, il taglio può aver preceduto il riavvio.
+        if new or m8clock.poll_seconds() > m8clock.POLL_SECONDS:
+            try:
+                run("systemctl", "restart", m8clock.UNIT)
+            except subprocess.CalledProcessError:
+                raise TimeoutError("Attesa verifica servizio orologio") from None
+        seconds = m8clock.poll_seconds()
+        require(seconds <= m8clock.POLL_SECONDS and m8clock.growth_us(seconds) < m8clock.MAX_ERROR_MS*1000,
+                "Intervallo di sincronizzazione oltre il limite M8")
+    m8clock.require_ready()
 
 
 def installed():
@@ -328,6 +350,9 @@ def installed():
 def packages(c, bundle, current):
     files = []
     for name, pin in c["packages"].items():
+        if name == "systemd-timesyncd" and not m8clock.active():
+            # Il pacchetto è nel kit anche sui siti con un altro time-daemon.
+            continue
         if current.get(name) == ("installed", pin["version"]):
             continue
         path = bundle/(name+".deb")
@@ -614,6 +639,7 @@ class Host:
     def preflight(self, state):
         self.progress = state
         c = self.c
+        print(m8clock.plan(), flush=True)
         host_requirements(c, "reti" in state["done"] or state["pending"] == "reti")
         for path in (self.root.parent, self.bundle, Path(c["paths"]["runner"]).parent,
                      Path(c["paths"]["custodian"]).parent, HERE/"install-docker.sh"):
@@ -647,6 +673,9 @@ class Host:
                     == c["python"], "Versione Python diversa dopo la transazione APT")
             run("psql", "--version")
             run("javac", "-version")
+            if m8clock.active() and (not m8clock.installed() or m8clock.poll_seconds() > m8clock.POLL_SECONDS):
+                return None
+            m8clock.require_ready()
             return True
         if step == "utenti":
             return accounts(c, started)
@@ -668,6 +697,7 @@ class Host:
         c, state = self.c, self.progress
         if step == "pacchetti":
             install_packages(c, self.bundle)
+            configure_clock()
         elif step == "utenti":
             accounts(c, True, apply=True)
         elif step == "docker":

@@ -680,6 +680,14 @@ class Authorization(unittest.TestCase):
 
         plan = compile_at(self.stage)
         self.check_service_contract(sources[0], plan)
+        # Onboarding also registers functions that are still off. They are expected, never granted.
+        off = {row["descriptor"]["capabilityId"] for row in plan["released"]}
+        self.assertLessEqual({"ouf.source.api.prepare", "ouf.onboarding.visibility.close-others"}, off)
+        self.assertFalse(off & {row["descriptor"]["capabilityId"] for row in plan["registrations"]})
+        self.assertFalse(off & {row["capabilityId"] for row in plan["bundle"]["capabilities"]})
+        self.assertFalse(off & {g["capabilityId"] for g in plan["bundle"]["grants"] + plan["proposals"][0]["members"]})
+        with patch.object(auth, "UNRELEASED", set()), self.assertRaisesRegex(ValueError, "Cataloghi registrati"):
+            auth.released(sources[0], plan["registrations"], True)
         grants = plan["bundle"]["grants"] + plan["proposals"][0]["members"]
         for op in ("preview","write"):
             scope = "ouf.udp.onboarding.references."+op
@@ -716,7 +724,7 @@ class Authorization(unittest.TestCase):
                 self.assertFalse(auth.THS_ONLY.intersection(scopes), client)
         self.assertTrue(auth.THS_ONLY.issubset(plan["scopes"]["ths"]))
         self.assertNotIn(auth.BOOT, str(plan["scopes"]))
-        self.assertNotIn("ouf.source.api.cadence.set", str(plan))
+        self.assertNotIn("ouf.source.api.cadence.set", str({k: v for k, v in plan.items() if k != "released"}))
         self.assertIsNone(plan["target"])
         self.assertEqual(len(matrix["routes"]), 48)
         again = self.root / "again"

@@ -123,12 +123,13 @@ class Site:
                      validUntil="UNTIL_REVOKED", constraints=dict(externalRoleRef="one"))
         caps = [dict(capabilityId=k) for k in ("read", "write")]
         registrations = [dict(ownerRef="m", descriptor=c) for c in caps]
+        released = [dict(ownerRef="m", descriptor=dict(capabilityId="off"))]
         bundle = dict(bundleId="b", version=1, publishedAt=a["eligibleFrom"], capabilities=caps, grants=[grant])
         catalogue = dict(assignments=[dict(validFrom=grant["validFrom"], validUntil=grant["validUntil"])], roles=[])
         card = dict(arguments=dict(entries=[dict(operation="REPLACE_ROLES", roleCatalogue=catalogue)]), members=[])
         plan = dict(tenant="A", issuer=issuer, audience="app", bundle=bundle, roles=roles,
-                    target={}, registrations=registrations, proposals=[card])
-        self.snapshot = copy.deepcopy(dict(policy=dict(bundle, version=2), closed=True, registered=registrations,
+                    target={}, registrations=registrations, released=released, proposals=[card])
+        self.snapshot = copy.deepcopy(dict(policy=dict(bundle, version=2), closed=True, registered=registrations+released,
             bindings=[dict(tenant="A", issuer=issuer, role="one", revision=0)],
             catalogues=[dict(tenant="A", payload=catalogue)]))
         route = dict(uri="/a", methods=["GET"], plugins=dict(identity={}), upstream=dict(id="one"))
@@ -194,7 +195,8 @@ class Audit(unittest.TestCase):
         self.src = Site()
 
     def audit(self, mode="leggi", permissions=True):
-        with patch("tools.collaudo.checks.permissions", return_value=permissions), \
+        with patch("tools.collaudo.checks.clock_margin"), \
+             patch("tools.collaudo.checks.permissions", return_value=permissions), \
              patch("tools.site_profile.minima.installed", return_value=15):
             return main.run(None, mode, factory=lambda *_: self.src)
 

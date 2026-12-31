@@ -1108,6 +1108,7 @@ class Host:
                 raise TimeoutError
             return install_executor(self.live,self.work)
         if step == "apertura":
+            m.m8clock.require_ready()
             batch = load(self.live/"d213.json")
             # MCP dipende dai lettori e dal profilo installato nella fase catalogo.
             if expected or window.resume_roles(self.live, A2/"state", {"mcp"}):

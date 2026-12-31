@@ -15,6 +15,7 @@ import uuid
 
 from scripts.a5.diagnostics import MESSAGES, POINT, STOP_LINE, UNIT
 from scripts.a5.local_a2 import CODE, CONTEXT
+from tools.analysis_mandate_deploy import clock
 
 HERE = Path(__file__).resolve().parent
 A5 = HERE.parents[1]/"scripts/a5"
@@ -77,7 +78,7 @@ class Engine:
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
                               s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
                               "si" if s["reboots"] or s.get("event") == "aggiorna" else "no", s["id"] if s.get("synthetic") else "-",
-                              s.get("mediaPin", "-"), str(int(time.time()))])
+                              s.get("mediaPin", "-")])
         # The minimal guest holds only invented data, its messages explain a stop.
         errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica") else sp.DEVNULL
         with sp.Popen([*self.client(), command], stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors) as p:
@@ -107,6 +108,33 @@ class Engine:
                 return value
             time.sleep(2)
         raise TimeoutError()
+
+
+def lab_clock(cloud):
+    files = cloud.setdefault("write_files", [])
+    files.append(dict(path="/etc/systemd/system/banco-ora.service", permissions="0644", content="""[Unit]
+Description=Ora del banco QEMU
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 -I -B /root/banco-guest.py ora
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+[Install]
+WantedBy=multi-user.target
+"""))
+    files.append(dict(path="/etc/systemd/timesyncd.conf.d/99-banco.conf", permissions="0644", content="""[Time]
+NTP=
+NTP=127.0.0.2
+FallbackNTP=
+PollIntervalMinSec=16
+PollIntervalMaxSec=32
+"""))
+    cloud["runcmd"] = [["systemctl", "daemon-reload"],
+                       ["systemctl", "enable", "--now", "banco-ora.service"],
+                       ["systemctl", "enable", clock.UNIT],
+                       ["systemctl", "restart", clock.UNIT]]
 
 
 class Qemu(Engine):
@@ -162,6 +190,11 @@ class Qemu(Engine):
             cloud.update(manage_etc_hosts=False, write_files=[
                 dict(path="/etc/hosts", permissions="0644", content=entries),
                 dict(path="/root/banco-guest.py", permissions="0600", content=GUEST.decode())])
+            lab_clock(cloud)
+            # QEMU ricrea il processo a ogni connessione anche dopo un taglio.
+            # La copia privata funziona senza checkout, PYTHONPATH o shell.
+            (f/"host-clock.py").write_bytes(Path(clock.__file__).read_bytes()
+                + b"\nsys.stdout.buffer.write(host_time())\n")
         (f/"meta").write_text("instance-id: "+self.s["id"]+"\n")
         (f/"user").write_text("#cloud-config\n"+json.dumps(cloud)+"\n")
         run("cloud-localds", "seed.img", "user", "meta", cwd=f)
@@ -183,6 +216,9 @@ class Qemu(Engine):
         if not prepare:
             net += "restrict=on,"
         net += f"hostfwd=tcp:127.0.0.1:{s['port']}-:22"
+        if s.get("synthetic"):
+            helper = shlex.quote(str(self.folder.absolute()/"host-clock.py")).replace(",", ",,")
+            net += ",guestfwd=tcp:10.0.2.100:9123-cmd:/usr/bin/python3 -I -B "+helper
         run("qemu-system-x86_64", "-daemonize", "-pidfile", self.folder/"pid",
             "-uuid", str(uuid.UUID(s["id"])),
             "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", str(s["ram"]),

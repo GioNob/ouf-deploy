@@ -1,5 +1,6 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
 import base64
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 import uuid
 import zipfile
 
@@ -63,31 +64,23 @@ class Lab(unittest.TestCase):
         self.assertIn("--property=NetworkNamespacePath=/run/netns/banco", servers[0])
         self.assertEqual(checked.call_args.args[0], ["resolvectl", "dns", "ens3", "192.0.2.2"])
 
-    def test_suspended_pc_moves_the_offline_clock_forward_only(self):
+    def test_lab_session_checks_identity_without_a_clock_sample(self):
         identity = "0"*12+"4"+"0"*3+"8"+"0"*15
         cfg = dict(dnsName="banco.vm.test")
         params = dict(runner=False, ambiente="laboratorio", custode="laboratorio")
         (self.work/"SHA256SUMS").write_bytes(b"x")
         pin = hashlib.sha256(b"x").hexdigest()
-        clock = [1000]
         with patch.object(guest, "MEDIA", self.work), patch.object(guest, "read", side_effect=lambda p:
                     params if p.name == "parametri.json" else cfg), \
                 patch.object(guest.Path, "read_text", return_value=identity), \
                 patch.object(guest.os, "uname", return_value=Mock(nodename="banco.vm.test"), create=True), \
-                patch.object(guest.time, "CLOCK_REALTIME", 0, create=True), \
-                patch.object(guest.time, "CLOCK_BOOTTIME", 7, create=True), \
-                patch.object(guest.time, "clock_gettime", return_value=5, create=True), \
-                patch.object(guest.time, "time", side_effect=lambda: clock[0]), \
-                patch.object(guest.time, "clock_settime", side_effect=lambda _, now: clock.__setitem__(0, now),
-                             create=True) as moved, \
-                patch.object(guest.tempfile, "NamedTemporaryFile", return_value=MagicMock()), \
+                patch.object(guest.time, "clock_settime", create=True) as moved, \
                 patch.object(guest.os, "replace") as saved:
-            guest.lab_session(identity, pin, "2800")
-            self.assertEqual(clock, [2800])
-            with self.assertRaises(TimeoutError):
-                guest.lab_session(identity, pin, "1000")
-            moved.assert_called_once()
-            saved.assert_called_once()
+            guest.lab_session(identity, pin)
+            with self.assertRaises(ValueError):
+                guest.lab_session(identity, "f"*64)
+            moved.assert_not_called()
+            saved.assert_not_called()
 
     def test_dns_setup_failure_is_visible_before_the_first_journal(self):
         cfg = dict(paths=dict(bundle=str(self.work/"packages")))
@@ -321,19 +314,14 @@ class Lab(unittest.TestCase):
             with self.assertRaises(ValueError):
                 custode.calculate(host,"human-active",target)
 
-    def test_clock_only_same_boot_fresh_lab(self):
-        site = dict(custodian="laboratorio", dnsName="guest.lab.test")
-        sample = dict(host=site["dnsName"], boot="current", utc=1000, uptime=4)
-        with patch.object(machine,"run",return_value="no"), patch.object(Path,"exists",return_value=True), \
-             patch.object(Path,"read_text",return_value="current"), patch.object(machine.seed,"private_record",return_value=sample), \
-             patch.object(machine.time,"CLOCK_BOOTTIME",1,create=True), patch.object(machine.time,"clock_gettime",return_value=8,create=True), \
-             patch.object(machine.time,"time",return_value=1004):
-            machine.clock(site)
-            with self.assertRaises(TimeoutError):
-                machine.clock(dict(site,custodian="other"))
-            for k, v in (("boot","old"), ("utc",950), ("uptime",9), ("host","other")):
-                with patch.dict(sample,{k:v}), self.assertRaises(TimeoutError):
-                    machine.clock(site)
+    def test_clock_requires_kernel_sync_even_in_lab(self):
+        for custodian in ("laboratorio", "other"):
+            cfg = dict(custodian=custodian, dnsName="guest.lab.test")
+            with patch.object(machine, "run", side_effect=["no", "yes"]), \
+                    patch.object(machine.seed, "private_record", side_effect=AssertionError):
+                with self.assertRaisesRegex(TimeoutError, "Attesa sincronizzazione orologio"):
+                    machine.clock(cfg)
+                machine.clock(cfg)
 
     def test_dns_and_control_required(self):
         c = dict(address="192.0.2.8/24",dnsName="b.test",domain="a.test",iamHost="i.test")
@@ -526,21 +514,35 @@ class Lab(unittest.TestCase):
         path.write_text("synthetic")
         self.assertEqual(audit.examine((path,"ingressi/example.json")),"senza segnalazioni")
 
-    def test_certificate_summary_distinguishes_policy_from_tls(self):
+    def test_certificate_summary_requires_every_row(self):
         items = {role:{"level":None} for role in (*bench.ROLES, "ca", "storage-ca", "authorization")}
-        items["policy"] = dict(level="da verificare")
+        items["postgres"] = dict(level="da verificare")
         def status():
-            return (json.dumps(dict(items=items), indent=2)+"\npolicy da verificare.\n").encode()
+            return (json.dumps(dict(items=items), indent=2)+"\npostgres da verificare.\n").encode()
         with self.assertRaises(ValueError):
             guest.certificate_status(75, status())
-        items["policy"] = dict(level=None, state="ACTIVE")
+        items["postgres"] = dict(level=None)
         good = lambda: json.dumps(dict(items=items)).encode()
         guest.certificate_status(0, good())
         for value in (dict(level=7), dict(level="da verificare"), dict(level=None,phase="in attesa")):
             with patch.dict(items,{"gateway":value}), self.assertRaises(ValueError):
                 guest.certificate_status(0, good())
         with self.assertRaises(ValueError):
-            guest.certificate_status(75, status()+b"postgres da verificare.\n")
+            guest.certificate_status(75, status())
+
+    def test_permissions_are_read_from_their_own_observation(self):
+        cfg = dict(root=str(self.work), generation="lab", policy=dict(target=dict(database="new"), bundle="b", version=2))
+        (self.work/"tls.json").write_text(json.dumps(dict(inventory=cfg)))
+        folder = self.work/"journal/policy"
+        folder.mkdir(parents=True)
+        good = dict(cfg["policy"], temporary=[], completedAt=datetime.now(timezone.utc).isoformat())
+        (folder/"status.json").write_text(json.dumps(good))
+        guest.policy_status(self.work)
+        for value in (dict(state="REVIEW", completedAt=good["completedAt"]), dict(good, version=1),
+                      dict(good, completedAt="2026-01-01T00:00:00Z"), dict(good, temporary=[good["completedAt"]])):
+            (folder/"status.json").write_text(json.dumps(value))
+            with self.subTest(value=value), self.assertRaises((KeyError, ValueError)):
+                guest.policy_status(self.work)
 
     def test_probe_failure_survives_without_private_details(self):
         with patch.object(guest,"inventory",return_value=PIN), patch.object(guest,"run",side_effect=["running",""]), \

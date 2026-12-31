@@ -41,7 +41,8 @@ ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
           29: "HTTPS e API MCP", 30: "letture e separazione S3", 31: "M8 TLS", 32: "etcd",
           33: "pagina e accesso HUMAN", 34: "policy ACTIVE e scope IAM",
-          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway"}
+          35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway",
+          38: "Attesa sincronizzazione orologio"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
@@ -272,7 +273,7 @@ class Bench:
                 return 0
             self.save(result=ERRORS.get(code, "ssh"))
             if time.monotonic() >= deadline or code not in (*ERRORS, 255):
-                return 2
+                return 75 if code == 38 else 2
             time.sleep(3)
 
     def execute(self, args):
@@ -408,11 +409,14 @@ def main(argv=None, engines=MOTORS):
             bench.save(command=args.command, result="in-corso")
             try:
                 code = bench.execute(args)
-                bench.save(result={0: "ok", 75: "attesa"}.get(code, bench.s["result"]))
+                if code != 75 or bench.s["result"] != ERRORS[38]:
+                    bench.save(result={0: "ok", 75: "attesa"}.get(code, bench.s["result"]))
             except Exception:
                 bench.save(result="errore")
                 raise
             summary = report(bench.s)
+            if code == 75 and summary["esito"] == ERRORS[38]:
+                summary.update(esito="attesa", motivo=ERRORS[38])
             if code:
                 installation_diagnosis(bench, summary)
             if args.command == "collaudo" and hasattr(bench, "audit"):
