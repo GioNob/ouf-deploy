@@ -259,6 +259,10 @@ def check(site, staging, plan, routes, handlers, service, result, env):
     reminders = csv_config.flatten(csv_config.reminder_properties(site["access"]))
     require({k:onb[k] for k in (csv_config.OWNER_PATH, csv_config.CHANNEL) if k in onb} == reminders,
             "Configurazione dei promemoria discordante")
+    # Modules talk to each other through the service entrance. The public one has only pages and open data.
+    require(not any(value.startswith((urls["public"]+"/api/", urls["public"]+"/internal/"))
+                    for values in props.values() for value in values.values()),
+            "Un servizio chiama un altro servizio dall'ingresso pubblico")
     client = "spring.security.oauth2.client.registration.ouf-ths."
     require(onb["ouf.authorization.ths.enabled"] == "true" and onb[client+"client-id"] == plan["clients"]["ths"]
             and set(onb[client+"scope"].split(",")) == set(plan["scopes"]["ths"]) | {"openid"}, "Sessione THS")
@@ -271,7 +275,7 @@ def check(site, staging, plan, routes, handlers, service, result, env):
     expected.update({"ouf.onboarding.csv-terms."+k:v for k,v in terms.items()})
     expected.update({
         "ouf.workflow.ths.gateway-base-url":urls["services"], "ouf.resolution.ths.gateway-base-url":urls["services"],
-        "ouf.managed-file-picker.gateway-upload-url":urls["public"]+"/api/managed-sources/v1/files",
+        "ouf.managed-file-picker.gateway-upload-url":urls["services"]+"/api/managed-sources/v1/files",
         "ouf.semantic.discovery-recovery.operator-role":plan["roles"]["operatore"],
         "ouf.semantic.discovery-recovery.operations-tenant":plan["tenant"]})
     values = access.executor_values(site)

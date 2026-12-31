@@ -202,7 +202,7 @@ def properties(site, ctx, role):
                      "ouf.authorization.ths": dict(enabled=True, public_origin=public),
                      "ouf.authorization.row-control.periodic-enabled": periodic,
                      "ouf.workflow.ths.gateway-base-url": urls["services"], "ouf.resolution.ths.gateway-base-url": urls["services"],
-                     "ouf.managed-file-picker.gateway-upload-url": public + "/api/managed-sources/v1/files"})
+                     "ouf.managed-file-picker.gateway-upload-url": urls["services"] + "/api/managed-sources/v1/files"})
         udp = data["bindings"]["ouf.udp.open-data"]
         opened = {k: udp[k] for k in ("enabled", "public-base-url", "themes", "frequencies", "hvd-categories")}
         opened.update(public_objects(site, ctx))

@@ -400,6 +400,10 @@ class FirstSite(unittest.TestCase):
             with self.subTest(cap=cap):
                 self.assertEqual([(g["constraints"]["externalRoleRef"], g["validUntil"]) for g in rows
                                   if g["capabilityId"] == cap], [(role, UNTIL_REVOKED)])
+        # Opening a file and following its own reading are two grants of the same person.
+        preview = [g["constraints"] for g in rows if g["capabilityId"] == human.PREVIEW]
+        self.assertEqual([(c["externalRoleRef"], c.get("resourceType"), c.get("allowedDetailLevels", [])) for c in preview],
+                         [("csv", None, []), ("csv", "managed-profile-job", ["TENANT_OPERATIONAL"])])
 
     def page_plan(self, site=None):
         from tools.site_profile import human

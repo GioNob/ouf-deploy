@@ -151,8 +151,11 @@ def role_specs(roles):
     result["titolare"] = (title, action+" e decide le proposte semantiche",
                            "Può approvare, rifiutare, chiedere modifiche e ottenere il link per le proprie lavorazioni.",
                            " ".join([*caps, human.REJECT, human.RUN_LINK]))
-    result["recuperoFile"] = ("Recupero dei propri file", "Riprende, annulla o concede nuovi tentativi",
-                               "Serve la proprietà del file e del lavoro di profilazione.", human.PROFILE+" "+human.RELEASE)
+    # Same three permissions as Onboarding's managed-profile-recovery-v1. Reading one's own job is
+    # also what the chat needs after every upload.
+    result["recuperoFile"] = ("Recupero dei propri file", "Segue la lettura dei file caricati, la riprende, la annulla "
+                               "o concede nuovi tentativi", "Serve la proprietà del file e del lavoro di profilazione.",
+                               " ".join((human.PREVIEW, human.PROFILE, human.RELEASE)))
     result["operatore"] = ("Operatore dei recuperi", "Riprende o annulla lavorazioni e risolve identità",
                             "Interviene su quarantena, materializzazione e ricerca dell’ente. "
                             "Vede identità anche sensibili e può revocare mandati di analisi.",

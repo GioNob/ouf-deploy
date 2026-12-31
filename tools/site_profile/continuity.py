@@ -65,6 +65,11 @@ def publication(path, env):
     return caps, tools
 
 
+# Where MCP asks for the operational level: each of these reads needs a grant that carries it.
+OPERATIONAL_READS = {"managed_profile_authorization.go", "acquisition_read.go", "ingestion_read_authorization.go",
+                     "source_api.go"}
+
+
 def roles(plan, cap, detail=False, labelled=False, *, public=False, client="human"):
     bundle = plan["bundle"]
     desc = next((v for v in bundle["capabilities"] if v["capabilityId"] == cap), None)
@@ -168,6 +173,9 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
          "internal/kernel/profile_analysis.go", "internal/kernel/wait.go", "internal/operational/aggregator.go")]
     require("mainListenerTLS()" in main and "listenMain(" in main, "Server MCP senza TLS")
     handlers.update(mcp_handlers(main))
+    asking = {p.name for p in (mcp/"internal/kernel").glob("*.go")
+              if not p.name.endswith("_test.go") and '"TENANT_OPERATIONAL"' in p.read_text(encoding="utf-8")}
+    require(asking <= OPERATIONAL_READS, "MCP chiede il livello operativo in un punto nuovo, verificare i permessi")
     paths = execution_paths(dispatch)
     routes = {r["id"]: r["body"] for r in load(staging/"gateway.json")["resources"] if r["kind"] == "routes"}
     by_cap = defaultdict(list)
@@ -331,6 +339,9 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
                     "Comando riservato alla pagina "+name)
             record["client"] = client
         permitted = roles(plan, permission, permission in authorization.DETAIL, client=client)
+        if permission == authorization.human.PREVIEW:
+            # The same tool also reads one's own retained job, at the operational level.
+            permitted &= roles(plan, permission, True)
         require(permitted and ("requiredScope" not in item or item["requiredScope"] in plan["scopes"][client]),
                 "Permesso HUMAN "+permission)
         if owner == "mcp" and name.startswith("source.analysis."):

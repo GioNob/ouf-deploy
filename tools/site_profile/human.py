@@ -19,6 +19,7 @@ class Page(NamedTuple):
 
 
 PROFILE = "ouf.managed-source.file.profile"
+PREVIEW = "ouf.managed-source.preview"
 RELEASE = "ouf.onboarding.quarantine.release"
 RUN_LINK = "ouf.onboarding.ths-links.ingestion-run-recovery"
 SEM_LINK = "ouf.onboarding.ths-links.semantic-review"
