@@ -1908,3 +1908,11 @@ di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.
 [Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
 A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
 Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.
+
+## 31 dicembre 2026 - Kit per versione, task 1315
+
+Il registro contava 32 segnalazioni sul runner, 86 nelle immagini e una nella copia Gateway.
+Il kit confronta SHA-256 del runner, livelli delle basi pubbliche, digest di Weed e copie
+dei blob Git verificati. Le prove negative rilevano anche un segreto in un livello aggiunto
+e nel runner con impronta diversa. Superati 60 test offline. Resta la prova su GitHub
+con le immagini e le ricevute reali.

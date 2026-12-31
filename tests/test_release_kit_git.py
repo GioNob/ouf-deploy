@@ -120,6 +120,23 @@ class GitProof(unittest.TestCase):
         with self.assertRaisesRegex(store.Invalid, "ambiente_ci"):
             self.record()
 
+    def test_server_source_requires_proved_path_and_exact_bytes(self):
+        self.record()
+        rows = json.loads((self.work / "demo.json").read_bytes())
+        entry = store.Record(self.work, "installation", "b"*40, "ouf-deploy")
+        for rel, data in [("dir/file", CONTENT), ("other", CONTENT), ("dir/file", CONTENT+b"x")]:
+            f = self.root / "copy"
+            f.write_bytes(data)
+            entry.add(f, "server/sorgenti/demo/"+rel)
+            copy = [entry.rows[-1]]
+            if rel == "dir/file" and data == CONTENT:
+                store.audit(self.work, copy, self.plan, context=rows+copy)
+                with self.assertRaisesRegex(store.Invalid, "ambiente_ci"):
+                    store.audit(self.work, copy, self.plan)
+            else:
+                with self.assertRaisesRegex(store.Invalid, "ambiente_ci"):
+                    store.audit(self.work, copy, self.plan, context=rows+copy)
+
     def test_unknown_commit(self):
         self.remote = {}
         self.specs["demo"] = ("f"*40, "demo")

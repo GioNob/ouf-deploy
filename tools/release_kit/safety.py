@@ -114,7 +114,7 @@ def extra_rules(data):
     return result
 
 
-def inspect_member(child, name, size, trail, known, *, blob=False):
+def inspect_member(child, name, size, trail, known, *, blob=False, layers=()):
     # A generated archive can embed a whole public dependency unchanged.
     candidates = known.get(size) if known else None
     with io.BufferedReader(child) as reader:
@@ -125,6 +125,11 @@ def inspect_member(child, name, size, trail, known, *, blob=False):
         with tempfile.SpooledTemporaryFile(max_size=4 << 20) as tmp:
             shutil.copyfileobj(reader, tmp)
             tmp.seek(0)
+            # Only direct OCI blobs. Never propagate the image proof into nested archives.
+            if blob and name.removeprefix("blobs/sha256/") in layers:
+                if name == "blobs/sha256/" + hashlib.file_digest(tmp, "sha256").hexdigest():
+                    return
+                tmp.seek(0)
             if candidates and hashlib.file_digest(tmp, "sha256").hexdigest() in candidates:
                 return
             tmp.seek(0)
@@ -133,7 +138,7 @@ def inspect_member(child, name, size, trail, known, *, blob=False):
             yield from inspect(tmp, nested, trail, known, zipped=zipped)
 
 
-def inspect(stream, name, trail=(), known=None, *, zipped=False):
+def inspect(stream, name, trail=(), known=None, *, zipped=False, layers=()):
     base = PurePosixPath(name).name.lower()
     if base in DENY or base.endswith((".p12", ".pfx", ".key", ".env")):
         yield trail, "nome-riservato"
@@ -170,7 +175,7 @@ def inspect(stream, name, trail=(), known=None, *, zipped=False):
                     sub = trail + (member.name,)
                     blob = member.name.startswith("blobs/sha256/")
                     with archive.extractfile(member) as child:
-                        yield from inspect_member(child, member.name, member.size, sub, known, blob=blob)
+                        yield from inspect_member(child, member.name, member.size, sub, known, blob=blob, layers=layers)
         else:
             for rule in sorted(scan(stream, name)):
                 yield trail, rule
@@ -178,9 +183,9 @@ def inspect(stream, name, trail=(), known=None, *, zipped=False):
         yield trail, "archivio-illeggibile"
 
 
-def findings(path, name, known=None):
+def findings(path, name, known=None, *, layers=()):
     with path.open("rb") as stream:
-        yield from inspect(stream, name, known=known)
+        yield from inspect(stream, name, known=known, layers=layers)
 
 
 def check_file(path, name):

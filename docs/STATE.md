@@ -2,6 +2,10 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - Task 1315. Kit per versione, 60 test offline superati.
+Il kit verifica runner, livelli delle immagini e copie dei sorgenti A5.
+Resta da verificare su GitHub la raccolta reale e il nuovo esito delle 119 segnalazioni.
+
 31 dicembre 2026 - [Task 1307, macchina sintetica](OUF_PROVA_MACCHINA_1307.md).
 Ripresa HUMAN, gate, timer, TLS, collector e grant verificati offline.
 Da provare i riavvii reali e il collaudo di installazione. Pratica e lotto UDP restano fuori da questa prova.
