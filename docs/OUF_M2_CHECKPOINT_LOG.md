@@ -1933,3 +1933,9 @@ Corrette le attese HTTP, MCP e dei rinnovi, la verifica delle pubblicazioni, l�
 la classificazione degli errori Admin e la ripresa degli aggiornamenti automatici sul banco.
 303 prove superate e una saltata per permessi POSIX. Nessuna azione sui servizi.
 Resta il confronto fra impronte UDP per il task 1326.
+
+31 dicembre 2026 - Task 1335. [Collegamenti, rinnovo CA e lettura dello stato](OUF_COLLEGAMENTI_RINNOVI_1335.md).
+La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e verifica pagine MCP, ambiguità e diniego.
+Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
+In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
+Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.

@@ -85,6 +85,7 @@ jobs:
             test_r10_diagnosis_projection
             test_r050_preflight
             test_semantic_discovery_drain_materials
+            test_site_token_recovery
             test_storage_cold_preparation_readback
             test_storage_test_cold_stop
     steps:

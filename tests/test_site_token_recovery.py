@@ -170,6 +170,82 @@ class Recovery(unittest.TestCase):
             self.assertEqual(foundation.renew.main(path, pin), 0)
             refresh.assert_called_once()
 
+    def status(self):
+        import hashlib
+        name = "tokens-control.json"
+        data = json.dumps(dict(self.profile, files={"policy": {}})).encode()
+        (self.base/name).write_bytes(data)
+        batch = json.dumps(dict(access=dict(files={name: hashlib.sha256(data).hexdigest()}))).encode()
+        (self.base/"d213.json").write_bytes(batch)
+        with redirect_stdout(StringIO()) as output:
+            code = state.status(self.base, hashlib.sha256(batch).hexdigest())
+        return code, output.getvalue()
+
+    def test_status_rereads_in_flight_without_taking_worker_lock(self):
+        self.recover()
+        done = self.row()
+        pending = state.stamp(state.REQUESTING, "IN_FLIGHT", 30, self.now, exp=done["exp"])
+        with state.locked(self.path):
+            state.save(self.path, pending)
+            with patch.object(state.time, "sleep", side_effect=lambda _: state.save(self.path, done)):
+                code, detail = self.status()
+            self.assertEqual(code, 0)
+            self.assertIn("attesa", detail.lower())
+            self.assertIn(state.CURRENT, detail)
+            state.save(self.path, pending)
+            with patch.object(state.time, "sleep") as pause:
+                self.assertEqual(self.status()[0], 75)
+                self.assertLessEqual(sum(c.args[0] for c in pause.call_args_list), 3)
+            self.assertEqual(self.row(), pending)
+            self.advance(31)
+            self.assertEqual(self.status()[0], 1)
+
+    def test_retry_with_valid_token_and_busy_manifest(self):
+        self.recover()
+        read = Path.read_bytes
+        occupied = True
+        def once(path):
+            nonlocal occupied
+            if occupied:
+                occupied = False
+                raise BlockingIOError
+            return read(path)
+        with patch.object(Path, "read_bytes", once), patch.object(state.time, "sleep") as pause:
+            self.assertEqual(self.status()[0], 0)
+            pause.assert_called_once()
+        self.advance(46)
+        self.call.side_effect = state.Retry("RATE", after=30)
+        self.assertFalse(self.step())
+        with patch.object(state.time, "sleep"):
+            code, output = self.status()
+            self.assertEqual(code, 75)
+            self.assertIn("rallentare", output)
+            self.advance(31)
+            self.assertEqual(self.status()[0], 1)
+
+    def test_read_contention_and_concurrent_fault(self):
+        self.recover()
+        describe = state.describe
+        with patch.object(state, "describe", side_effect=[BlockingIOError(),describe(self.profile,"policy",with_state=True)]), \
+                patch.object(state.time, "sleep") as pause:
+            self.assertEqual(self.status()[0], 0)
+            pause.assert_called_once()
+        mixed = [("one",False,"occupato","BUSY"),("two",False,"rifiutato",state.REFUSED)]
+        with patch.object(state,"summaries",return_value=mixed), patch.object(state.time,"sleep") as pause:
+            code, output = self.status()
+            self.assertEqual(code,1)
+            self.assertIn("rifiutato",output)
+            pause.assert_not_called()
+
+    def test_status_refusal_and_expiry_are_failures(self):
+        self.call.side_effect = state.Retry("DENIED", refused=True)
+        self.step()
+        with patch.object(state.time, "sleep") as pause:
+            self.assertEqual(self.status()[0], 1)
+            state.save(self.path, state.stamp(state.REQUESTING, "IN_FLIGHT", 30, self.now, exp=self.now[0]))
+            self.assertEqual(self.status()[0], 1)
+            pause.assert_not_called()
+
     def test_status_launcher_keeps_both_checks(self):
         from tools.site_profile import recovery
         meta = dict(python="/usr/bin/python3", receipts="/a", incidents="/b", checksum="/usr/bin/sha256sum",
@@ -177,6 +253,25 @@ class Recovery(unittest.TestCase):
         command = recovery.launchers(meta)[recovery.COMMANDS/"ouf-stato"].decode()
         self.assertIn("renewal_state.py /installed/live "+"b"*64, command)
         self.assertIn("platform.pyz status", command)
+        # Execute the generated shell with only the two readers replaced.
+        import shutil
+        import subprocess
+        shell = shutil.which("sh")
+        if not shell:
+            self.skipTest("Richiede una shell POSIX")
+        for renew in (0, 1, 75):
+            for guard in (0, 1, 75):
+                lines = []
+                for line in command.splitlines():
+                    if line.startswith(meta["checksum"]):
+                        continue
+                    if line.startswith(meta["python"]):
+                        name,code = ("guard",guard) if "platform.pyz" in line else ("renew",renew)
+                        line = f"(echo {name} && exit {code}) || " + line.split(" || ")[1]
+                    lines.append(line)
+                run = subprocess.run([shell,"-c","\n".join(lines)],text=True,capture_output=True)
+                self.assertEqual(run.stdout.splitlines(),["renew","guard"])
+                self.assertEqual(run.returncode, 1 if 1 in (renew,guard) else max(renew,guard))
 
     def test_keeper_unit_confined_to_onboarding(self):
         config = renewal.keeper_profile(dict(root="/root/store", spaces={"onboarding.config":{"name":"config"}}))

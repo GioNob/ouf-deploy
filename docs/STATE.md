@@ -2,6 +2,12 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - Task 1335. [Collegamenti, rinnovo CA e lettura dello stato](OUF_COLLEGAMENTI_RINNOVI_1335.md).
+La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e verifica pagine MCP, ambiguità e diniego.
+Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
+In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
+Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
+
 31 dicembre 2026 - Task 1326. [Letture delle banche e scrittori dei moduli](OUF_LETTURE_BANCHE_1326.md).
 Corrette le letture di catalogo, worker, frame, indici, pratica, lotto, testimoni UDP e salute MCP.
 Prove locali con 639 superate e 17 saltate, poi 126 superate e una saltata sulla ripresa.

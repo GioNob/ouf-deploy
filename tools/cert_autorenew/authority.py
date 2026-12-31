@@ -241,7 +241,9 @@ def advance(table, folder, log, config, checkpoint, now, returning=False):
         if "new" in tx and phase not in (model.REPLACE, FINISH, DISCARD, *model.TERMINAL):
             days = max(max(config[k]["days"], tx["completed"].get(k, {}).get("days", 0))
                        for k in leaves)
-            if tx["end"] <= now + days*DAY or future(new, now):
+            # now is the scheduling sample. Issuance can finish after that
+            # sample. Check notBefore at observation, as for the original CA.
+            if tx["end"] <= now + days*DAY or future(new, time.time()):
                 # Commit before retiring the key. A clock correction after
                 # a lost reply must still resume the replacement.
                 flow.move(tx, model.REPLACE)

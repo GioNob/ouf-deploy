@@ -94,6 +94,31 @@ class PathTest(unittest.TestCase):
             else:
                 p.differences({},2,version)
 
+    def test_new_and_ceased_material_identity_at_same_ordinal(self):
+        import prova_generale as lab
+        p = self.pilot()
+        old = p.predecessor = self.pilot()
+        old.sample = lab.reference_target(pilot.Sample(single=True).references(),"b"*32)
+        old.receipt = ("source","bundle","lot",1,"hash",25)
+        p.sample = old.sample.successor()
+        h = p.sample.digest
+        lookup = dict(practiceRef=p.practice[1],revision=2,comparisonHash=h,comparisonRef=str(pilot.uuid4()),
+                      version=1,state="READY",expiresAt="2099-01-01T00:00:00Z",retryAt=None,renewable=False,code=None)
+        items = [dict(action="RECOGNIZED",ordinal=i,previousOrdinal=i,previousSequenceNo=1,uncertain=False)
+                 for i in range(24) if i!=1]
+        items += [dict(action="CEASED",ordinal=None,previousOrdinal=i,previousSequenceNo=1,uncertain=False)
+                  for i in (1,24)]
+        new = dict(action="NEW",ordinal=1,previousOrdinal=None,previousSequenceNo=None,uncertain=False)
+        page = dict(revision=2,comparisonHash=h,offset=0,items=items,nextOffset=25)
+        version = dict(uncertain=0,counts=dict(recognized=23,represented=24,ceased=2,kept=0,new=1,returned=0))
+        for last in (new,dict(new,ordinal=2),dict(new,previousSequenceNo=1),items[0]):
+            p.post = Mock(side_effect=[lookup,page,dict(page,offset=25,nextOffset=None,items=[last])])
+            if last == new:
+                p.differences({},2,version)
+            else:
+                with self.assertRaises(ValueError):
+                    p.differences({},2,version)
+
     def test_rule_uses_bound_preview_only(self):
         from pathlib import Path
         from copy import deepcopy

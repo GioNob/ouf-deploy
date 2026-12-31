@@ -43,6 +43,8 @@ PLAN = dict(fields={KEY:dict(target=dict(node="record", role="LOCAL_KEY", direct
             grain="Un indirizzo sintetico per riga", key=[KEY],
             reason="Codice locale assegnato dalla fonte. Le collisioni devono restare fuori.")
 LIMIT = 1800
+REFERENCE_LIMIT = 20
+SEPARATOR = "|"
 TERM_PLAN = "ouf.csv.term-plan.v1"
 INTEGER = "http://www.w3.org/2001/XMLSchema#integer"
 QUANTITY, DURATION, ENUM = NEW = ("ampiezza_lunaria", "durata_lunaria", "fascia_lunaria")
@@ -132,13 +134,24 @@ class Sample:
             self.held = 2
         self.freeze()
 
+    def references(self):
+        # One multivalued citation exercises a real page boundary. Keep
+        # the source key, the public row and its date independently visible.
+        values = [digest((self.name+str(i)).encode())[7:21] for i in range(REFERENCE_LIMIT+1)]
+        self.rows[2][self.header.index(LABEL)] = SEPARATOR.join(values)
+        self.freeze()
+        return self
+
     def successor(self):
         # Omit the missing key as well. Otherwise a disappeared row could be
         # retained as uncertain. Keep a distinct, recognized row for exclusion.
         result = Sample(single=True, tag=self.name[6:])
         result.header = [*self.header[:-1], "nota_interna"]
         result.rows = [row.copy() for row in self.accepted[:-1]]
-        result.rows[1][1] += "bis"
+        result.rows[1][result.header.index(LABEL)] += "bis"
+        if hasattr(self, "identity"):
+            result.identity = self.identity
+            result.public_fields = self.public_fields
         result.held = 0
         result.freeze()
         result.hidden.append(result.header[-1])
@@ -165,7 +178,7 @@ class Sample:
 
     def private(self, data):
         if not hasattr(self,"finder"):
-            self.finder = Finder({str(i):row[4] for i,row in enumerate(self.rows)})
+            self.finder = Finder({str(i):row[self.header.index(PRIVATE)] for i,row in enumerate(self.rows)})
         require(not self.finder.find(data), "Valore riservato. Verificare i permessi della colonna")
 
     def clean(self, text):
@@ -908,13 +921,21 @@ class Pilot:
                 and state["state"] == "READY" and uuid(state["comparisonRef"]) and fresh(state["expiresAt"]),
                 "CSV_REF")
         pin = hash_ref(state["comparisonHash"])
-        n = len(self.sample.accepted)
-        counts = dict(represented=n,recognized=n,returned=0,new=0,kept=0,ceased=1)
+        # Derive the entire expected transition from the two input keys.
+        # A changes a property. B changes a material key, so one identity
+        # ceases and another appears, even at the same row number.
+        before = {row[0]:i for i,row in enumerate(self.predecessor.sample.accepted)}
+        after = {row[0]:i for i,row in enumerate(self.sample.accepted)}
+        require(len(before) == len(self.predecessor.sample.accepted) and len(after) == len(self.sample.accepted),
+                "CSV_KEY_NOT_UNIQUE")
+        counts = dict(represented=len(after),recognized=len(before.keys() & after.keys()),
+                      returned=0,new=len(after.keys()-before.keys()),kept=0,ceased=len(before.keys()-after.keys()))
         require(type(version["uncertain"]) is int and version["uncertain"] == 0 and
                 all(type(version["counts"][k]) is int and version["counts"][k] == v for k,v in counts.items()),
                 "CSV_REF")
-        # No group is inferred from its position in the response.
-        remaining = set(range(n+1))
+        remaining = {("RECOGNIZED" if key in after else "CEASED", old, after.get(key))
+                     for key,old in before.items()}
+        remaining.update(("NEW",None,after[key]) for key in after.keys()-before.keys())
         offset = 0
         while remaining:
             request = dict(revision=revision,comparisonHash=pin,offset=offset,limit=25)
@@ -925,16 +946,13 @@ class Pilot:
                     and 1 <= len(page["items"]) <= 25, "CSV_DRIFT")
             for item in page["items"]:
                 fields(item,"action ordinal previousOrdinal previousSequenceNo uncertain")
-                old = item["previousOrdinal"]
-                require(type(old) is int and old in remaining and item["uncertain"] is False
-                        and positive(item["previousSequenceNo"])
-                        and item["previousSequenceNo"] == self.predecessor.receipt[3], "CSV_DRIFT")
-                remaining.remove(old)
-                if old == n:
-                    require(item["action"] == "CEASED" and item["ordinal"] is None, "CSV_REF")
-                else:
-                    require(item["action"] == "RECOGNIZED" and type(item["ordinal"]) is int
-                            and item["ordinal"] == old, "CSV_REF")
+                old, current = item["previousOrdinal"], item["ordinal"]
+                change = item["action"], old, current
+                seq = item["previousSequenceNo"]
+                require(item["uncertain"] is False and all(n is None or type(n) is int for n in (old,current))
+                        and (seq is None if old is None else positive(seq) and seq == self.predecessor.receipt[3])
+                        and change in remaining, "CSV_DRIFT")
+                remaining.remove(change)
             offset += len(page["items"])
             require((positive(page["nextOffset"]) and page["nextOffset"] == offset) if remaining
                     else page["nextOffset"] is None, "CSV_REF")
@@ -1888,10 +1906,44 @@ def application_receipt(batch, practice, lot):
                 lotId=lot[2], sequenceNo=lot[3], visibleHash=lot[4])
 
 
+def replace_list(root, site, pilot, phase, refresh, lab, *, target=False):
+    from prova_sentinelle import observe_versions
+    first = pilot.receipt
+    sample = pilot.sample.successor()
+    update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
+    update.predecessor = pilot
+    if lab:
+        update.exercise_references = not target and pilot.exercise_references
+        update.references = lab
+        observe_versions(update)
+    update.resume(root, "aggiornamento-destinazione" if target else "aggiornamento")
+    if not update.finished:
+        with phase(18) as update.waits:
+            update.discover()
+            if not update.receipt:
+                update.follow()
+            require(pilot.selection and update.selection and update.renamed, "CSV_RENAME")
+            receipts(update)
+            if not target:
+                update.protected()
+                if first_features.enabled("csvPublicLinks"):
+                    update.publish()
+                    update.public()
+            update.follow(reopen=True)
+            require(update.asset != pilot.asset and update.receipt[0] == first[0]
+                    and all(update.receipt[i] != first[i] for i in (1, 2, 4))
+                    and update.receipt[3] == first[3]+1, "Ricevuta aggiornamento discordante")
+            update.finished = True
+            update.remember()
+    return update
+
+
 def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
     pilot = Pilot(root, site, refresh,deadline=time.monotonic()+2280 if lab else None)
+    if lab and first_features.enabled("references"):
+        pilot.sample.references()
     pilot.resume(root,"base")
     if lab:
         pilot.exercise_references = first_features.enabled("references")
@@ -1916,33 +1968,12 @@ def run(root, site, refresh, phase, *, lab=None):
     proof = application_receipt(pilot.batch, pilot.practice[1], first)
     if not first_features.enabled("csvVersion"):
         return first, proof
-    sample = pilot.sample.successor()
-    update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
-    update.predecessor = pilot
-    if lab:
-        update.exercise_references = pilot.exercise_references
-        update.references = lab
-        observe_versions(update)
-    update.resume(root, "aggiornamento")
-    if not update.finished:
-        with phase(18) as update.waits:
-            update.discover()
-            if not update.receipt:
-                update.follow()
-            require(pilot.selection and update.selection and update.renamed, "CSV_RENAME")
-            receipts(update)
-            update.protected()
-            if first_features.enabled("csvPublicLinks"):
-                update.publish()
-                update.public()
-            update.follow(reopen=True)
-            require(update.asset != pilot.asset and update.receipt[0] == first[0]
-                    and all(update.receipt[i] != first[i] for i in (1, 2, 4)), "Ricevuta aggiornamento discordante")
-            update.finished = True
-            update.remember()
+    if lab and pilot.exercise_references:
+        update = lab.recompose(root, site, pilot, phase)
+    else:
+        update = replace_list(root, site, pilot, phase, refresh, lab)
     if lab:
         if pilot.exercise_references:
-            lab.recompose(root,site,pilot,update)
             version_logs(lab,pilot,pilot.target.private_markers,since)
         version_logs(lab,pilot,private,since)
         checked = set(pilot.observed) & {"nuovo","locale","pubblicazione","indirizzo",
@@ -1951,7 +1982,8 @@ def run(root, site, refresh, phase, *, lab=None):
                                              "escluso","ritirato","riapertura","riuso_regola"})
         if pilot.exercise_references:
             checked.update(set(pilot.observed) & {"catalogo_relazioni","saturazione","ripresa_graduale","senza_regole","consegna","andata","ritorno","rottura",
-                                                  "ricomposizione","matrice","diniego_dubbio","dubbio","revoche","attesa_chiavi"})
+                                                  "ricomposizione","matrice","diniego_dubbio","dubbio","revoche","attesa_chiavi",
+                                                  "dubbio_sospeso","ambiguita","pagine","attiva","seconda_sorgente","seconda_destinazione"})
             if "senza_regole" in pilot.target.observed:
                 checked.add("senza_regole")
         if "indirizzo" in update.observed and update.exclusion:
