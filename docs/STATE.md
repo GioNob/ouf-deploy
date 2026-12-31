@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - [Task 1357, doppia fiducia TLS](OUF_DOPPIA_FIDUCIA_1357.md).
+Con Onboarding attivo il gestore ignorava i tempi scritti accanto alla tabella dalla prova generale.
+Il laboratorio applica i tempi dopo la lettura del profilo iniziale, verifica il giornale e si ferma dopo 60 osservazioni invariate.
+129 prove offline superate e una saltata per permessi Linux. Resta il caso TLS su GitHub. Nessuna modifica al gestore installato.
+
 31 dicembre 2026 - [Task 1329, orologio M8 e banco QEMU](OUF_OROLOGIO_M8_1329.md).
 A5 limita timesyncd attivo a 512 s e conserva l’attesa per sincronizzazione. Il banco sintetico usa una fonte SNTP legata all’host.
 332 prove locali superate e una saltata per permessi POSIX. Da verificare sul server e su VM nuova in Actions e WSL.

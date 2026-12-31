@@ -57,6 +57,7 @@ jobs:
           - >-
             test_authority
             test_certificati
+            test_tls_rehearsal
             test_detach_guard
             test_gateway_opening
             test_issuer_public_key

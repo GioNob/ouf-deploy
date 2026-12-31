@@ -299,21 +299,7 @@ def install_tls(root, draft):
     producers = foundation.token_units(files)
     units = set(tls_units(files, json.loads(tls)["rows"])) | producers
     put(root/"new/tls.json", tls)
-    put(root/"clock.py", b"""import runpy, sys
-from pathlib import Path
-lab = Path(__file__).parent
-sys.argv.pop(0)
-program = Path(sys.argv[0])
-if (lab/"overlap-observed.json").exists():
-    if program.name == "manager.py":
-        sys.path.insert(0, str(program.parents[2]))
-        from tools.cert_autorenew import common
-    else:
-        sys.path.insert(0, str(program.parent if program.name == "r3.py" else program.parent.parent/"cert_autorenew"))
-        import common
-    common.overlap_time = lambda now: now + 92*86400
-runpy.run_path(str(program), run_name="__main__")
-""")
+    put(root/"clock.py", (HERE/"prova_orologio_tls.py").read_bytes())
     put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
     lib = Path("/usr/libexec/ouf")
     lib.mkdir(exist_ok=True)
@@ -336,6 +322,7 @@ runpy.run_path(str(program), run_name="__main__")
             # systemd starts outside the rehearsal's mount namespace.
             data += b"BindReadOnlyPaths="+os.fsencode(root/"hosts")+b":/etc/hosts\n"
         elif name == "ouf-certificati.timer":
+            require(data.count(b"OnBootSec=1min") == 1, "Avvio timer TLS")
             data = data.replace(b"OnBootSec=1min", b"OnActiveSec=1s\nOnUnitInactiveSec=15s")
         elif name in ("ouf-certificati.service", "ouf-certificati-storage.service", "ouf-r3-cert-renewal.service"):
             # Only the disposable lab substitutes a clock. Keep the generated entry points.
@@ -346,19 +333,33 @@ runpy.run_path(str(program), run_name="__main__")
     run("systemctl", "daemon-reload")
 
 
-def transaction(root, role):
+def tls_journal(root):
     path = Path("/var/lib")/("ouf-"+root.name+"-tls")/"giornale.json"
-    return json.loads(path.read_bytes())["items"].get(role, {}) if path.exists() else {}
+    return json.loads(path.read_bytes()) if path.exists() else {"items": {}}
+
+
+def transaction(root, role):
+    return tls_journal(root)["items"].get(role, {})
+
+
+def tls_code(value):
+    from tools.cert_autorenew import flow
+    from tools.site_profile.expiry import IMPACT
+    parts = str(value).split(".")
+    if (len(parts) == 3 and set(parts[:2]) <= {*IMPACT, "root"}
+            and parts[2] in flow.TRANSIENT | flow.PERMANENT):
+        return value
+    if value in ("Attesa sincronizzazione orologio", "MissingAck", "NegativeAck", "TimeoutError",
+                 "ValueError", "OSError", "CalledProcessError", "TimeoutExpired", "PermissionError",
+                 "FileNotFoundError", "Held", "BlockingIOError"):
+        return value
+    return "non riconosciuto" if value else "assente"
 
 
 def tls_reason(tx):
-    from tools.cert_autorenew import flow
-    roles = {*MODULES, *READERS, "control", "gateway", "m8", "postgres", "authorization", "public", "iam", "ca", "root"}
     for detail in [*tx.get("waiting", {}).values(), tx]:
-        parts = str(detail.get("reason", "")).split(".")
-        if (len(parts) == 3 and set(parts[:2]) <= roles
-                and parts[2] in flow.TRANSIENT | flow.PERMANENT):
-            reason("TLS " + ("bloccato " if detail.get("blocked") else "riprovo ") + ".".join(parts))
+        if detail.get("reason"):
+            reason("TLS " + ("bloccato " if detail.get("blocked") else "riprovo ") + tls_code(detail["reason"]))
     if tx.get("blocked"):
         raise ValueError("TLS_BLOCKED")
 
@@ -442,6 +443,53 @@ def rotate(root):
     print("TLS ritorno verificato", flush=True)
 
 
+TLS_STALL = 60
+
+
+def authority_progress(name, tx):
+    from tools.cert_autorenew import manager, model
+    from tools.site_profile.expiry import IMPACT
+    phases = (*model.CA, *model.ROLLBACK, model.REPLACE, manager.OK, manager.DONE, manager.WAIT)
+    def field(key, allowed):
+        value = tx.get(key)
+        return value if value in allowed else "assente" if value is None else "non riconosciuto"
+    phase = field("phase", phases)
+    ca_phase = field("caPhase", phases)
+    result = field("result", ("OK", "RINNOVATO", "RITORNO"))
+    print("TLS fase", name, phase, "caPhase", ca_phase, "esito", result, flush=True)
+    if tx.get("resume"):
+        print("Motivo TLS", name, "ripresa", field("resume", phases), flush=True)
+    if name != "ca" and phase == manager.DONE and ca_phase == "assente":
+        print("Motivo TLS", name, "ricevuta senza cambio di autorità", flush=True)
+    if name == "ca" and phase == manager.OK:
+        print("Motivo TLS ca", "rinnovo in attesa" if tx.get("due") else "rinnovo non dovuto", flush=True)
+    waiting = {}
+    for role, detail in sorted(tx.get("waiting", {}).items()):
+        label = role if role in IMPACT or role == "root" else "sconosciuto"
+        waiting[label] = tls_code(detail.get("reason"))
+        print("Motivo TLS", name, label, waiting[label], flush=True)
+    code = tls_code(tx.get("reason"))
+    if tx.get("reason"):
+        print("Motivo TLS", name, code, flush=True)
+    return dict(phase=phase, caPhase=ca_phase, result=result, reason=code, waiting=waiting,
+                resume=field("resume", phases), passed=sorted(k for k in tx.get("passed", []) if k in IMPACT or k == "root"),
+                completed=len(tx.get("completed", {})), due=bool(tx.get("due")))
+
+
+def authority_wait(root, progress, message):
+    # Each poll is a separate process. Ignore attempts, timestamps and retry counters.
+    from tools.cert_autorenew import adapters
+    path = root/"authority-wait.json"
+    last = load(path) if path.exists() else {}
+    count = last["count"]+1 if last.get("progress") == progress else 1
+    adapters.save(path, dict(progress=progress, count=count))
+    if count >= TLS_STALL:
+        stop = f"TLS fermo per {count} tentativi. {message}"
+        reason(stop)
+        raise ValueError(stop)
+    raise TimeoutError(message)
+
+
 def rotate_authority(root):
     """Only timer invocations of controlla may start, advance or finish these transactions."""
     from tools.cert_autorenew import adapters, authority, identity, manager, runtime
@@ -450,7 +498,8 @@ def rotate_authority(root):
     require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
     timer = "ouf-certificati.timer"
     owners = delegates(rows)
-    require(set(owners) in ({"storage"}, {"storage", "r3-provider"}), "Delegati TLS inattesi")
+    require(owners in ({"storage":"storage-ca"}, {"storage":"storage-ca", "r3-provider":"r3-ca"}),
+            "Delegati TLS inattesi")
     paths = {k: Path(rows[v]["files"][0]["path"]) for k,v in owners.items()}
     baseline, observed = root/"authority-start.json", root/"overlap-observed.json"
     if not baseline.exists():
@@ -465,28 +514,37 @@ def rotate_authority(root):
                   rows={k:dict(days=3650, advance=3500, overlapDays=91) for k in ("ca", *owners.values())})
     manager.settings.resolve(rows, config)
     put(root/"new/certificate-settings.json", json.dumps(config).encode())
-    services.start_timer(timer)
     before = load(baseline)
-    tx = transaction(root, "ca")
-    tls_reason(tx)
-    delegated = {k:transaction(root, k) for k in owners}
+    # One snapshot for all owners, even if systemd refuses the next start.
+    journal = tls_journal(root)
+    items = journal["items"]
+    tx = items.get("ca", {})
+    delegated = {k:items.get(k, {}) for k in owners}
+    states = {"ca": tx, **{owners[k]:v for k,v in delegated.items()}}
+    progress = {name:authority_progress(name, row) for name, row in states.items()}
+    if any(row.get("blocked") for row in states.values()):
+        raise ValueError("TLS_BLOCKED")
+    services.start_timer(timer)
+    source = "Onboarding" if inv.get("certificateSettings") else "locale"
+    applied = journal.get("settings") == config
+    progress.update(applied=applied, observed=observed.exists(), downloading=journal.get("download") == manager.WAIT)
+    if not applied:
+        status = "download in attesa" if progress["downloading"] else "tempi di prova non acquisiti"
+        print("Motivo TLS", source, status, flush=True)
+        authority_wait(root, progress, source + " " + status)
     def complete(phase):
         return all(t.get("phase") == manager.DONE and t.get("caPhase") == phase and
                    t.get("force") is False and t.get("renewCA") is False for t in delegated.values())
-    for name, row in dict(ca=tx, **{owners[k]:v for k,v in delegated.items()}).items():
-        value = row.get("caPhase") or row.get("phase") or "attesa"
-        if re.fullmatch("[a-z0-9-]+ [a-z-]+", name+" "+str(value)):
-            print("TLS fase", name, value, flush=True)
     if not observed.exists():
         if tx.get("phase") != authority.HOLD or not complete("overlap"):
-            raise TimeoutError("Attesa della doppia fiducia")
+            authority_wait(root, progress, "Attesa della doppia fiducia")
         require(tx["until"] > tx["latest"] and tx["old"] == inv["caSha256"], "Sovrapposizione TLS")
         after = {k:d213.sha(path.read_bytes()) for k,path in paths.items()}
         require(all(after[k] != before[k] for k in owners), "Autorità delegata invariata")
         adapters.save(observed, after)
         raise TimeoutError("Attesa del prossimo ciclo")
     if tx.get("phase") != manager.DONE or not complete("finished"):
-        raise TimeoutError("Attesa del ritiro")
+        authority_wait(root, progress, "Attesa del ritiro")
     require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == inv["caSha256"]
             and d213.sha((root/"new/ca.pem").read_bytes()) == tx["new"], "Autorità non sostituita")
     inv["caSha256"] = tx["new"]

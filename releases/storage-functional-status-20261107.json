@@ -5,6 +5,16 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "tlsRehearsal1357": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_DOPPIA_FIDUCIA_1357.md",
+    "scope": "OFFLINE",
+    "passed": 129,
+    "skipped": 1,
+    "stallObservations": 60,
+    "installedManagerChanged": false,
+    "githubTlsVerified": false
+  },
   "installerClock1329": {
     "dateLocal": "2026-12-31",
     "document": "docs/OUF_OROLOGIO_M8_1329.md",

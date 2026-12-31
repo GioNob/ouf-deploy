@@ -1951,3 +1951,8 @@ La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e
 Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
 In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
 Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
+
+31 dicembre 2026 - [Task 1357, doppia fiducia TLS](OUF_DOPPIA_FIDUCIA_1357.md).
+Con Onboarding attivo il gestore ignorava i tempi scritti accanto alla tabella dalla prova generale.
+Il laboratorio applica i tempi dopo la lettura del profilo iniziale, verifica il giornale e si ferma dopo 60 osservazioni invariate.
+129 prove offline superate e una saltata per permessi Linux. Resta il caso TLS su GitHub. Nessuna modifica al gestore installato.
