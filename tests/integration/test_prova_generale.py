@@ -1089,6 +1089,17 @@ class Rehearsal(unittest.TestCase):
         self.assertIsNone(ci.safe_logs(line, "gateway")["startupFailure"])
         self.assertIsNone(ci.safe_logs(line.replace("failed", "failed PRIVATE"), "mcp")["startupFailure"])
 
+    def test_every_catalogue_wait_has_a_published_name(self):
+        # A rehearsal that says only "still waiting" costs an hour for each guess.
+        import ast
+        from scripts.a5.diagnostics import MESSAGES
+        tree = ast.parse((lab.REPO/"tools/site_profile/ontopia_check.py").read_text(encoding="utf-8"))
+        waits = {call.args[-1].value for call in ast.walk(tree) if isinstance(call, ast.Call)
+                 and isinstance(call.func, ast.Name) and call.func.id in ("wait_for", "PendingRelease", "TimeoutError")
+                 and call.args and isinstance(call.args[-1], ast.Constant)}
+        self.assertIn("ACK Onboarding", waits)
+        self.assertEqual(waits-MESSAGES, set())
+
     def test_truststore_diagnostic_never_exports_options(self):
         import prova_ci as ci
         prefix = "NOTE: Picked up JDK_JAVA_OPTIONS: "
@@ -1104,6 +1115,14 @@ class Rehearsal(unittest.TestCase):
         logs = ci.safe_logs(raw)
         self.assertEqual(logs["refusals"], dict(ROLE_LIMIT=1, OTHER=1, PASSWORD=1))
         self.assertEqual(logs["checks"], ["DATABASE WAITING PSQLException", "IAM READY"])
+        self.assertNotIn("PRIVATE", json.dumps(logs))
+        raw = ("WARN row-model notification waiting event=PRIVATE cause=HTTP_503 attempts=5 next=PRIVATE\n"
+               "WARN OntoPiA publication not ready cause=ONTOPIA_PIN_CHANGED next=PRIVATE\n"
+               "WARN OntoPiA publication not ready cause=PRIVATE.host.example next=PRIVATE\n"
+               "WARN row-model catalog not ready cause=private next=PRIVATE")
+        logs = ci.safe_logs(raw, "semantic")
+        self.assertEqual(logs["retries"], {"row-model notification waiting HTTP_503":1,
+                                           "OntoPiA publication not ready ONTOPIA_PIN_CHANGED":1})
         self.assertNotIn("PRIVATE", json.dumps(logs))
         storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
         self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])

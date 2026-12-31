@@ -81,6 +81,9 @@ REFUSALS = (("too many connections for role", "ROLE_LIMIT"), ("remaining connect
             ("terminating connection due to administrator", "ADMIN_STOP"), ("terminating connection due to", "TIMEOUT"),
             ("is starting up", "STARTING"), ("is shutting down", "STOPPING"), ("does not exist", "MISSING"))
 CHECK = re.compile(r"STARTUP_CHECK name=([A-Z]{1,20}) state=(WAITING|READY|INVALID)(?: cause=([A-Za-z]{1,60}))?")
+# Semantic's three background retries. Only these fixed sentences, only a code-shaped cause.
+RETRIES = re.compile(r"(row-model catalog not ready|OntoPiA publication not ready|row-model notification (?:waiting|HELD))"
+                     r"(?: event=\S{1,256})? cause=([A-Z][A-Z0-9_]{2,60})(?![A-Za-z0-9_.])")
 
 
 def refusals(lines):
@@ -155,7 +158,8 @@ def safe_logs(lines, role=None):
     return dict(counts=dict(Counter(EVENT.findall(lines))), events=events[-40:], labTruststore=trust,
                 causes=sorted(causes)[:20], beans=sorted(beans)[:20], startupFailure=failure,
                 functions=sorted(set(FUNCTION.findall(lines))), refusals=refusals(lines),
-                checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:])
+                checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:],
+                retries=dict(Counter(" ".join(row) for row in RETRIES.findall(lines))))
 
 
 def container_logs(cid, *, since=None):
