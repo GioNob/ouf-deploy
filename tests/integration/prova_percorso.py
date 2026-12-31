@@ -372,6 +372,11 @@ def reopened_draft(name, nxt, step):
             and step["tool"] == READ and args.get("view") == "TABLE_DRAFT" and set(args) == {"analysisId", "view"})
 
 
+def same_handoff(name, body, human, answered):
+    return (name == WAIT and body.get("code") == "ADMISSION_WINDOW_BUDGET_EXHAUSTED"
+            and answered is not None and human["reviewUrl"] == answered)
+
+
 def same_unit(card, chat):
     """The chatbot gets its own schema fingerprint. The card keeps the private one."""
     names = {"profileId", "profileVersion", "unitRef", "schemaHash"}
@@ -1141,7 +1146,8 @@ class Pilot:
         proof = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
         if first:
             selections(card, self.saved, self.sample.header, self.sample.public_fields)
-            note = dict(section="FIELD", target=self.sample.header[-1], comment=NOTE)
+            # The person shares this note with the assistant. A plain comment would stay private.
+            note = dict(section="FIELD", target=self.sample.header[-1], agentNote=NOTE)
             self.meaning.update(decision=proof,revision=card["progress"]["revision"])
             self.remember()
             result = self.post(REVIEW+"api/"+ref+"/changes", view, dict(proof, reviewFeedback=[note]))
@@ -1388,9 +1394,15 @@ class Pilot:
             if humans:
                 require(len(humans) == 1 and not reopen and step["tool"] in (WAIT,READ,UPLOAD+".status",
                         "source.onboarding.read"), "Continuazione THS")
+                if same_handoff(name,body,humans[0],getattr(self,"answered",None)):
+                    # The minute is spent, so MCP repeats the link without reading the decision.
+                    self.remember()
+                    self.pause(20)
+                    continue
                 self.handoff = humans[0]
                 self.remember()
                 self.human(self.handoff)
+                self.answered = humans[0]["reviewUrl"]
                 self.handoff = None
             if not reopen:
                 self.remember()

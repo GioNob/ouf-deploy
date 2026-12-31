@@ -924,6 +924,13 @@ class PathTest(unittest.TestCase):
         self.assertTrue(pilot.feedback(dict(data=dict(status="CHANGES_REQUESTED", items=[entry]))))
         self.assertTrue(pilot.feedback(dict(reviewFeedback=[entry])))
 
+    def test_a_spent_minute_does_not_reopen_the_card(self):
+        body, human = dict(code="ADMISSION_WINDOW_BUDGET_EXHAUSTED"), dict(reviewUrl="https://a/1")
+        self.assertTrue(pilot.same_handoff(pilot.WAIT,body,human,"https://a/1"))
+        for case in ((pilot.READ,body,human,"https://a/1"),(pilot.WAIT,{},human,"https://a/1"),
+                     (pilot.WAIT,body,human,"https://a/2"),(pilot.WAIT,body,human,None)):
+            self.assertFalse(pilot.same_handoff(*case))
+
     def test_a_moved_draft_is_read_again(self):
         step = dict(action="CALL_TOOL",reasonCode="ANALYSIS_CURSOR_EXPIRED",tool=pilot.READ,
                     arguments=dict(analysisId="a",view="TABLE_DRAFT"))
@@ -1229,7 +1236,7 @@ class PathTest(unittest.TestCase):
         p.review(refs[0])
         sent = p.post.call_args.args[2]["reviewFeedback"][0]
         self.assertFalse(p.approved)
-        p.noted = pilot.feedback(dict(data=dict(status="CHANGES_REQUESTED",items=[dict(sent,note=sent["comment"])])))
+        p.noted = pilot.feedback(dict(data=dict(status="CHANGES_REQUESTED",items=[dict(sent,note=sent["agentNote"])])))
         p.review(refs[1])
         self.assertTrue(p.approved)
         self.assertEqual(p.post.call_args.args[0],pilot.REVIEW+"api/"+refs[2]+"/confirm")

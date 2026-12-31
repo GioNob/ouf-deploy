@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 import prova_ci
 import prova_percorso as path
-from tools.collaudo.sentinelle import Audit, Finder, Fixture, STAGES
+from tools.collaudo.sentinelle import ALL, NAMES, Audit, Finder, Fixture, STAGES
 from tools.row_model_profiles import load, require
 
 
@@ -59,12 +59,41 @@ def version_logs(lab, pilot, private, since):
         require(not result.returncode and not private.find(result.stdout), "Log riservato")
 
 
-def table_query(finder):
+# Column names are part of the schema, so the owner and the chatbot agent keep them.
+# Values live only in the columns below. Each one names the kinds it may hold, and
+# everything else in the same table is still searched as usual.
+NAMED = {"onboarding": NAMES, "mcp": {"intestazione"}}
+PRIVATE = {
+    "onboarding": {
+        # Distinct cells that Semantic compares with the official lists (V87).
+        ("ouf_onboarding.codelist_profile_values","distinct_cell_values"): ALL,
+        ("ouf_onboarding.codelist_profile_values","redacted_sample"): ALL,
+        ("ouf_onboarding.codelist_profile_values","unit_samples"): ALL,
+        ("ouf_onboarding.excel_table","original"): ALL, # The uploaded workbook (D-223).
+        ("ouf_onboarding.csv_comparison_group","body"): {"chiave"}, # Rows added, changed or gone.
+    },
+    "udp": { # The key is the identity of the object across versions (V82).
+        ("ouf_udp.csv_batch","body"): {"chiave"},
+        ("ouf_udp.csv_input","canonical"): {"chiave"},
+        ("ouf_udp.csv_slot","canonical"): {"chiave"},
+        ("ouf_udp.csv_identity","canonical"): {"chiave"},
+    },
+}
+
+
+def table_query(finder, module=None):
     """Scan non-system tables in a read-only snapshot, without exporting any row.
 
     The VALUES clause is hex-encoded to keep the actual probes out of SQL logs.
     No schema-wide exemption for the original or for the restricted archive.
     """
+    private = PRIVATE.get(module,{})
+    named = NAMED.get(module,set())
+    names = [n for table, column in private for n in (*table.split("."), column)]
+    require(all(re.fullmatch("[a-z_]+", n) for n in names), "Colonne riservate")
+    def kinds(allowed):
+        return "'{"+",".join(sorted(allowed))+"}'"
+    parts = "".join(f",('{t}','{c}',{kinds(allowed | named)})" for (t, c), allowed in private.items())
     forms = finder.plain | finder.encoded
     require(all(re.fullmatch("[a-z]+", k) for k in forms.values()), "Categorie")
     # Normalize ASCII escapes only when they occur. row_to_json doubles backslashes.
@@ -80,18 +109,28 @@ def table_query(finder):
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path = pg_catalog;
 SET LOCAL statement_timeout = '9s';
-SELECT count(*) AS inventory,
- string_agg(format('SELECT lower(row_to_json(t)::text) AS txt FROM ONLY %I.%I t',
-                   n.nspname,c.relname), ' UNION ALL ') AS sources
-FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-WHERE c.relkind IN ('r','m') AND n.nspname !~ '^(pg_|information_schema$)'
+WITH private(tab,col,ok) AS (VALUES (NULL::text,NULL::text,NULL::text){parts}),
+tables AS (
+ SELECT n.nspname, c.relname, n.nspname||'.'||c.relname AS tab
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE c.relkind IN ('r','m') AND n.nspname !~ '^(pg_|information_schema$)')
+SELECT (SELECT count(*) FROM tables) AS inventory, string_agg(part, ' UNION ALL ') AS sources
+FROM (
+ SELECT CASE WHEN EXISTS (SELECT 1 FROM private p WHERE p.tab=t.tab)
+  THEN format('SELECT lower((to_jsonb(t)-%L::text[])::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t',
+              (SELECT array_agg(p.col) FROM private p WHERE p.tab=t.tab), {kinds(named)}, nspname, relname)
+  ELSE format('SELECT lower(row_to_json(t)::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t',
+              {kinds(named)}, nspname, relname) END AS part FROM tables t
+ UNION ALL
+ SELECT format('SELECT lower(to_json(t.%I)::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t', p.col, p.ok, nspname, relname)
+ FROM tables t JOIN private p ON p.tab=t.tab) AS statements
 \gset
 SELECT :inventory;
 WITH normalized AS MATERIALIZED (
- SELECT CASE WHEN txt ~ '%[0-9a-f]{{2}}|\\(u00|x)[0-9a-f]{{2}}' THEN {decode} ELSE txt END AS body
+ SELECT ok, CASE WHEN txt ~ '%[0-9a-f]{{2}}|\\(u00|x)[0-9a-f]{{2}}' THEN {decode} ELSE txt END AS body
  FROM (:sources) AS src)
 SELECT DISTINCT kind FROM normalized CROSS JOIN (VALUES {values}) AS probes(kind,needle)
- WHERE strpos(body,needle)>0;
+ WHERE strpos(body,needle)>0 AND kind <> ALL(ok);
 SELECT 'END';
 ROLLBACK;
 """
@@ -358,7 +397,7 @@ class Pilot(path.Pilot):
                     require(db == self.batch["receipts"][module]["database"] == "new_"+module, "Generazione")
                 # Only typed matches and inventory counts cross the PG boundary.
                 output = self.lab.run(*self.lab.instance.local(peer, cid), "-d", db,
-                                      data=table_query(self.audit.finder).encode(), timeout=12)
+                                      data=table_query(self.audit.finder, module).encode(), timeout=12)
                 lines = output.splitlines()
                 require(lines and int(lines[0]) > 0 and lines[-1] == "END", "Inventario PG")
                 for kind in set(lines[1:-1]):

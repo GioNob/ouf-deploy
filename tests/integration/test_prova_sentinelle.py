@@ -446,6 +446,20 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(get.call_count, 2)
         self.assertEqual({r[-1] for r in p.audit.issues}, {"FUGA","NON VERIFICABILE"})
 
+    def test_private_columns_are_named_one_by_one(self):
+        finder = self.pilot().audit.finder
+        plain = check.table_query(finder,"semantic")
+        self.assertNotIn("codelist_profile_values", plain)
+        self.assertIn("'{}'", plain)
+        udp = check.table_query(finder,"udp")
+        self.assertIn("('ouf_udp.csv_slot','canonical','{chiave}')", udp)
+        self.assertNotIn("excel_table", udp)
+        onboarding = check.table_query(finder,"onboarding")
+        self.assertIn("('ouf_onboarding.csv_comparison_group','body','{chiave,file,foglio,intestazione}')", onboarding)
+        # The key of a person is never expected in the tables of the agent.
+        self.assertEqual(check.NAMED["mcp"], {"intestazione"})
+        self.assertNotIn("mcp", check.PRIVATE)
+
     def test_no_values_in_sql_or_diagnostic(self):
         p = self.pilot()
         query = check.table_query(p.audit.finder)
