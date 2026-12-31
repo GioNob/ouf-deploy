@@ -269,6 +269,17 @@ PROBES = {
         "LOT_REFERENCE": """select 'LOT_REFERENCE',issue_opened from ouf_udp.lot_reference_install where issue_opened is not null""",
     },
     "mcp": {
+        # MCP operational_awareness.go. An absent LiveIncidents (older checkpoint)
+        # yields no rows. The owner has already opened these incidents.
+        "CSV_DISCOVERY_WAIT": MCP_PLANS + """
+ select 'CSV_DISCOVERY_WAIT',(incident->>'Since')::timestamptz
+ from plans p join ouf_mcp.analysis_table_draft d using(analysis_id)
+ cross join lateral (select checkpoint from ouf_mcp.csv_row_revision
+   where analysis_id=d.analysis_id order by revision desc limit 1) r
+ cross join lateral jsonb_each(d.row_class#>'{pipeline,LiveIncidents}') live(dependency,incident)
+ where d.phase='DRAFT' and d.reason_code='' and r.checkpoint->>'State'='IN_REVIEW'
+ and coalesce(r.checkpoint#>>'{Continuation,terminal}','false')<>'true'
+ and incident ? 'ID' and incident ? 'Since'""",
         "CSV_TARGET_WAIT": clock("""select 'CSV_TARGET_WAIT' code,coalesce((c->>'TargetWaitSince')::timestamptz,transaction_timestamp()-interval '24 hours') since,
  case when c->>'TargetIncident'='true' then 128 else 0 end attempts
  from heads where (c->>'TargetIncident'='true' or c ? 'TargetWaitSince') and coalesce(c->>'TargetHeld','false')<>'true' and coalesce(c->>'State','')<>'HELD'""", MCP_HEADS),

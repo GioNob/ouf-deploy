@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - Task 1326. [Letture delle banche e scrittori dei moduli](OUF_LETTURE_BANCHE_1326.md).
+Corrette le letture di catalogo, worker, frame, indici, pratica, lotto, testimoni UDP e salute MCP.
+Prove locali con 639 superate e 17 saltate, poi 126 superate e una saltata sulla ripresa.
+Restano il confronto PostgreSQL e il collaudo sul sito. La vista di salute MCP richiede il nuovo sigillo A5.
+
 31 dicembre 2026 - Task 1315. Kit per versione, 60 test offline superati.
 Il kit verifica runner, livelli delle immagini e copie dei sorgenti A5.
 Resta da verificare su GitHub la raccolta reale e il nuovo esito delle 119 segnalazioni.

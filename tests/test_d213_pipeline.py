@@ -546,6 +546,22 @@ class Pipeline(unittest.TestCase):
         second["modules"].pop("mcp")
         self.assertEqual(mandate.canonical(first), mandate.canonical(second))
 
+    def test_active_frame_waits(self):
+        # V33__discovery_frame.sql:234-252, DiscoveryFrame.java:138-150.
+        from test_privileged_executor import pipeline
+        from unittest.mock import Mock
+        db = Mock()
+        frame = dict(oid="42", generation=7, digest="a"*64)
+        for state, quiet in (("ACTIVE", False), ("DRAINED", True), ("DRAINING", False)):
+            db.query.return_value = [dict(frame, state=state, quiet=quiet)]
+            with self.assertRaises(TimeoutError):
+                pipeline.database.active_frame(db, "42")
+        db.query.return_value = [dict(frame, state="DRAIN_FAILED", quiet=False)]
+        with self.assertRaisesRegex(mandate.Held, "FRAME_DRIFT"):
+            pipeline.database.active_frame(db, "42")
+        db.query.return_value = [dict(frame, state="ACTIVE", quiet=True)]
+        self.assertEqual(pipeline.database.active_frame(db, "42"), frame)
+
     def test_selfcheck(self):
         from test_privileged_executor import queue
         reader = queue.Queue({}, "")
@@ -553,13 +569,22 @@ class Pipeline(unittest.TestCase):
                    iri="https://w3id.org/italia/onto/CLV/Address"))
         frame = dict(oid="42", generation=7, digest="a"*64)
         with patch.object(reader, "query") as query:
-            for rows, reason in (([], "PENDING"), ([["RUNNING"]], "PENDING"), ([["FAILED"]], "FAILED")):
+            # DiscoverySelfcheck.java:155-166 schedules another attempt after FAILED/CANCELLED.
+            for rows, reason in (([], "PENDING"), *(
+                    ([[state, "r", 1, 1, True, None, False]], "PENDING")
+                    for state in ("PENDING", "RUNNING", "FAILED", "CANCELLED")),
+                    ([["FAILED", "r", 1, 1, False, None, False]], "REQUEST_DRIFT"),
+                    ([["UNKNOWN", "r", 1, 1, True, None, False]], "REQUEST_FAILED")):
                 query.return_value = rows
                 with self.assertRaisesRegex(mandate.Held, reason):
                     reader.worker(pin, frame)
             sql = query.call_args.args[0]
-            self.assertNotIn("discovery_attempt", sql)
-            with self.assertRaisesRegex(mandate.Held, "FAILED"):
+            # DiscoverySelfcheck.java:129-144, sia con il solo mirror sia con cataloghi misti.
+            for fragment in ("discovery_attempt", "request_generation=r.worker_generation",
+                             "a.outcome='SUCCESS'", "a.completed_at IS NOT NULL", "a.scope_subject=r.created_by_subject",
+                             "discovery_job_traffic", "sourceProviderIds", "provider_id <> 'ONTOPIA_MIRROR'"):
+                self.assertIn(fragment, sql)
+            with self.assertRaisesRegex(mandate.Held, "REQUEST_FAILED"):
                 reader.worker(pin, frame, mixed=True)
             guard = query.call_args.args[0]
             self.assertIn("ouf_sem.discovery_attempt a WHERE a.request_id=r.request_id", guard)
@@ -569,6 +594,27 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(binding["identity"], "2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f")
             # Same vector as DiscoverySelfcheckRuntimeTest in Semantic, which writes this row.
             self.assertEqual(binding["current"], "81be63ca2eee6578e5da907b494a8d37bafe6c662aa8c9a933559dd60cf78174")
+
+    def test_live_manifest_bytes(self):
+        # LiveCatalog.java:159-174,201-226. Il testo in banca è già canonico UTF-8.
+        from test_privileged_executor import queue
+        from tools.row_model_profiles import H, canonical
+        publication = "02345678-0000-4000-8000-000000000001"
+        definition = dict(targetVocabulary="urn:demo:città@02345678-0000-4000-8000-000000000003",
+                              entries=[dict(code="01", concept="urn:demo:one")])
+        item = dict(valueMapRef="urn:demo:map@"+publication, revisionId=publication,
+                    targetVocabulary=definition["targetVocabulary"], definitionSha256=H(definition)[7:],
+                    definition=definition)
+        catalog = dict(publicationSetId=publication, version="1", turtle="", valueMaps=[item])
+        reader = queue.Queue({}, "")
+        live = ["42", H(catalog), publication, "ACKED", None, canonical(catalog).decode()]
+        with patch.object(reader, "query", return_value=[live]) as query:
+            reader.catalogue({"base":"other"}, H(catalog), "42")
+            self.assertIn("o.last_error", query.call_args.args[0])
+            self.assertIn("l.manifest", query.call_args.args[0])
+            live[-1] = canonical(dict(catalog, valueMaps=[])).decode()
+            with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+                reader.catalogue({"base":"other"}, H(catalog), "42")
 
     def test_worker_postgresql(self):
         """Opt-in, read-only on a separate PostgreSQL 17 with Semantic migrations."""
@@ -600,22 +646,60 @@ class Pipeline(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "PENDING"):
             reader.worker(pin, frame)
 
-    def test_worker_rows(self):
-        """The reader against rows shaped like Semantic's, on any empty PostgreSQL. suite-installatore.yml always runs it."""
+    def sql_reader(self):
+        """PostgreSQL vuoto della suite installatore. Le righe di prova restano nella SELECT."""
         import os
         import subprocess
-        from test_privileged_executor import queue
         dsn = os.environ.get("OUF_TEST_SQL")
         if not dsn:
             self.skipTest("Serve un PostgreSQL vuoto in OUF_TEST_SQL")
-        reader = queue.Queue({}, "")
-        pin = dict(tenant="city", mirror="b"*64, search=dict(kind="CLASS", intent="Indirizzo",
-                   iri="https://w3id.org/italia/onto/CLV/Address"))
         def query(sql):
             proc = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", dsn],
                 input="BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; "+sql+"; ROLLBACK;",
                 text=True, capture_output=True, timeout=15, check=True)
             return [json.loads(row) for row in proc.stdout.splitlines()]
+        return query
+
+    def test_mcp_incidents_sql(self):
+        from tools.site_health import owners
+        query = self.sql_reader()
+        # MCP b718b311 csv_live_delivery.go:369-373,427-440, csv_pipeline.go:93.
+        incident = dict(ID="00000000-0000-4000-8000-000000000001", Since="2026-12-30T00:00:00Z",
+                        Due="2026-12-30T00:00:30Z", Failures=1, Affected=2)
+        pipeline = dict(LiveIncidents={"PIN":incident})
+        for payload, state, terminal, count in (({}, "IN_REVIEW", False, 0),  # MCP 9dc4ee0c
+                (pipeline,"IN_REVIEW",False,1), (pipeline,"IN_REVIEW",True,0), (pipeline,"HELD",False,0)):
+            checkpoint = dict(State=state,Continuation=dict(terminal=terminal))
+            tables = f"""
+                with profile_analysis as (select 1 analysis_id),
+                analysis_table_draft as (select 1 analysis_id,'DRAFT' phase,'' reason_code,
+                  '{json.dumps(dict(pipeline=payload))}'::jsonb row_class),
+                csv_row_revision as (select 1 analysis_id,2 revision,'{json.dumps(checkpoint)}'::jsonb checkpoint
+                  union all select 1,1,'{{"State":"IN_REVIEW"}}'::jsonb)
+            """
+            sql = owners.probes("mcp")["CSV_DISCOVERY_WAIT"].replace("ouf_mcp.", "")
+            self.assertEqual(query(tables+"select to_json(count(*)) from ("+sql+") signals"), [count])
+
+    def test_consumers_sql(self):
+        from tools.site_profile import ontopia_check
+        query = self.sql_reader()
+        # UDP LotCompatibility.java:169-172,801-814, CodelistValueVerifier.java:40.
+        # Ingestion CodelistIndexCache.java:185-194 skips leaves with no rule.
+        pub = json.loads((Path(__file__).parent/"fixtures/onboarding-hashes.json").read_bytes())["3"]["published"]
+        bundle = dict(include=[dict(valueMapRef="urn:demo:map", codelist=dict(sentinels=["ND"])),
+                               dict(codelist=pub), dict(field="free")])
+        literal = json.dumps(bundle).replace("'", "''")
+        tables = f"""with lot_profile as (select 'tenant' tenant_id,'source' source_id,'bundle' bundle_ref,
+          true enabled,false revoked,'{literal}'::jsonb bundle), lot_installation as (select 'bundle' bundle_ref)"""
+        sql = ontopia_check.UDP.replace("ouf_udp.", "").replace(":'", "'")
+        self.assertEqual(query(tables+sql), [[pub]])
+
+    def test_worker_rows(self):
+        from test_privileged_executor import queue
+        reader = queue.Queue({}, "")
+        pin = dict(tenant="city", mirror="b"*64, search=dict(kind="CLASS", intent="Indirizzo",
+                   iri="https://w3id.org/italia/onto/CLV/Address"))
+        query = self.sql_reader()
         oid, = query("SELECT to_json(oid::text) FROM pg_database WHERE datname=current_database()")
         frame = dict(oid=oid, generation=7, digest="a"*64)
         args = ["CLASS", "Indirizzo", ["it", "en"]]
@@ -633,7 +717,12 @@ class Pipeline(unittest.TestCase):
             "discovery_candidate": f"""SELECT 'r' request_id, 'ONTOPIA_MIRROR' provider_id,
                 'CLASS' artifact_type, '{pin["search"]["iri"]}' canonical_uri,
                 'rdf'::bytea content_bytes, encode(sha256('rdf'::bytea),'hex') content_hash""",
-            "audit_event": """SELECT 'r' event_id, 'DISCOVERY_COMPLETED' event_type, 'DISCOVERY_REQUEST' resource_type,
+            # DiscoveryRecovery.java:757, V56__catalog_provenance.sql:50-70, V24:21.
+            "discovery_attempt": """SELECT 'r' request_id, 'ouf-discovery-selfcheck' scope_subject,
+                'ONTOPIA_MIRROR' provider_id, 1 request_generation, 'SUCCESS' outcome, now() completed_at""",
+            "discovery_job_traffic": "SELECT 'r' request_id WHERE false",
+            # DiscoveryService.java:1302-1309 (9bd3b15a).
+            "audit_event": """SELECT 'r' event_id, '{"completedCandidateCount":1,"sourceProviderIds":["ONTOPIA_MIRROR"]}'::jsonb detail_json, 'DISCOVERY_COMPLETED' event_type, 'DISCOVERY_REQUEST' resource_type,
                 'r' resource_id, 'ouf-discovery-selfcheck' subject_ref"""}
         def sample(sql):
             for name, body in samples.items():
@@ -642,7 +731,10 @@ class Pipeline(unittest.TestCase):
         reader.query = sample
         self.assertEqual(len(reader.worker(pin, frame)), 64)
         request = samples["discovery_request"]
-        newer = request.replace("'SUCCEEDED'", "'RUNNING'").replace('"attempt": 1', '"attempt": 2')
+        import hashlib
+        retry = hashlib.sha256(("selfcheck:v1:"+policy["selfcheck"]["digest"]+":2").encode()).hexdigest()
+        newer = request.replace("'SUCCEEDED'", "'RUNNING'").replace('"attempt": 1', '"attempt": 2').replace(
+            "4f8f195a370ff18988fd90323f62d83dfddced3e92b35e67ebf0646e021dc0de", retry)
         with patch.dict(samples, discovery_request=request+" UNION ALL "+newer), self.assertRaisesRegex(mandate.Held, "PENDING"):
             reader.worker(pin, frame)
         for table, old, new, cause in (
@@ -650,7 +742,7 @@ class Pipeline(unittest.TestCase):
                 ("request", "'it','en'", "'en','it'", "REQUEST_DRIFT"),
                 ("request", '"frameGeneration"', '"legacyProviderIds": [], "frameGeneration"', "REQUEST_DRIFT"),
                 ("request", '"frameGeneration"', '"discoveryContext": {}, "frameGeneration"', "REQUEST_DRIFT"),
-                ("request", "'SUCCEEDED'", "'FAILED'", "REQUEST_FAILED"),
+                ("request", "'SUCCEEDED'", "'FAILED'", "PENDING"),
                 ("request", "1 worker", "0 worker", "WORKER_INVALID"),
                 ("candidate", "ONTOPIA_MIRROR", "other", "RDF"),
                 ("candidate", "CLASS", "PROPERTY", "RDF"),
@@ -658,6 +750,12 @@ class Pipeline(unittest.TestCase):
                 ("candidate", "'rdf'::bytea content", "'bad'::bytea content", "RDF"),
                 ("candidate", "'rdf'", "''", "RDF"),
                 ("frame", "7 generation", "8 generation", "PENDING"),
+                ("attempt", "1 request_generation", "2 request_generation", "AUDIT"),
+                ("attempt", "now()", "NULL::timestamptz", "AUDIT"),
+                ("attempt", "SUCCESS", "TRANSIENT", "AUDIT"),
+                ("attempt", "ouf-discovery-selfcheck", "other", "AUDIT"),
+                ("job_traffic", "WHERE false", "WHERE true", "AUDIT"),
+                ("audit_event", "ONTOPIA_MIRROR", "other", "AUDIT"),
                 ("audit_event", "'r' resource_id", "'other' resource_id", "AUDIT")):
             key = table if table == "audit_event" else "discovery_"+table
             with self.subTest(old=old), patch.dict(samples, {key:samples[key].replace(old, new)}):
