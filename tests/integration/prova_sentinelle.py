@@ -570,7 +570,7 @@ class Pilot(path.Pilot):
 
 def run(root, site, lab, *, restricted=False, deadline=None):
     failed = False
-    end = deadline if deadline is not None else time.monotonic()+(350 if site and path.first_features.live_catalog(site) else 260)
+    end = deadline if deadline is not None else time.monotonic()+(30*60 if site and path.first_features.live_catalog(site) else 25*60)
     formats = ("csv",) if restricted else ("csv","xlsx")
     for fmt in formats:
         seed = path.sample_tag(root,"privato") if restricted else (

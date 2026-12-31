@@ -1975,7 +1975,7 @@ def receipts(pilot):
 def extended(root, site, lab):
     import prova_sentinelle
     start = time.monotonic()
-    end = start + 48*60
+    end = start + 110*60  # Eight practices. Measured on the installed site: up to twelve minutes each.
     private = root/"percorso-riservato.json"
     stamp = digest((root/"live/d213.json").read_bytes())
     if private.exists():

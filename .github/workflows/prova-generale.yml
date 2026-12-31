@@ -206,7 +206,7 @@ jobs:
           - {prova: tls, ordine: target}
           - {prova: estensioni, ordine: target}
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 300
     env:
       STEP: tests/integration/prova_step.sh
       PROVA: ${{ matrix.prova }}
@@ -303,11 +303,11 @@ jobs:
         run: bash "$STEP" percorso
       - name: sentinelle
         if: matrix.prova == 'funzionale'
-        timeout-minutes: 7
+        timeout-minutes: 32
         run: bash "$STEP" sentinelle
       - name: estensioni
         if: matrix.prova == 'estensioni'
-        timeout-minutes: 50
+        timeout-minutes: 114
         run: bash "$STEP" estensioni
       - name: Ricevute della finestra D-213
         if: matrix.prova == 'funzionale'

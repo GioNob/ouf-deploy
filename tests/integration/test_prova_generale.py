@@ -1305,7 +1305,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(job["needs"], "contratti")
         self.assertTrue(any("artifacts.check_contracts(" in step.get("run", "")
                             for step in doc["jobs"]["contratti"]["steps"]))
-        self.assertEqual(job["timeout-minutes"], 200)
+        self.assertEqual(job["timeout-minutes"], 300)
         self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
         for branch in ("tls", "funzionale", "estensioni"):
             steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or
