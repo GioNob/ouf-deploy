@@ -216,7 +216,8 @@ def properties(site, ctx, role):
             object_store=dict(gateway_base_url=urls["services"], token_file=tokens+"objects"),
             row_control=dict(enabled=True, periodic_enabled=periodic, issuer=issuer, audience=aud,
                              issuer_public_key="/config/issuer.pem", routes_file="/csv/rotte.json",
-                             csv_gateway_cert_sha256=pins["gateway"]))
+                             # Two readers of one certificate: the acquisition and the authority.
+                             periodic_gateway_sha256=gw, csv_gateway_cert_sha256=pins["gateway"]))
         if "nativeMode" in a["control"] and first_features.enabled("tableReview"):
             root["ouf.workflow.table-review"] = table_review_urls(urls["services"])
         if "nativeMode" in a["control"]:
