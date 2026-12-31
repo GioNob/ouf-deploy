@@ -1241,6 +1241,25 @@ class PathTest(unittest.TestCase):
         self.assertTrue(p.approved)
         self.assertEqual(p.post.call_args.args[0],pilot.REVIEW+"api/"+refs[2]+"/confirm")
 
+    def test_card_under_verification_is_read_again(self):
+        p = self.pilot()
+        p.login = Mock()
+        ref, following = str(pilot.uuid4()), str(pilot.uuid4())
+        def answer(status, **body):
+            return Mock(status_code=status, json=lambda: body)
+        stale = dict(code="THS_REVIEW_STALE_CARD")
+        p.ths = Mock()
+        for reply, expected in ((answer(200,card={}), (dict(card={}),None)),
+                                (answer(412,state="VERIFYING",**stale), (None,None)), (answer(412,**stale), (None,None)),
+                                (answer(412,replacementChallengeId=following,**stale), (None,following))):
+            p.ths.send.return_value = reply
+            self.assertEqual(p.reopen(ref), expected)
+        for reply in (answer(409,code="CSV_KEY_CHANGE"), answer(412,closed=dict(reason="STALE"),**stale),
+                      answer(412,state="STALE",message="x",**stale)):
+            p.ths.send.return_value = reply
+            with self.assertRaises(ValueError):
+                p.reopen(ref)
+
     @patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:]))
     def test_approval_is_bound_to_preview(self):
         p = self.pilot()

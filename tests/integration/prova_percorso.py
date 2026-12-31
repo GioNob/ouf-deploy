@@ -1073,6 +1073,20 @@ class Pilot:
             require(model["catalog"]["publicationSetId"] == self.catalog["publicationSetId"], "Pubblicazione catalogo")
         return view
 
+    def reopen(self, ref):
+        """The card while its choices are verified: still open, being checked, or replaced."""
+        def read():
+            self.login()
+            r = self.ths.send(self.base+REVIEW+"api/"+ref, headers={"Accept":"application/json"}, expected=(200,409,412))
+            body = r.json()
+            if r.status_code == 200:
+                return body, None
+            require(r.status_code == 412 and (body.get("code") or body.get("detail")) == "THS_REVIEW_STALE_CARD"
+                    and not body.get("closed") and body.get("state") != "STALE", "Scheda chiusa durante la verifica")
+            following = body.get("replacementChallengeId")
+            return None, str(UUID(following)) if following else None
+        return self.retry(read)
+
     def review(self, ref):
         if self.predecessor and not self.renamed and self.rename_command:
             return self.rename(None)
@@ -1104,14 +1118,23 @@ class Pilot:
         else:
             ref, command = self.meaning["ref"], self.meaning["command"]
             first,columns = not command["complete"],command["columns"]
-            view = self.get(REVIEW+"api/"+ref)
+            view = None
         reply = self.meaning.get("reply")
         while reply is None:
+            if view is None:
+                view, following = self.reopen(ref)
+                if following:
+                    reply = dict(state="IN_REVIEW",challengeId=following)
+                    break
+                if view is None:
+                    self.pause(5)
+                    continue
             reply = self.post(REVIEW+"api/"+ref+"/meanings", view, command)
             if reply["state"] != "VERIFYING":
                 break
+            # As the page does, read the card before sending again: the read opens the next one.
             self.pause(max(5, reply.get("retryAfter",0)))
-            reply = None
+            view = reply = None
         self.meaning["reply"] = reply
         self.remember()
         if first:
@@ -1142,7 +1165,8 @@ class Pilot:
                 return
         view = self.card(ref)
         card = view["card"]
-        require(card["lockVersion"] == reply["version"], "Versione scheda")
+        # The answer to the choices names the card. A card reached by reading names itself.
+        require(card["lockVersion"] == reply.get("version",card["lockVersion"]), "Versione scheda")
         proof = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"])
         if first:
             selections(card, self.saved, self.sample.header, self.sample.public_fields)
@@ -1162,7 +1186,7 @@ class Pilot:
         require([c.get("choice") for c in card["meaningReview"]["columns"]] ==
                 [dict((k,v) for k,v in c.items() if k != "ordinal") for c in columns], "Scelte confermate")
         require(card["meaningReview"]["settled"] and model["result"]["status"] == "PASS"
-                and card["configuration_hash"] == reply["configurationHash"]
+                and card["configuration_hash"] == reply.get("configurationHash",card["configuration_hash"])
                 and leaves[self.sample.header[0]]["target"]["role"] == (
                     "IDENTITY" if hasattr(self.sample,"identity") else "LOCAL_KEY")
                 and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
