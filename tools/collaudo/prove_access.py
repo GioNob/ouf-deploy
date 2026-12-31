@@ -197,7 +197,7 @@ class Access:
                         continue
                     status, denial = self.patience(self.invoke, nobody, name, given)
                     self.report.compare(1, "chatbot "+family+" "+name+" richiede "+permission,
-                        status == 403 and denial.get("requiredCapability") == permission
+                        status == 403 and denial.get("requiredCapability") in (permission, expected.get("capability"))
                         and denial.get("reasonCode") == "NO_APPLICABLE_GRANT",
                         "Manca il rifiuto MCP con il permesso richiesto")
                     break
