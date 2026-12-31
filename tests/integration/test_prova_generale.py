@@ -1261,7 +1261,9 @@ class Rehearsal(unittest.TestCase):
         for key in owners:
             states[key] = dict(phase=manager.DONE, force=False, renewCA=False)
         clock = self.root/"overlap-observed.json"
-        with patch.object(lab, "transaction", side_effect=lambda root, role:states[role]), \
+        def journal(root):
+            return dict(items=states, settings=lab.load(base/"certificate-settings.json"))
+        with patch.object(lab, "tls_journal", side_effect=journal), \
                 patch.object(lab, "docker", return_value="fixture") as engine, patch.object(lab, "run") as timer, \
                 patch.object(lab.services, "start_timer") as start:
             for key, issuer in owners.items():
