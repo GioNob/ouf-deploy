@@ -236,6 +236,13 @@ class Settings(unittest.TestCase):
                 self.assertEqual(self.config[role].get('ouf.protected-log.tenant-id'), self.x.site['tenant'])
         self.assertEqual(self.config['semantic'].get('ouf.authorization.ths.public-origin'), self.x.ctx['urls']['public'])
 
+    def test_source_time_zone(self):
+        self.assertEqual(self.config['onboarding'].get('ouf.onboarding.source-time-zone'), 'Europe/Rome')
+        self.assertEqual(csv_config.source_zone(dict(sourceTimeZone='Atlantic/Azores')), 'Atlantic/Azores')
+        for wrong in ('', '../etc', 3, None):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                csv_config.source_zone(dict(sourceTimeZone=wrong))
+
     def read_register(self):
         rows = REPO/'docs/OUF_IMPOSTAZIONI_1356.md'
         self.exceptions = {role:set() for role in SOURCES}

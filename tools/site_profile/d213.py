@@ -66,7 +66,7 @@ def inputs(site, folder, inbox=None):
         need(origin, "sourceCid sourceSystem image networkId volume paths modules".split(), "origin.", "gestore")
     require(site.keys() <= set(required) | {"files", "secrets", "instanceReceipt", "bootstrapReceipts",
                                               "approved", "returnProof", "access", "authorization", "recovery",
-                                              "rawRetentionDays", "reprocessing", "liveCatalog"}, "Campi della distinta non ammessi")
+                                              "sourceTimeZone", "rawRetentionDays", "reprocessing", "liveCatalog"}, "Campi della distinta non ammessi")
     for module in MODULES:
         row = site.get("modules", {}).get(module, {})
         common = "container ip port database role memoryMiB tmpMiB".split()

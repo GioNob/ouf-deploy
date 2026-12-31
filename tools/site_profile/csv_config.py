@@ -102,6 +102,12 @@ def table_review_urls(services):
     return {"mcp-url":services+"/api/internal/v1/mcp/table-review"}
 
 
+def source_zone(site):
+    zone = site.get("sourceTimeZone", "Europe/Rome")
+    require(isinstance(zone, str) and re.fullmatch(r"[A-Za-z]+(?:/[A-Za-z0-9_+-]+)*", zone), "Fuso orario dei file")
+    return zone
+
+
 def properties(site, ctx, role):
     a, urls, data = site["access"], ctx["urls"], ctx["data"]
     c, pins = a["clients"], a["pins"]
@@ -214,7 +220,9 @@ def properties(site, ctx, role):
                       offices={k: v["name"] for k, v in udp["offices"].items()})
         for key, roots in data["roots"].items():
             opened[key + "-roots"] = ",".join(roots)
-        root["ouf.onboarding"] = dict(default_owner=a["owner"], row_model=model, published_data=dict(enabled=True),
+        # Excel stores local dates and times without a zone. Unless the site says otherwise they are Italian,
+        # as the chat shows them. Without a zone every sheet with a time of day would be refused.
+        root["ouf.onboarding"] = dict(source_time_zone=source_zone(site), default_owner=a["owner"], row_model=model, published_data=dict(enabled=True),
             csv_meaning_review_enabled=True, codelist_doubts=dict(enabled=True), open_data=opened, staging=s3,
             semantic=dict(gateway_url=urls["services"], token_file=tokens+"semantic"), preview=dict(cursor_key_file="/config/cursors"),
             object_store=dict(gateway_base_url=urls["services"], token_file=tokens+"objects"),
