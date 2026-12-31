@@ -213,6 +213,19 @@ def uninstalled_services(root):
 WINDOW_DRIFT = "GATEWAY_WINDOW_DRIFT_SEPARATE_REVIEW_REQUIRED"
 
 
+def durable(identity):
+    """What a journal may keep of the Gateway: the container, never its current process.
+
+    A power cut or an ordinary restart changes start time, PID and namespace, not the
+    installation. Its content is compared in full against the journal at every step."""
+    return dict(cid=identity["cid"])
+
+
+def same_gateway(saved, identity):
+    # Older journals also hold the process that was running at the time.
+    return isinstance(saved, dict) and saved.get("cid") == identity["cid"]
+
+
 def inventory(admin):
     return {kind: admin.list_resources(kind) for kind in KINDS}
 
@@ -264,7 +277,7 @@ def window_snapshot(cfg, root, files):
         live = inventory(admin)
     for key, body in bodies(live).items():
         need(key in scope and key in allowed and window_matches(key[0], body, allowed[key]), "GATEWAY_WINDOW_FOREIGN_RESOURCE")
-    return dict(profile=digest(profile), generation=identity, parent=head, before=digest(live),
+    return dict(profile=digest(profile), generation=durable(identity), parent=head, before=digest(live),
                 predecessor=files["gateway-return.json"], projection=files["gateway.json"],
                 avvio=private_projection(projected["resources"]), retired=digest(projected.get("retired", [])))
 
@@ -665,7 +678,7 @@ class GatewayRelease:
             stamp = digest(snapshot) if phase == "apply" else self.return_stamp(snapshot)
             need(request["phase"] == phase and request["run"] == head["run"] and request["digest"] == stamp,
                  "GATEWAY_PENDING_JOURNAL")
-            need(snapshot["profile"] == digest(self.profile) and snapshot["generation"] == identity,
+            need(snapshot["profile"] == digest(self.profile) and same_gateway(snapshot["generation"], identity),
                  "GATEWAY_PENDING_TARGET_DRIFT")
             return snapshot
         except (FileNotFoundError, KeyError, TypeError, ValueError):
@@ -840,14 +853,14 @@ class GatewayRelease:
                 need(plan["windowSnapshot"] == digest(self.check_window()), WINDOW_DRIFT)
             if current == plan["parent"] and not any(self.path.glob("gateway.apply.*.intent")):
                 with connect(self.profile) as (admin, identity):
-                    need(identity == plan["generation"], WINDOW_DRIFT)
+                    need(same_gateway(plan["generation"], identity), WINDOW_DRIFT)
                     self.check_window_state(admin, plan, restored=True)
                 save(self.head, pending, replace=True)
                 current = pending
             elif current == dict(status="APPLIED", run=req["run"], digest=self.return_stamp(plan)):
                 need(read(self.path / "gateway.apply.result") == current, WINDOW_DRIFT)
                 with connect(self.profile) as (admin, identity):
-                    need(identity == plan["generation"], WINDOW_DRIFT)
+                    need(same_gateway(plan["generation"], identity), WINDOW_DRIFT)
                     self.check_window_state(admin, plan)
                 return dict(status="APPLIED", digest=current["digest"])
         need(current == pending, "GATEWAY_RETRY_DRIFT")
@@ -905,7 +918,7 @@ class GatewayRelease:
                 save(self.path / "gateway.plan.review", dict(request=req, review=review))
                 return dict(status="PLANNED", digest=stamp, returnChanges=self.return_changes(original))
             with connect(self.profile) as (admin, identity):
-                need(identity == plan["generation"], "GATEWAY_GENERATION_CHANGED")
+                need(same_gateway(plan["generation"], identity), "GATEWAY_GENERATION_CHANGED")
                 if self.projection:
                     self.check_destinations(original, identity, "before")
                 self.check_state(admin, original["rows"], "after", original.get("obsolete", ()))
@@ -941,7 +954,7 @@ class GatewayRelease:
             if "windowRun" in req:
                 photo = self.check_window()
                 need(stage == "AVVIO" and photo["profile"] == digest(self.profile)
-                     and photo["generation"] == identity and photo["parent"] == current
+                     and same_gateway(photo["generation"], identity) and photo["parent"] == current
                      and photo["projection"] == self.projection["sha256"]
                      and photo["avvio"] == private_projection(verified["resources"])
                      and photo["retired"] == digest(verified.get("retired", [])), WINDOW_DRIFT)
@@ -968,7 +981,7 @@ class GatewayRelease:
                     canonical(body) == canonical(observed[key]) for key, body in expected.items())
                     and digest(inventory(admin)) == photo["before"], WINDOW_DRIFT)
             self.check_route_conflicts(admin, rows)
-            plan = dict(scope=intent(req), profile=digest(self.profile), generation=identity, ci=ci,
+            plan = dict(scope=intent(req), profile=digest(self.profile), generation=durable(identity), ci=ci,
                         rows=rows, parent=current, nonce=nonce)
             if photo or pending and self.projection:
                 raw = live if photo else inventory(admin)
@@ -987,7 +1000,7 @@ class GatewayRelease:
                     previous = read(self.root / prior["run"] / "gateway.snapshot")
                     need(prior["digest"] == self.return_stamp(previous)
                          and previous.get("stage") == "AVVIO" and "opening" not in previous
-                         and previous["generation"] == identity
+                         and same_gateway(previous["generation"], identity)
                          and previous.get("projectionSha256") == self.projection["sha256"], "GATEWAY_AVVIO_REQUIRED")
                     self.check_state(admin, previous["rows"], "after")
                 elif stage != "AVVIO":

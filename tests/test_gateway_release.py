@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache
+import itertools
 import hashlib
 import io
 import json
@@ -483,6 +484,15 @@ class Contract(unittest.TestCase):
                 reader.assert_called_once_with(CI["repository"], SECRET)
 
 
+EPOCH = itertools.count(1)
+
+
+def restarted(cid):
+    """The same container after an ordinary restart or a power cut: every step sees a new process."""
+    epoch = next(EPOCH)
+    return dict(cid=cid, pid=1000+epoch, started=f"boot-{epoch}", netns=[4, epoch])
+
+
 class MemoryAdmin:
     def __init__(self):
         self.data = {("routes", "one"): {"uri": "/old"}, ("plugin_configs", "cfg"): {"plugins": {}},
@@ -876,7 +886,7 @@ class Phases(unittest.TestCase):
         self.before = deepcopy(self.admin.data)
         ci, raw = artifact(ROWS)
         self.package = self.enterContext(patch.object(operation, "package", return_value=(ci, verify((ci, raw)))))
-        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, "generation"))))
+        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, restarted("generation")))))
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: path))
         self.enterContext(patch.object(store, "sync_dir"))  # non-POSIX temporary directory
 
@@ -1021,7 +1031,7 @@ class Phases(unittest.TestCase):
         self.package.return_value = ci, verified
         self.cfg["gateway"]["values"] = values
         self.admin.data.clear()
-        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, {"cid": "gw"}))))
+        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, restarted("gw")))))
         self.engine = self.enterContext(patch.object(gateway_admin, "Docker")).return_value
         self.engine.inspect.side_effect = lambda name, **_: dict(Name="/"+name, Id=name) if name in self.owners else None
         self.owners = {"onboarding": {"onboarding": {}}}
@@ -1140,6 +1150,19 @@ class Phases(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
             gateway.transition(self.admin, dict(rows=rows), "review", None, {}, resuming=True)
         self.assertEqual(len(self.admin.writes), 1)
+
+    def test_window_survives_a_restart_but_not_another_container(self):
+        item, _ = self.planned_window()
+        photo = store.read(self.root / "123/plan")["gateway"]
+        self.assertEqual(photo["generation"], dict(cid="generation"))
+        for saved, ok in ((dict(cid="gw", pid=7, started="x"), True), (dict(cid="gw"), True),
+                          (dict(cid="other"), False), ({}, False), ("gw", False), (None, False)):
+            self.assertEqual(operation.same_gateway(saved, restarted("gw")), ok)
+        req = dict(REQ, windowRun="123", run="79")
+        req["digest"] = mandate.intent(req)
+        with patch.object(operation, "connect", return_value=nullcontext((self.admin, restarted("other")))), \
+                self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(req)
 
     def test_recovery_after_partial_compensation(self):
         self.admin.data.clear()
@@ -2022,7 +2045,7 @@ class Phases(unittest.TestCase):
                      after=r["body"], action=action)
                 for r, action in zip(verified["resources"], ("create", "unchanged", "update"))]
         rows.append(dict(kind="routes", id="legacy", before=legacy, after=None, action="delete"))
-        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation="generation",
+        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation=dict(cid="generation"),
                         ci=ci, rows=rows, parent=None, nonce="f" * 64)
         with patch.object(operation.secrets, "token_hex", return_value=original["nonce"]):
             self.assertEqual(self.phase(REQ)["digest"], sha(encoded(original)))
@@ -2194,7 +2217,7 @@ class Phases(unittest.TestCase):
         with patch.object(operation, "package", return_value=(dict(ci, artifactId=99), verified)), \
                 self.assertRaisesRegex(mandate.Held, "^GATEWAY_PENDING_PACKAGE_DRIFT$"):
             self.phase(req)
-        with patch.object(operation, "connect", return_value=nullcontext((self.admin, "changed"))), \
+        with patch.object(operation, "connect", return_value=nullcontext((self.admin, dict(cid="changed", pid=1)))), \
                 self.assertRaisesRegex(mandate.Held, "^GATEWAY_PENDING_TARGET_DRIFT$"):
             self.phase(req)
         resumed = self.phase(req)
@@ -2366,7 +2389,7 @@ class Phases(unittest.TestCase):
         rows = [dict(kind=r["kind"], id=r["id"], before=self.before.get((r["kind"], r["id"])),
                      after=r["body"], action=action)
                 for r, action in zip(verified["resources"], ("create", "unchanged", "update"))]
-        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation="generation",
+        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation=dict(cid="generation"),
                         ci=ci, rows=rows, parent=None, nonce=nonce)
         self.assertEqual(store.read(self.root/"70/gateway.plan"), original)
         self.assertEqual(planned["digest"], sha(encoded(original)))
