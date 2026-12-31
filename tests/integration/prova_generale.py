@@ -1,6 +1,5 @@
 """D-213 rehearsal on a dedicated, offline Linux Docker Engine (never Desktop's shared daemon)."""
 import argparse
-import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import io
@@ -20,15 +19,15 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path.insert(0, str(REPO))
-from tools.module_release import bootstrap, contract, generation, instance, install_operation, supervised_gate
+sys.path[:0] = [str(REPO), str(HERE)]
+import prova_a2
+from tools.module_release import contract, generation, instance, supervised_gate
 from tools.row_model_profiles import load, require
 from tools.site_profile import access, d213, ontopia
-from tools.site_profile.recovery import check_memory, limits
 from tools.site_profile import foundation
 from tools.site_profile.foundation import (certificate_inputs, delegates, expect, key,
                                            put, refresh, tls_units)
-from scripts.a5 import machine, endpoints, evidence, services
+from scripts.a5 import machine, endpoints, evidence, services, lettura
 from tools.site_profile.evidence import PROFILES as READERS
 import seaweed_generation as sea
 import site_access
@@ -58,7 +57,7 @@ def phase(number):
 def template(*, functional=False):
     # Dedicated runner, including both readers and the isolated etcd. Keep check_memory mandatory.
     return dict(artifacts.publisher_inputs(functional=functional),
-                recovery=dict(iam=1024, reserveMiB=1024),
+                recovery=services.recovery.DEFAULTS.copy(),
                 postgres=None,apisix=None,control=None,m8=None,keycloak=None,subnet="172.29.232.0/24")
 
 
@@ -87,19 +86,6 @@ def install_code(target, source=REPO):
 
 def save(path, value):
     put(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-
-
-def apply(root, name, runner, profile, status):
-    """729: replace local plan/apply dispatch here, preserving the approval on RETRY."""
-    path = root / (name + ".approval")
-    pin = contract.digest(profile)
-    if not path.exists():
-        plan = expect(runner.plan(profile), "PLANNED")
-        save(path, dict(profile=pin, stamp=plan["planSha256"]))
-    saved = load(path)
-    require(saved["profile"] == pin, "Profilo cambiato " + name)
-    print("Apply", name, saved["stamp"], flush=True)
-    return expect(runner.apply(profile, saved["stamp"]), status)
 
 
 def stop_label(label):
@@ -159,6 +145,7 @@ def certificates(root, site, pg_uid):
         put(base/name, data, mode=0o444)
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
+    save(base/"machine.json", dict(generation=root.name, files={k:site["files"][k] for k in ("ca.pem","truststore")}))
     (base/"clients").mkdir(exist_ok=True)
     for name, (raw, gid) in machine.materials(site["access"]["iamKind"], existing=base,
                                                 meaning=first_features.live_catalog(site)).items():
@@ -172,6 +159,21 @@ def network(name, subnet, label):
     require(net["Internal"] and net["Labels"].get("ouf.lab") == label.split("=")[1]
             and net["IPAM"]["Config"][0]["Subnet"] == subnet, "Rete estranea")
     return net["Id"]
+
+
+def memory_profile(modules, available, live):
+    """Use the declared bench minima only if the host cannot fit the site."""
+    from tools.site_profile import minima
+    limits = services.recovery.DEFAULTS.copy()
+    required = minima.minimum_mib(caddy=False, live=live)
+    for name, floor in (("reserveMiB",minima.BENCH_RESERVE),("iam",minima.BENCH["iam"])):
+        if available < required:
+            required -= limits[name]-floor
+            limits[name] = floor
+    if live and available < required:
+        modules = {name:dict(row,memoryMiB=minima.BENCH.get(name,row["memoryMiB"]))
+                   for name,row in modules.items()}
+    return modules, limits
 
 
 def prepare(root, cfg, label):
@@ -198,7 +200,9 @@ def prepare(root, cfg, label):
                     (subnet, ipaddress.IPv4Network(ETCD_SUBNET))), "Rete del deposito separata")
     storage_id = network(prefix+"-s3", deposit, label)
     save(root/"networks.json", {prefix:net, aux:network(aux, ETCD_SUBNET, label), prefix+"-s3":storage_id})
-    recovery = dict(cfg["recovery"], etcd=dict(name=prefix+"-etcd", port=2379, network=aux, memoryMiB=256))
+    from tools.site_profile import postgres
+    modules, recovery = memory_profile(cfg["modules"],postgres.resources()[0],bool(cfg.get("meaningVerification")))
+    recovery["etcd"] = dict(name=prefix+"-etcd", port=2379, network=aux, memoryMiB=256)
     origin = dict(image=pg, networkId=net)
     jdk = {}
     for name in sea.g.ROLES:
@@ -214,13 +218,8 @@ def prepare(root, cfg, label):
                     "--entrypoint", "id", pg, "-u", "postgres")
     settings = dict(zone=prefix+".test", nativeMode="disabled", nativeSources={}, tenant="lab", realm="lab",
                     observer="lab_reader", adminRole="admin-lab", reviewOffice="data", owner="office", operatorRole="operator")
-    modules = cfg["modules"]
     if cfg.get("meaningVerification"):
         settings["liveCatalog"] = catalog_parameters()
-        # The catalogue pair costs 1664 MiB and the runner has 16 GiB. Measured use stays the proof.
-        from tools.site_profile.minima import BENCH
-        modules = {name:dict(row,memoryMiB=min(row["memoryMiB"],BENCH.get(name,row["memoryMiB"])))
-                   for name,row in modules.items()}
     site = first_site.make(base, prefix, prefix, dict(cfg, modules=modules, weed=weed, subnet=str(subnet), storageSubnet=deposit, recovery=recovery), proof, origin, jdk, int(pg_uid),
                            code_root(root).as_posix(), base/"inbox", settings)
     if first_features.live_catalog(settings):
@@ -258,9 +257,8 @@ def catalog_parameters():
 
 
 def catalog_binding(root):
-    """Use the same JAR and local snapshot, without starting a service or acquiring tokens."""
-    from tools.ontopia_egress import live, projection
-    from tools.site_profile.ontopia_refresh import builder
+    """Verify the sealed inputs without computing a second OntoPiA reference."""
+    from tools.ontopia_egress import projection
     draft = root/"draft"
     batch = load(draft/"d213.json")
     delivery = batch["ontopia"]
@@ -277,50 +275,9 @@ def catalog_binding(root):
                 and delivery["policy"]["liveCatalogues"] == config["fence"]["catalogs"],
                 "LIVE_CATALOG_CONFIGURATION_INVALID")
         return
-    source = (batch["modules"]["semantic"]["ci"], delivery["jarSha256"])
-    jar = builder(root/"new", batch, source)
-    config = live.read(REPO/"ops/live-catalog.example.json")
-    raw = (draft/"semantic.properties").read_bytes()
-    files = projection.files(config)
-    supplied = {line.partition(b"=")[0] for line in files["live.properties"].splitlines()}
-    supplied.add(b"spring.config.import")
-    mixed = b"".join(line for line in raw.splitlines(keepends=True) if line.partition(b"=")[0] not in supplied)
-    mixed += d213.properties_bytes({"spring.config.import": projection.IMPORT})
-    frame = ontopia.calculate(jar, mixed, delivery["policy"]["search"], live=files)
-    require(frame != delivery["frame"], "Inventario cataloghi assente dal frame Semantic")
-
-
-def generate(root, cfg, phase, **extra):
-    print("Profili",phase,flush=True)
-    inbox = root/"new/inbox"
-    path = inbox/"sito.json"
-    if extra:
-        site = dict(load(path), **extra)
-        path = inbox/("sito-"+phase+".json")
-        save(path, site)
-    out = root/phase
-    cmd = ["--require-access", "--ontopia", policy_file(root),
-           "--authorization-sources", *(cfg["sources"][k] for k in ("onboarding", "mcp", "gateway"))]
-    if phase == "live":
-        cmd.extend(["--semantic-service", "lab_semantic"])
-    baseline = None if phase == "draft" else load(root/"draft/d213.json")["ontopia"]
-    said = io.StringIO()
-    with contextlib.redirect_stderr(said):
-        result = d213.main(list(map(str, [*cmd, path, out])), baseline_frame=baseline, propagate=True, bench=True)
-    for line in said.getvalue().splitlines()[-3:]:
-        code = diagnostics.code(line.rsplit("(", 1)[-1].removesuffix(")"))
-        if code:
-            reason(code)
-        elif line in diagnostics.MESSAGES:
-            print("Motivo", line, flush=True)
-    if result == 75:
-        raise TimeoutError
-    require(result == 0, "Generazione "+phase)
-    memory = limits(load(out/"d213.json")["recovery"])
-    from tools.site_profile.minima import catalog_mib
-    print("Limiti contenitori MiB", (sum(memory["memoryBytes"].values()) >> 20) + catalog_mib(load(path)))
-    check_memory(memory)
-    return out
+    require(delivery["phase"] == "BASE" and contract.matches(contract.SHA,delivery["frame"])
+            and ontopia.file_hash(draft/"semantic.properties") == delivery["propertiesSha256"],
+            "Riferimento OntoPiA diverso")
 
 
 def install_tls(root, draft):
@@ -596,19 +553,6 @@ def infrastructure(root):
             tls(root, directory, spec["uid"], role)
 
 
-def databases(root, cfg):
-    draft = root/"draft"
-    with phase(6):
-        peer = apply(root, "instance", instance, load(draft/"instance.json"), "READY")
-    with phase(7):
-        planned = generate(root, cfg, "planned", instanceReceipt=peer)
-        receipts = {name:apply(root, "bootstrap-"+name, bootstrap, load(planned/("bootstrap-"+name+".json")), "CREATED")
-                    for name in MODULES}
-        created = generate(root, cfg, "created", instanceReceipt=peer, bootstrapReceipts=receipts)
-        foundation.database_files(load(created/"d213.json"))
-        return created
-
-
 def addresses(site):
     a = site["access"]
     ips = first_site.addresses(site["postgres"]["subnet"], ETCD_SUBNET)
@@ -639,17 +583,19 @@ class Laboratory(endpoints.Services):
             if operation == "create":
                 args = ("--label", label, *args)
             return docker(operation, *args)
-        from prova_iam import RETURN
-        base = root/"new"
-        work = base/"servizi"
-        work.mkdir(mode=0o700, exist_ok=True)
-        host = SimpleNamespace(
-            root=base, work=work, site=site, draft=root/"draft", created=root/"created",
-            plan=contract.digest([label, site]), docker=engine, issue=lambda *args: tls(root, *args),
-            c=dict(network=site["postgres"]["network"], generation=root.name, iamKind=site["access"]["iamKind"]),
-            cfg=dict(images=cfg, sources=cfg["sources"], iam=dict(callback=RETURN, admin="lab"), addresses=first_site.addresses(site["postgres"]["subnet"], ETCD_SUBNET)),
-            a2=dict(gateway=first_site.gateway_admin(site)),
-            machine_done=dict(reti=load(root/"networks.json")), state=dict(done={}))
+        commit = services.run("/usr/bin/git", "-C", REPO, "rev-parse", "HEAD")
+        require(re.fullmatch("[a-f0-9]{40}",commit) and site["domain"].endswith(".test")
+                and site["iamHost"].endswith(".test"), "Distinta fuori laboratorio")
+        base = root/"a2-base.json"
+        save(base,dict(repository="GioNob/ouf-deploy", repositoryId=1, environmentId=1, reviewerIds=[1],
+                       branch="main", commit=commit, environment="ouf-vps-privileged", runner="ouf-lab-a2",
+                       runnerName=root.name+"-a2", socket=site["dockerSocket"], modules={},
+                       gateway=first_site.gateway_admin(site)))
+        inputs = dict(images=cfg, sources=cfg["sources"], site=str(root/"new/inbox/sito.json"),
+                      policy=str(policy_file(root)), a2Base=str(base), semanticService="lab_semantic",
+                      addresses=first_site.addresses(site["postgres"]["subnet"], ETCD_SUBNET))
+        host = prova_a2.Host(root,site,inputs,label,engine,lambda *args: tls(root,*args))
+        host.health = lambda code: check_health(root,code)
         super().__init__(host)
         self.lab = root
 
@@ -657,9 +603,6 @@ class Laboratory(endpoints.Services):
         host = self.s["iamHost"] if role == "iam" else self.s["domain"]
         require(host.endswith(".test") and addresses(self.s)[host] == ip and
                 port == self.s["iamPort" if role == "iam" else "gatewayPort"], "Ingresso fuori laboratorio")
-
-    def realm(self, callback):
-        return foundation.realm(self.s, self.h.draft, lambda role:key(self.root/"clients"/role).decode(), callback)
 
     def start(self, role, args, image, expected):
         path = self.lab/(role+".cid")
@@ -671,15 +614,60 @@ class Laboratory(endpoints.Services):
         save(path, cid)
         return cid
 
-    def gateway(self):
-        done = self.h.state["done"]
-        done["etcd"] = self.etcd(None)
-        done["gateway"] = self.apisix(True, None)
+    def start_window(self):
+        host = self.h
+        with phase(5):
+            if "materiali" not in host.state["done"]:
+                infrastructure(self.lab)
+            host.stage("materiali")
+        with phase(11):
+            host.stage("etcd",lambda:self.etcd(None))
+            cid = host.stage("gateway",lambda:self.apisix(True,None))
+            if prova_a2.marker(host,"gateway").exists() and "banche" not in host.state["done"]:
+                self.apisix(True,cid)
+                prova_a2.verify_cut(host,"gateway")
+        with phase(6):
+            host.stage("a2")
+        with phase(7):
+            host.stage("banche")
+        def iam():
+            host.approve_iam()
+            identity = self.iam(None)
+            # These synthetic timer units live in /run, systemd cannot enable them persistently.
+            (host.root/"renewals").mkdir(mode=0o700, exist_ok=True)
+            try:
+                refresh(host.draft, installed=host.root)
+            finally:
+                for timer in host.state["done"]["materiali"]:
+                    services.start_timer(timer)
+            return identity
+        with phase(4):
+            host.stage("iam",iam)
+        with phase(11):
+            host.stage("proxy",lambda:self.apisix(False,None))
+            host.stage("control",lambda:self.control(None))
+        with phase(10):
+            try:
+                host.stage("moduli")
+            except prova_a2.AvvioComplete:
+                return
+            raise ValueError("AVVIO non osservato")
 
-    def readers(self):
-        receipt = self.lab/"lettori.json"
-        expected = load(receipt) if receipt.exists() else None
-        save(receipt, evidence.start(self, load(self.h.created/"d213.json"), expected))
+    def complete_window(self):
+        host = self.h
+        with phase(12):
+            refresh(host.created)
+            host.stage("moduli")
+        with phase(16):
+            receipt = host.stage("lettori")
+            save(self.lab/"lettori.json",receipt)
+        with phase(17):
+            host.stage("catalogo")
+        with phase(16):
+            refresh(host.live)
+            host.resume_opening()
+            prova_a2.verify_window(host)
+            check_health(self.lab,0)
 
 
 def verify_readers(root, batch, observe=None):
@@ -693,189 +681,8 @@ def verify_readers(root, batch, observe=None):
     return ids
 
 
-def strict_differences(resources, get, matches, differences):
-    lines = []
-    for item in resources:
-        live = get(item)
-        if not matches(item["kind"], live, item["body"]):
-            fields = [re.sub(r"[^A-Za-z0-9_.$\[\]-]", "_", path.split(":")[0])[:80]
-                      for path in differences(live, item["body"], exact=True)[:4]]
-            lines.append(f"{item['kind']}/{item['id']} campi={','.join(fields)}")
-    return lines
-
-
-def publish(root, site, out, stage):
-    """A2 selectors and relay. Use the ordinary installation policy in both stages."""
-    tools = REPO/"tools"
-    sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
-    try:
-        from gateway_admin import connect
-        from gateway_operation import (chatbot_routes, publish_ingress, conforms, body_of, uninstalled_services,
-                                       window_matches, field_differences)
-    finally:
-        del sys.path[:2]
-    profile = first_site.gateway_admin(site)
-    require(site["domain"].endswith(".test") and stage in ("AVVIO", "APERTO"), "Pubblicazione laboratorio")
-    bundle = load(out/"gateway.json")
-    require(ontopia.file_hash(out/"gateway.json") == load(out/"d213.json")["access"]["files"]["gateway.json"],
-            "Impronta Gateway")
-    resources = bundle["resources"]
-    chatbot_routes(bundle, profile["values"], stage, uninstalled_services(root) if stage == "AVVIO" else ())
-    relay = foundation.ingress_rows(site, resources, stage=stage)
-    require(relay, "Nessun ingresso pubblico")
-    from tools.site_profile import first_features
-    if first_features.enabled("csvPublicLinks"):
-        public = {row["id"] for row in relay}
-        require(("public-open-data-object-refusal" in public) == (stage == "APERTO")
-                and not any(rid.startswith(("row-model-udp-onboarding-references", "row-model-reference-definitions",
-                                               "ths-reference-doubts-")) for rid in public), "Esposizione pubblica discordante")
-    with connect(profile) as (admin, identity):
-        require(identity["cid"] == load(root/"gateway.cid"), "Gateway sostituito")
-        answers = {}
-        for item in resources:
-            current = admin.get(item)
-            if not conforms(current, item["body"]):
-                answers[item["kind"], item["id"]] = admin.write(item, item["body"])
-        active = admin.list_routes()
-        wanted = {r["id"]:r["body"] for r in resources if r["kind"] == "routes"}
-        require(active.keys() == wanted.keys() and all(conforms(body_of(active[k]), body)
-                for k, body in wanted.items()), "Rotte Gateway discordanti")
-        # The installer refuses every field APISIX adds or rewrites. Name them all in one run, never their values.
-        different = strict_differences(resources, admin.get, window_matches, field_differences)
-        # The write answer is checked too: APISIX can rewrite a field there and restore it when read.
-        written = [item for item in resources if (item["kind"], item["id"]) in answers]
-        different += ["scrittura "+line for line in strict_differences(
-            written, lambda item: answers[item["kind"], item["id"]], window_matches, field_differences)]
-        for line in different:
-            print("Motivo Gateway", line, flush=True)
-        require(not different, "Risorse Gateway diverse da quelle scritte")
-    publish_ingress(dict(path=str(root/"new/public/apisix.yaml")), relay, site["domain"])
-
-
-def install(root, out, name):
-    # Readers hold sessions on these databases. Like the installer, do not plan an accepted module again.
-    if (root/(name+".receipt")).exists() and any((root/(role+".cid")).exists() for role in READERS):
-        return
-    p = load(out/(name+".json"))
-    result = apply(root, name, install_operation, p, "READY")
-    save(root/(name+".receipt"), result)
-
-
-def revoke(out, role):
-    user = "read_"+role
-    if role == "csv":
-        role = "onboarding"
-    peer = load(out/"d213.json")["instanceReceipt"]
-    require(role in ("semantic", "onboarding", "udp", "ingestion") and instance.system_id(peer, peer["postgresCid"]) == peer["system"],
-            "Destinazione lettore")
-    sql = rf"""SELECT 'ALTER ROLE {user} NOLOGIN PASSWORD NULL'
-        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
-    SELECT 'REVOKE CONNECT ON DATABASE new_{role} FROM {user}'
-        WHERE EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
-    """
-    run(*instance.local(peer,peer["postgresCid"]), "-d","postgres",data=sql.encode())
-
-
-@contextmanager
 def reader(root, out, role):
-    batch = load(out/"d213.json")
-    peer = batch["instanceReceipt"]
-    require(peer == instance.approved(dict(instanceSha256=peer["planSha256"], journal=peer["journal"])),
-            "PG receipt")
-    cid = peer["postgresCid"]
-    require(instance.system_id(peer, cid) == peer["system"], "PG identity")
-    from scripts.a5.lettura import projection
-    require(role in ("semantic","onboarding"), "Lettore di installazione")
-    target = role
-    db = batch["receipts"][target]["database"]
-    schema, tables = projection(role)
-    user = "read_"+role
-    password = key(root/user).decode()
-    require(db == "new_"+target and target in ("semantic","onboarding","udp","ingestion"), "Banca osservatore")
-    sql = rf"""BEGIN;
-    SELECT 'CREATE ROLE {user} NOLOGIN NOINHERIT' WHERE NOT EXISTS
-      (SELECT FROM pg_roles WHERE rolname='{user}') \gexec
-    SELECT format('ALTER ROLE {user} LOGIN PASSWORD %L VALID UNTIL %L',
-                  '{password}', now()+interval '30 minutes') \gexec
-    ALTER ROLE {user} SET default_transaction_read_only=on;
-    GRANT CONNECT ON DATABASE {db} TO {user};
-    GRANT USAGE ON SCHEMA {schema} TO {user};
-    GRANT SELECT ON {','.join(schema+'.'+t for t in tables)} TO {user};
-    COMMIT;"""
-    ip = docker("inspect","-f",'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',cid)
-    service = root/(role+".conf")
-    put(service, (f"[lab_{role}]\nhost={peer['container']}\nhostaddr={ip}\nuser={user}\n"
-                  f"dbname={db}\npassword={password}\nsslmode=verify-full\nsslrootcert={root}/new/ca.pem\n").encode())
-    previous = os.environ.get("PGSERVICEFILE")
-    try:
-        run(*instance.local(peer,cid), "-d",db,data=sql.encode())
-        os.environ["PGSERVICEFILE"] = str(service)
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("PGSERVICEFILE", None)
-        else:
-            os.environ["PGSERVICEFILE"] = previous
-        revoke(out,role)
-
-
-def permissions(root, site, out, initial=False, check=False, prepare_after=None):
-    from prova_iam import Lab
-    from tools.site_profile import authorization_step as step
-    lab = Lab(root, site)
-    plan = load(out/"authorization.json")
-    require(ontopia.file_hash(out/"authorization.json") == load(out/"d213.json")["access"]["files"]["authorization.json"],
-            "Piano Authorization")
-
-    def snapshot():
-        with reader(root, out, "onboarding"):
-            return json.loads(run("psql","-XwqAt","-v","ON_ERROR_STOP=1","-d","service=lab_onboarding",
-                                  "-f",HERE/"site_authorization.sql"))
-
-    return align(root, lab, plan, snapshot, initial, check, prepare_after)
-
-
-def align(root, lab, plan, snapshot, initial=False, check=False, prepare_after=None):
-    from tools.site_profile import authorization_step as step
-
-    def request(action):
-        return step.administrative(action, lab.internal, lab.bearer, lab.send)
-
-    with step.wait_budget(root/"authorization.wait"):
-        for _ in range(2*plan["confirmations"]+9):
-            iam = lab.iam_state(plan)
-            if not iam["bootstrap"]:
-                # Administrative GETs open new sessions. Persist the verified
-                # closure before issuing any new THS login.
-                stamp = contract.digest(plan).encode()
-                closed = root/"bootstrap-session.closed"
-                if not check:
-                    put(root/"bootstrap-scope.removed", stamp)
-                    if iam["bootstrapSessionClosed"]:
-                        put(closed, stamp)
-                if closed.exists():
-                    require(not closed.is_symlink() and closed.read_bytes() == stamp, "Ricevuta sessione diversa")
-                    iam["bootstrapSessionClosed"] = True
-            action = step.advance(plan, snapshot, iam, request,
-                                  check=check or initial, prepare_after=prepare_after)
-            op = action["action"]
-            print("Authorization", op, flush=True)
-            if op == "ALIGNED" or initial and op in ("PREPARE", "HUMAN_THS", "CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
-                if initial and not check:
-                    lab.close_session()  # The read-back itself used a new THS login.
-                return
-            if check:
-                raise TimeoutError
-            if op in ("CHANGES_REQUESTED", "NEW_PREPARATION_REQUIRED"):
-                raise TimeoutError
-            lab.execute(action, plan)
-        raise TimeoutError
-
-
-def live(root, cfg, out):
-    batch = load(out/"d213.json")
-    with reader(root, out, "semantic"):
-        return generate(root, cfg, "live", instanceReceipt=batch["instanceReceipt"], bootstrapReceipts=batch["receipts"])
+    return lettura.service(root/"new", load(out/"d213.json"), role, "lab_"+role)
 
 
 def health(out, name, *, expected_image=None):
@@ -893,46 +700,19 @@ def health(out, name, *, expected_image=None):
             raise TimeoutError
 
 
-def check_health(root):
-    """Il banco installa i cinque moduli, senza l'avvio systemd del sito A5."""
+def check_health(root, code):
+    """Observe MCP before the interruption, while stopped and after A5 resumes."""
     from scripts.a5 import salute
-    from prova_percorso import restart_module
     base = root/"new"
     live = base/"servizi/live"
     live.mkdir(parents=True, exist_ok=True)
     put(live/"d213.json", (root/"live/d213.json").read_bytes())
     command = salute.configure(base, code_root(root), dict(disabled="banco senza copie"))
-    plan = load(root/"live/mcp.json")
-    rt = instance.Docker(plan)
-    doc = rt.inspect(plan["container"])
-    cid = doc["Id"]
-    require(doc["Image"] == plan["ci"]["imageId"] and doc["State"]["Running"] and
-            doc["Config"]["Labels"]["ouf.install.plan"] == load(root/"mcp.approval")["stamp"],
-            "MCP estraneo")
-
-    def expect_health(code):
-        result = subprocess.run([command, "moduli"], capture_output=True, text=True, timeout=75)
-        label = "fermo" if code else "sano"
-        require(result.returncode == code and "OUF moduli — "+label in result.stdout
-                and "Disponibilità mcp — "+label in result.stdout, "ouf-salute "+label)
-        print("ouf-salute moduli", label, flush=True)
-
-    expect_health(0)
-    rt.stop(cid)
-    try:
-        expect_health(2)
-    finally:
-        restart_module(root, plan, rt, doc, doc["State"]["StartedAt"], lambda: rt.start(cid))
-        until = time.monotonic()+60
-    while True:
-        try:
-            health(root/"live", "mcp")
-            break
-        except TimeoutError:
-            if time.monotonic() >= until:
-                raise
-            time.sleep(1)
-    expect_health(0)
+    result = subprocess.run([command, "moduli"], capture_output=True, text=True, timeout=75)
+    label = "fermo" if code else "sano"
+    require(result.returncode == code and "OUF moduli — "+label in result.stdout
+            and "Disponibilità mcp — "+label in result.stdout, "ouf-salute "+label)
+    print("ouf-salute moduli", label, flush=True)
 
 
 def command_difference(command, raw):
@@ -1111,6 +891,39 @@ def verified_authority(root, site, *, initial=False):
     return tx["new"]
 
 
+def connection_limits(root, peer):
+    from tools.module_release.pg_capacity import CONNECTIONS
+    roles = {k:v[1] for k,v in peer["databaseRoles"].items()}
+    roles.update({"evidence_"+k:v for k,v in peer["evidenceRoles"].items()})
+    require(roles.keys() == CONNECTIONS.keys() and len(set(roles.values())) == len(roles),
+            "Inventario ruoli PostgreSQL")
+    actual = json.loads(lab_query(root, "onboarding",
+        "SELECT json_object_agg(rolname,rolconnlimit) FROM pg_catalog.pg_roles"))
+    require(all(actual.get(user) == CONNECTIONS[k] for k,user in roles.items()),
+            "Limiti di connessione PostgreSQL discordanti")
+
+
+def audit_result(doc):
+    from tools.collaudo.report import display
+    display(doc)
+    if doc["codice"] == 75:
+        raise TimeoutError
+    require(doc["codice"] == 0, "Configurazione diversa dalla distinta")
+
+
+def collaudo(root):
+    from tools.collaudo import main
+    audit_result(main.run(root, "leggi", bench=True))
+
+
+def verify_application(root, report, src, receipt):
+    from tools.collaudo.main import application
+    path = root/"ricevuta-percorso.json"
+    save(path, receipt)
+    report.pins["distinta"] = contract.digest(src.batch)
+    application(report, path, src)
+
+
 def check(root, site, label, ca):
     from tools.site_profile import ontopia_check
     out = root/"live"
@@ -1134,6 +947,7 @@ def check(root, site, label, ca):
         from tools.site_profile import keycloak
         peer = load(out/"d213.json")["instanceReceipt"]
         keycloak.verify(site, peer)
+        connection_limits(root, peer)
         require(instance.system_id(peer,peer["postgresCid"]) == peer["system"] != peer["sourceSystem"], "PostgreSQL")
 
     def storage():
@@ -1143,32 +957,20 @@ def check(root, site, label, ca):
         doc = load(folder/profile["configDir"]/"s3.json")
         sea.g.verify(profile,doc,False)
 
-    def collaudo():
-        from tools.collaudo import checks as audit, prove_network
+    def transport():
+        from tools.collaudo import prove_network
         from tools.collaudo.wire import Patience
         from tools.collaudo.readers import Installed
-        from tools.collaudo.report import Report, display
+        from tools.collaudo.report import Report
         src = Installed(root, bench=True)
-        report = Report("configurazione installata")
-        with report.reading(2, "Gateway e relay"):
-            audit.routes(src, report)
+        report = Report("Gateway verso MCP")
         with report.reading(3, "Gateway verso MCP"):
             prove_network.mcp_transport(src, src.tls_table(), report, Patience())
-        audit.databases(src, report)
-        with report.reading(6, "deposito"):
-            audit.storage(src, report)
-        with report.reading(7, "protezioni contenitori"):
-            audit.containers(src, report)
-        doc = report.result()
-        display(doc)
-        if doc["codice"] in (2, 3):
-            raise ValueError("Configurazione diversa dalla distinta")
-        if doc["codice"] == 75:
-            raise TimeoutError
+        audit_result(report.result())
 
-    checks.update(lettori=lambda:verify_readers(root, load(out/"d213.json")), configurazione_installata=collaudo, postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
+    checks.update(lettori=lambda:verify_readers(root, load(out/"d213.json")), configurazione_installata=lambda:collaudo(root), trasporto=transport, postgres=postgres, seaweedfs=storage, M8_TLS=m8, gateway=lambda:site_access.live(
                       site, root/"new", successor=ca, initial=True),
-                  tokens=lambda:refresh(root/"created"), authorization=lambda:permissions(root,site,out,check=True),
+                  tokens=lambda:refresh(root/"created"), authorization=lambda:Laboratory(root,site,load(root/"lock.json"),label).h.authorization(True),
                   catalogo=publication, separazione=lambda:separation(root,site,label))
     missing = []
     for name, probe in checks.items():
@@ -1252,16 +1054,17 @@ def stop(root, label):
     if (root/"authority-start.json").exists():
         run("systemctl", "stop", "ouf-certificati.timer")
         run("systemctl", "stop", "ouf-certificati.service")
+    work = root/"new/servizi"
     for name in reversed(MODULES):
-        path = root/(name+".approval")
+        path = work/("rilascio-"+name+".sha256")
         if path.exists():
-            stop_label("ouf.install.plan="+load(path)["stamp"])
+            stop_label("ouf.install.plan="+path.read_text().strip())
     stop_label(label)
     owner = root/"new"/root.name/"owner.json"
     if owner.exists():
         stop_label(sea.g.LABEL+"="+load(owner)["nonce"])
-    if (root/"instance.approval").exists():
-        stop_label("ouf.postgres.plan="+load(root/"instance.approval")["stamp"])
+    if (work/"rilascio-banche.sha256").exists():
+        stop_label("ouf.postgres.plan="+contract.digest(load(draft)["instancePlan"]))
 
 
 def memory_read(folder, assigned):
@@ -1511,9 +1314,8 @@ def pause_discovery(root,pilot):
     doc = rt.inspect(plan["container"])
     cid = doc["Id"]
     containers = set(docker("ps","-q","--no-trunc").splitlines())
-    require(cid in containers and doc["Image"] == plan["ci"]["imageId"]
-            and doc["Config"]["Labels"]["ouf.install.plan"] == load(root/"udp.approval")["stamp"],
-            "Servizio estraneo")
+    require(cid in containers and doc["State"]["Running"], "Servizio fermo")
+    batch = csv.installed_module(root/"created","udp",doc)
     with reference_users(root) as users, revoke_during_pause(users) as revoke:
         try:
             docker("stop","--time","15",cid,timeout=30)
@@ -1529,7 +1331,7 @@ def pause_discovery(root,pilot):
             slow,fast = saturation(pilot,state)
             revoke()
         finally:
-            csv.restart_module(root, plan, rt, doc, doc["State"]["StartedAt"], lambda: docker("start",cid))
+            csv.resume_module(batch,"udp",rt,(cid,doc["State"]["StartedAt"]))
             pilot.retry(lambda:health(root/"created","udp"))
     gradual_recovery(pilot,state,slow,fast)
     pilot.mark("saturazione")
@@ -2027,7 +1829,7 @@ def main():
         print(json.dumps(template(),indent=2))
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=STEPS)
+    parser.add_argument("step", choices=[*STEPS,"finestra"])
     parser.add_argument("--name", required=True)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--initial-ca", action="store_true")
@@ -2062,69 +1864,34 @@ def main():
                 prepare(root,cfg,label)
             return
         site = load(root/"new/inbox/sito.json")
-        if args.step == "distinta":
-            with phase(1):
-                generate(root,cfg,"draft")
-                catalog_binding(root)
-            return
-        hostnames(root,site)
-        if (root/"created").is_dir():
-            for role in ("onboarding","semantic","udp","ingestion","csv"):
-                if role in ("onboarding","semantic") or (root/("read_"+role)).exists():
-                    revoke(root/"created",role)
-        if args.step == "accendi":
+        if args.step in ("distinta","accendi","permessi","finestra"):
             service = Laboratory(root, site, cfg, label)
-            infrastructure(root)
-            with phase(5):
-                timers = services.materials(service.h)
-            with phase(11):
-                service.gateway()
-            out = databases(root,cfg)
-            service.postgres(load(out/"d213.json")["instanceReceipt"]["postgresCid"])
-            with phase(4):
-                from prova_iam import Lab
-                service.iam(None)
-                Lab(root, site).iam_state(load(out/"authorization.json"))
-                refresh(out)
-                for timer in timers:
-                    services.start_timer(timer)
-            with phase(11):
-                service.apisix(False, None)
-                service.control(None)
-            with phase(10):
-                install(root,out,"onboarding")
-            with phase(11):
-                publish(root, site, out, "AVVIO")
+            host = service.h
+            host.step, host.prepare_after = args.step, args.prepare_after
+            if args.step == "distinta":
+                require(not any(os.path.lexists(p) for p in (services.A2,"/etc/sudoers.d/ouf-a2")),
+                        "Esecutore A2 preesistente")
+                with phase(1):
+                    host.stage("distinta", lambda:contract.digest(host.compile(host.draft)))
+                    catalog_binding(root)
+                return
+            host.verify_draft()
+            if args.step == "finestra":
+                return prova_a2.verify_window(host)
+        hostnames(root,site)
+        if (root/"created/d213.json").exists():
+            for role in ("onboarding","semantic"):
+                lettura.revoke(load(root/"created/d213.json"), role)
+        if args.step == "accendi":
+            service.start_window()
         elif args.step == "permessi":
-            out = root/"created"
-            with phase(12):
-                permissions(root,site,out,initial=True)
-            with phase(13):
-                install(root,out,"semantic")
-            with phase(14):
-                for name in ("udp","ingestion"):
-                    install(root,out,name)
-            with phase(15):
-                refresh(out)
-                permissions(root,site,out,prepare_after=args.prepare_after)
-            with phase(16):
-                service = Laboratory(root, site, cfg, label)
-                service.m8(None)
-                service.readers()
-            with phase(17):
-                final = live(root,cfg,out)
-            with phase(16):
-                refresh(final)
-                install(root,final,"mcp")
-                endpoints.ready(lambda: service.m8(None, operational=True))
-                publish(root, site, final, "APERTO")
+            service.complete_window()
             # All client namespaces now exist. Run the same control as the boot timer.
             control = subprocess.run([root/"ouf-certificati", "controlla"], timeout=600, capture_output=True)
             for name, row in load(root/"new/tls.json")["rows"].items():
                 if row["adapter"] == "internal":
                     tls_reason(transaction(root, name))
             diagnostics.check_child(control, pending=True)
-            check_health(root)
             if first_features.live_catalog(site):
                 from tools.ontopia_egress import live as catalog_owner
                 if not (root/"porta.json").exists():
@@ -2178,9 +1945,12 @@ def main():
                 seed = load(root/"seme.json")
                 require(re.fullmatch("[0-9a-f]{32}",seed), "Seme non valido")
                 print("Seme",seed,flush=True)
-            with rotation(Installed(root, bench=True), Lab(root, site), Patience()):
-                audit.human(report, prova_percorso.run(root, site, refresh, phase,
-                            lab=sys.modules[__name__] if first_features.live_catalog(site) else None))
+            src = Installed(root, bench=True)
+            with rotation(src, Lab(root, site), Patience()):
+                lot, receipt = prova_percorso.run(root, site, refresh, phase,
+                            lab=sys.modules[__name__] if first_features.live_catalog(site) else None)
+                audit.human(report, lot)
+                verify_application(root, report, src, receipt)
             doc = report.result()
             display(doc)
             require(doc["codice"] == 0, "Verificare il percorso umano")

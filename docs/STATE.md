@@ -2,6 +2,9 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - [Task 1314, prova generale sulla finestra A5](OUF_PROVA_GENERALE_1314.md).
+La suite offline ha superato 418 prove con quattro salti. Su GitHub restano da verificare i sei rientri, i limiti PostgreSQL, le risposte APISIX, il lotto UDP e le durate delle fasi.
+
 31 dicembre 2026 - [Task 1307, macchina sintetica](OUF_PROVA_MACCHINA_1307.md).
 Ripresa HUMAN, gate, timer, TLS, collector e grant verificati offline.
 Da provare i riavvii reali e il collaudo di installazione. Pratica e lotto UDP restano fuori da questa prova.

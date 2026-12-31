@@ -738,7 +738,7 @@ class Host:
         profile.sync_dir(self.root)
         profile.save(self.journal, data)
 
-    def compile(self, folder):
+    def compile(self, folder, *, bench=False):
         cfg = self.cfg
         # A vote or a temporary outage must not rerun five archive extractions
         # and a JVM for each already completed stage. Bind the entire output.
@@ -785,7 +785,7 @@ class Host:
             require(contract.digest(draft) == self.state["done"]["distinta"], "Distinta cambiata")
             baseline = draft["ontopia"]
         with contextlib.redirect_stderr(io.StringIO()):
-            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline, propagate=True)
+            result = d213.main(list(map(str, [*args, cfg["site"], folder])), baseline_frame=baseline, propagate=True, bench=bench)
         if result == 75:
             raise TimeoutError
         require(result == 0, "Verificare distinta, sorgenti e ricevute con tools.site_profile.d213")

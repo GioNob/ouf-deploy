@@ -192,7 +192,7 @@ class Installed:
                       (g.class='pg_class'::regclass AND g.privilege='SELECT'
                        AND g.oid IN (SELECT oid FROM pg_class WHERE relname IN {tables}))))"""
                     statement = statement.replace("/* reader grants */", allowed)
-        reader = "read_"+module if self.bench else reader_name(module, rec)
+        reader = reader_name(module, rec)
         args = [*instance.local(peer, cid), "-d", db, "-v", "VERBOSITY=verbose", "-v", "role="+role,
                 "-v", "reader="+reader, "-v", "oid="+str(rec["databaseOid"])]
         if statement == flyway.SQL:
@@ -291,10 +291,6 @@ ROLLBACK;""")
         def check_public():
             expect(set(public) == {"routes", "ssls"} and public["routes"] == ingress_rows(self.site, bundle["resources"]),
                    "filtro pubblico diverso dal catalogo, verificare anche host, metodi e destinazione")
-        if self.bench:
-            from tools.site_profile.first_site import gateway_admin
-            profile = gateway_admin(self.site)
-
         # A2 ha import assoluti come programma autonomo.
         tools = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
@@ -305,15 +301,14 @@ ROLLBACK;""")
             from mandate import Held as GatewayHeld
         finally:
             del sys.path[:2]
-        if not self.bench:
-            cfg = json.loads(read(self.out/"a2.json"))
-            profile = cfg["gateway"]
-            expect(cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
-                   "profilo Gateway diverso, controllare A2")
-            try:
-                chatbot_routes(bundle, profile["values"], "APERTO")
-            except GatewayHeld:
-                raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
+        cfg = json.loads(read(self.out/"a2.json"))
+        profile = cfg["gateway"]
+        expect(cfg["d213Gateway"]["sha256"] == self.files["gateway.json"],
+               "profilo Gateway diverso, controllare A2")
+        try:
+            chatbot_routes(bundle, profile["values"], "APERTO")
+        except GatewayHeld:
+            raise Drift("rotte non coperte dal contratto A2, verificare la fase di apertura") from None
         expect(valid_profile(profile) and profile["dockerSocket"] == self.site["dockerSocket"],
                "profilo Gateway diverso, controllare A2")
         self.disabled_routes = {r["id"] for r in bundle["resources"]

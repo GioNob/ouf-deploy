@@ -1908,3 +1908,9 @@ di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.
 [Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
 A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
 Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.
+
+## 31 dicembre 2026 · Prova generale A5, task 1314
+
+[Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
+Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
+Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.
