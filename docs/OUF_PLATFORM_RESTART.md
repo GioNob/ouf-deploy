@@ -173,12 +173,11 @@ Il controller verifica nel namespace che il PID 1 sia la shell del cancello, con
 
 La sonda `actuator` esegue la GET sul loopback del container al percorso dichiarato. Accetta i
 codici elencati in `acceptStatus`. Se il profilo dichiara `jsonStatus`, il campo `status`
-dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. Per ogni
-modulo Java a cancello, la barriera richiede anche la prova del marker Spring `Started`. Per una
-generazione priva di prova il controller cerca il marker nei log del CID a partire dal suo
-`StartedAt` Docker. Un nuovo apply può riusare la prova nelle ricevute private di avvio per la
-stessa coppia CID e `StartedAt`, anche dopo la rotazione dei log. La sonda e le verifiche di
-identità del processo e della generazione si ripetono. La ricevuta registra `javaStartedAt`.
+dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. I moduli
+Java rispondono `UP` solo ad avvio concluso, perché la loro sonda comprende `readinessState` di Spring.
+I log non fanno da prova: dopo uno stacco della corrente possono contenere byte nulli e Docker non li
+legge più. La sonda e le verifiche di
+identità del processo e della generazione si ripetono.
 Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra prima di
 ricalcolare l’hash.
 

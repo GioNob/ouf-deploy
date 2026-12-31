@@ -86,7 +86,7 @@ class Cycle:
         self.units = units
         raw = json.dumps(dict(containers=self.photo, units=units), indent=2, sort_keys=True).encode() + b"\n"
         self.state = dict(id=uuid.uuid4().hex, phase="stopping", hash=sha(raw), config=sha(canonical(self.cfg)),
-                          boot=self.boot, starts={}, java={}, since={r["cid"]: r["startedAt"] for r in rows})
+                          boot=self.boot, starts={}, since={r["cid"]: r["startedAt"] for r in rows})
         return raw
 
     @property
@@ -283,7 +283,7 @@ class Cycle:
         if fresh:
             raw = self.capture(live, units)
         elif reboot:
-            self.state.update(starts={}, java={}, seen={}, runners=[])
+            self.state.update(starts={}, seen={}, runners=[])
         self.expected = {s["name"]: s for s in self.photo}
         rows = self.inventory(starting=not stop)
         ctl = PowerController(self, rows)

@@ -406,7 +406,6 @@ class PowerCuts(unittest.TestCase):
                     engine.child = "restarting" if frame[1] == 1 else "application"
                 engine.command = command
                 engine.gate_state = lambda *args: ((process["startedAt"], 42), engine.child)
-                engine.java_started = lambda *args: True
                 stack.enter_context(patch.object(identity, "release_locks", return_value=contextlib.nullcontext()))
                 stack.enter_context(patch.object(identity, "resolve", resolve))
                 stack.enter_context(patch.object(identity, "read", side_effect=lambda path: json.loads(path.read_bytes())))

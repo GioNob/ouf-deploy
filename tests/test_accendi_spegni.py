@@ -88,9 +88,6 @@ class FakeDocker:
         row = self.rows[step["containerName"]]
         return (row["startedAt"], row["pid"]), "application" if row["opened"] else "armed"
 
-    def java_started(self, cid, since, deadline):
-        return self.find(cid)["opened"]
-
     def postgres_ready(self, cid, port, deadline):
         return self.find(cid)["running"]
 

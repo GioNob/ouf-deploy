@@ -491,7 +491,7 @@ class PowerController(controller.Controller):
         self.cycle.say(f"Apro il cancello di {step['containerName']} una sola volta")
         super().signal_gate(step, generation, deadline, event)
 
-    def level(self, action, steps, report, generations, gate_deadlines, started):
+    def level(self, action, steps, report, generations, gate_deadlines):
         step = steps[0].copy()
         row = step["observation"]
         cycle, label = self.cycle, row["name"]
@@ -510,15 +510,10 @@ class PowerController(controller.Controller):
                     if left <= 0:
                         raise Unavailable("pubblicazioni in /run mancanti, verificare " + ", ".join(missing))
                     self.sleep(min(2, left))
-            proof = cycle.state["java"].get(row["cid"])
-            if proof:
-                started.add((row["cid"], proof))
-        super().level(action, [step], report, generations, gate_deadlines, started)
+        super().level(action, [step], report, generations, gate_deadlines)
         self.processes.update(generations)
         if action == "start":
             cycle.state.setdefault("seen", {})[row["cid"]] = self.processes[label][0]
-        for cid, since in started:
-            cycle.state["java"][cid] = since
         cycle.state["last"] = label
         cycle.save()
         cycle.say(f"{label} verificato in {self.clock()-start:.1f} s")

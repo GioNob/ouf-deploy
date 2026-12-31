@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import socket
 import ssl
-import stat
 import sys
 import time
 import uuid
@@ -149,41 +148,6 @@ class Boot:
                 result["deferred"] = True
                 phase = "deferred"
         save(self.path, dict(self.binding, phase=phase))
-
-
-def started_proofs(directory, wanted):
-    """Recover confirmed Started events from the controller's private start receipts."""
-    found = set()
-    if not wanted:
-        return found
-    for path in Path(directory).iterdir():
-        if path.suffix != ".json" or not path.name.startswith(("apply-", "boot-")):
-            continue
-        try:
-            if not stat.S_ISREG(path.lstat().st_mode):
-                continue
-            with path.open("rb") as stream:
-                raw = stream.read((8 << 20) + 1)
-            if len(raw) > 8 << 20:
-                continue
-            report = json.loads(raw, object_pairs_hook=unique)
-            if (report["schema"] != "ouf.platform-restart-receipt.v1"
-                    or report["action"] != "start" or report["mode"] not in ("apply", "boot")
-                    or report["status"] not in ("HELD", "RETRY", "SUCCEEDED")):
-                continue
-            cids = {step["containerName"]: step["observation"]["cid"]
-                    for step in report["plan"]["steps"]}
-            # A later level can hold the run after this generation has been confirmed.
-            proofs = {(cids[event["container"]], event["javaStartedAt"])
-                      for event in report["events"]
-                      if event.get("operation") == "readiness" and event.get("outcome") == "UP"
-                      and "javaStartedAt" in event}
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, Held):
-            continue
-        found.update(wanted & proofs)
-        if found == wanted:
-            break
-    return found
 
 
 def java_gate(gate):
@@ -502,7 +466,7 @@ class Controller:
     def signal_gate(self, step, generation, deadline, event):
         self.docker.command("kill", "--signal=USR1", step["observation"]["cid"], deadline=deadline)
 
-    def gated_ready(self, step, member, generation, deadline, *, check_started=False):
+    def gated_ready(self, step, member, generation, deadline):
         require(self.clock() < deadline, "READINESS_NOT_UP")
         try:
             observed, state = self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
@@ -520,10 +484,6 @@ class Controller:
             return False
         if not application_ready(generation[1], probe, min(remaining, probe["timeoutSeconds"])):
             return False
-        if check_started:
-            require(self.clock() < deadline, "READINESS_NOT_UP")
-            if not self.docker.java_started(step["observation"]["cid"], generation[0], deadline):
-                return False
         require(self.clock() < deadline, "READINESS_NOT_UP")
         try:
             confirmed = self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
@@ -544,7 +504,7 @@ class Controller:
     def change(self, action, step, deadline):
         self.docker.change(action, step["observation"]["cid"], deadline)
 
-    def level(self, action, steps, report, generations, gate_deadlines, started):
+    def level(self, action, steps, report, generations, gate_deadlines):
         number = steps[0]["level"]
         deadline = self.clock() + self.cfg["levels"][number - 1]["timeoutSeconds"]
         stability = {}
@@ -608,19 +568,13 @@ class Controller:
                 member = self.members[name]
                 if name in generations:
                     limit = gate_deadlines.get(name, deadline)
-                    since, _ = generations[name]
-                    key = (step["observation"]["cid"], since)
-                    java = java_gate(self.gates[name])
-                    ready = self.gated_ready(step, member, generations[name], limit,
-                                             check_started=java and key not in started)
+                    # The log is no proof: after a power cut it can be unreadable. A Java service answers UP
+                    # only when its startup is complete, because Spring's readinessState is part of the probe.
+                    ready = self.gated_ready(step, member, generations[name], limit)
                     if ready and name in gate_deadlines:
                         del gate_deadlines[name]
-                        proof = dict(at=stamp(), level=number, container=name, operation="readiness",
-                                     pid1=self.gates[name]["command"][0], outcome="UP")
-                        if java:
-                            started.add(key)
-                            proof["javaStartedAt"] = since
-                        report["events"].append(proof)
+                        report["events"].append(dict(at=stamp(), level=number, container=name, operation="readiness",
+                                                     pid1=self.gates[name]["command"][0], outcome="UP"))
                     else:
                         require(self.clock() < limit, "READINESS_NOT_UP")
                 else:
@@ -644,11 +598,6 @@ class Controller:
 
     def execute(self, plan, report, boot):
         action = plan["action"]
-        java_names = {name for name, gate in self.gates.items() if java_gate(gate)}
-        wanted = {(step["observation"]["cid"], step["observation"]["startedAt"])
-                  for step in plan["steps"] if action == "start" and step["operation"] == "skip"
-                  and step["containerName"] in java_names}
-        started = started_proofs(self.cfg["receipts"], wanted)
         levels = list(dict.fromkeys(s["level"] for s in plan["steps"]))
         for number in levels:
             steps = [s for s in plan["steps"] if s["level"] == number]
@@ -657,7 +606,7 @@ class Controller:
                     and any(s["containerName"] == self.cfg["generation"]["roles"]["semantic"] for s in steps)):
                 from . import mirror
                 require(len(steps) == 1, "GENERATION_ORDER")
-                if mirror.ordered(self, steps[0], report, started):
+                if mirror.ordered(self, steps[0], report):
                     report["events"].append(dict(at=stamp(), level=number, outcome="verified"))
                     continue
             delays = self.cfg["bootRetryDelaysSeconds"] if boot else []
@@ -674,7 +623,7 @@ class Controller:
                         for old, new in zip(plan["steps"], current["steps"], strict=True):
                             require(old["observation"]["cid"] == new["observation"]["cid"], "TARGET_CHANGED")
                         steps = [s for s in current["steps"] if s["level"] == number]
-                    self.level(action, steps, report, generations, gate_deadlines, started)
+                    self.level(action, steps, report, generations, gate_deadlines)
                 except Held as error:
                     report["events"].append(dict(at=stamp(), level=number, attempt=attempt + 1,
                                                  container=report["container"], reason=str(error)))

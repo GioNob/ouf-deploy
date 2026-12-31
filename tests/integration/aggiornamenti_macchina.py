@@ -126,7 +126,8 @@ def prepare(root, code, nonce, modules, revision):
     policy = identity.read(A2/"profile.json")
     prior = policy.get("moduleReleases", {})
     require(bool(prior) == (revision > 1) and "d213Gateway" in policy)
-    signer = aggiorna.signing(work, prior)
+    # As for a real operator, the private key stays outside every folder that the copies include.
+    signer = aggiorna.signing(WITNESS.parent/"firma", root.name)
     for i, module in enumerate(modules, 1):
         p = policy["modules"][module]
         require(p["inbox"] == str(root/"inbox") and p["journal"] == str(root/"journal"))

@@ -29,8 +29,6 @@ GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .Sta
 BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")
 BASELINE_INSPECT = "[" + ",".join("{{json ." + field + "}}" for field in BASELINE_FIELDS) + "]"
 IMAGE_LAUNCH = '[{{json .Id}},{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Config.Env}}]'
-START_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
-JAVA_STARTED = re.compile(r"\bStarted [\w.$]+ in [0-9]+(?:\.[0-9]+)? seconds?\b")
 
 
 class GateHeld(Held):
@@ -180,13 +178,6 @@ class Docker:
         found, entry, cmd, env = json.loads(raw)
         require(found == image, "RELEASE_IMAGE_MISMATCH")
         return dict(Entrypoint=entry, Cmd=cmd, Env=env)
-
-    def java_started(self, cid, since, deadline):
-        if not (HEX.fullmatch(cid) and START_TIME.fullmatch(since)):
-            raise GateHeld("START_GENERATION_INVALID")
-        logs = self._command(("logs", "--since", since, "--tail", "2000", cid), deadline,
-                             stderr=subprocess.STDOUT)
-        return JAVA_STARTED.search(logs) is not None
 
     def gate_state(self, step, gate, deadline):
         cid = step["observation"]["cid"]

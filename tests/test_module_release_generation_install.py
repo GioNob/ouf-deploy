@@ -155,7 +155,6 @@ class FirstInstall(unittest.TestCase):
         engine.release_launch = rt.inspect
         engine.install_frame = lambda cid: (cid, doc["Config"]["Labels"][install.LABEL],
                                             doc["Mounts"], doc["NetworkSettings"]["Networks"])
-        engine.java_started = lambda *_: True
         def docker(cfg):
             engine.cfg = cfg
             return engine

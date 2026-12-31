@@ -574,9 +574,10 @@ ROLLBACK;""")
         return [*sorted(self.batch["recovery"]["services"]), *([] if self.bench else ["sistema"])]
 
     def log(self, name):
-        args = (["journalctl", "--boot", "--no-pager", "--output=cat", "--unit=ouf-*"] if name == "sistema" else
-                ["/usr/bin/docker", "--host", "unix://"+self.site["dockerSocket"], "logs",
-                 self.batch["recovery"]["services"][name]["name"]])
+        if name != "sistema":
+            yield from self.container_log(self.batch["recovery"]["services"][name]["name"])
+            return
+        args = ["journalctl", "--boot", "--no-pager", "--output=cat", "--unit=ouf-*"]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             limit = threading.Timer(300, process.kill)
             limit.start()
@@ -587,6 +588,20 @@ ROLLBACK;""")
                 process.stdout.close()
         if process.returncode:
             raise TimeoutError
+
+    def container_log(self, name):
+        """After a power cut Docker stops at the first damaged line and still reports success. The files have it all."""
+        path = Path(runtime.docker(dict(socket=self.site["dockerSocket"]), "inspect", "-f", "{{.LogPath}}", name).strip())
+        parts = sorted(path.parent.glob(path.name+"*"), reverse=True)
+        expect(path in parts, "registro del servizio assente")
+        for part in parts:
+            with part.open("rb") as stream:
+                for line in iter(lambda: stream.readline(1 << 20), b""):
+                    line = line.replace(b"\0", b"")
+                    try:
+                        yield json.loads(line)["log"].encode(errors="replace")
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        yield line  # Damaged, but its bytes are searched all the same.
 
     def commands(self):
         for path in Path("/proc").glob("[0-9]*/cmdline"):

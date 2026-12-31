@@ -377,9 +377,9 @@ class IntegrationTests(unittest.TestCase):
         p.chat = SimpleNamespace(site={})
         p.batch = dict(readers={role:dict(args=[role]) for role in lab.READERS})
         receipts = {role:dict(cid=role) for role in lab.READERS}
-        plan = digest(["ouf.lab=lab", {}])
-        labels = {role:{"ouf.lab":"lab", "ouf.a5.services":digest([plan, role, [role]])} for role in lab.READERS}
-        with patch.object(check, "load", side_effect=lambda path: receipts if path.name=="lettori.json" else "lab"):
+        plan = "a"*64
+        labels = {role:{"ouf.a5.services":digest([plan, role, [role]])} for role in lab.READERS}
+        with patch.object(check, "load", side_effect=lambda path: receipts if path.name=="lettori.json" else dict(plan=plan)):
             p.reader_labels(labels)
             labels.pop(next(iter(labels)))
             with self.assertRaises(KeyError):

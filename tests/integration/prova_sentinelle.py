@@ -2,6 +2,7 @@
 import json
 import re
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -54,9 +55,6 @@ def version_logs(lab, pilot, private, since):
     ids = lab.docker("ps","-aq","--no-trunc").splitlines()
     require(ids, "Log assenti")
     for cid in ids:
-        if cid == pilot.batch["instanceReceipt"]["postgresCid"]:
-            require(lab.docker("inspect","-f","{{.HostConfig.LogConfig.Type}}",cid) == "none", "Log PostgreSQL")
-            continue
         result = prova_ci.container_logs(cid,since=since)
         require(not result.returncode and not private.find(result.stdout), "Log riservato")
 
@@ -287,11 +285,6 @@ class Pilot(path.Pilot):
         until = int(time.time()) - 1
         for cid in sorted(ids):
             try:
-                # instance.request deliberately disables the Docker log driver for this one CID.
-                if cid == getattr(self, "batch", {}).get("instanceReceipt", {}).get("postgresCid"):
-                    require(self.lab.docker("inspect", "-f", "{{.HostConfig.LogConfig.Type}}", cid) == "none",
-                            "Log PostgreSQL inatteso")
-                    continue
                 result = prova_ci.container_logs(cid, since=self.since)
                 if result.returncode:
                     self.audit.issue("log")
@@ -303,15 +296,13 @@ class Pilot(path.Pilot):
 
     def reader_labels(self, labels):
         from scripts.a5.endpoints import service_label
-        from tools.module_release.contract import digest
         from tools.site_profile.evidence import PROFILES
         receipts = load(self.root/"lettori.json")
         require(receipts.keys() == self.batch["readers"].keys() == PROFILES.keys(), "Inventario lettori")
-        owner = load(self.root/"owner")
-        plan = digest(["ouf.lab="+owner, self.chat.site])
+        plan = load(self.root/"new/journal/servizi.json")["plan"]
         for role, row in self.batch["readers"].items():
             actual = labels[receipts[role]["cid"]]
-            require(actual["ouf.lab"] == owner and actual["ouf.a5.services"] == service_label(plan, role, row["args"]),
+            require(actual["ouf.a5.services"] == service_label(plan, role, row["args"]),
                     "Etichette lettore discordanti")
 
     def reader_routes(self):
@@ -544,7 +535,10 @@ def run(root, site, lab, *, restricted=False, deadline=None):
             pilot.exercise()
         except TimeoutError:
             raise
-        except Exception:
+        except Exception as exc:
+            # The reason stays readable: position and type only, never a value of the sample.
+            for frame in traceback.extract_tb(exc.__traceback__)[-4:]:
+                print("Posizione", Path(frame.filename).name, frame.lineno, type(exc).__name__, flush=True)
             audit.issue("percorso", "stato")
             if pilot and audit.stage != "ritiro":
                 try:

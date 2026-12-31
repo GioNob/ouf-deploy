@@ -689,6 +689,7 @@ class FirstSite(unittest.TestCase):
         self.assertEqual(cycle.call_count, 3)
         self.assertEqual(worker.patient(Mock(side_effect=BlockingIOError), lambda: clock[0], pause), worker.BUSY)
         self.assertLess(clock[0], 45, "The unit would be stopped by its own time limit")
+        self.assertEqual(worker.patient(Mock(side_effect=worker.NotYet), lambda: clock[0], pause), worker.BUSY)
         broken = Mock(side_effect=ValueError)
         with self.assertRaises(ValueError):
             worker.patient(broken, lambda: clock[0], pause)
@@ -722,6 +723,9 @@ class FirstSite(unittest.TestCase):
                 command = run.call_args.args[0]
                 self.assertEqual(command[-4:], [current, "/usr/local/bin/ouf-mcp", "maintenance-worker", "--once"])
                 self.assertIn("10005:10005", command)
+            for state in (dict(running=False, restarting=False), dict(running=True, restarting=True)):
+                with patch.dict(runtime.inspect.return_value, state), self.assertRaises(worker.NotYet):
+                    worker.execute(cfg, runtime)
             check.side_effect = ValueError
             with self.assertRaises(ValueError):
                 worker.execute(cfg, runtime)

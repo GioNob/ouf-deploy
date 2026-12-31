@@ -381,22 +381,16 @@ def gated_member():
 
 class GatedEngine(Engine):
     gate_state = Docker.gate_state
-    java_started = Docker.java_started
 
     def _command(self, args, deadline, *, stderr):
-        row = self.rows["sample-0"]
-        self.asserted_log_request = args
-        self.trace.append(("logs", row["name"]))
-        if args[2] == row["startedAt"]:
-            return self.current_logs
-        return "Started PriorApplication in 0.1 seconds"
+        # A power cut can leave a log that Docker no longer reads. No start may depend on it.
+        raise AssertionError(args)
 
     def __init__(self, cfg):
         super().__init__(cfg)
         self.config = copy.deepcopy(cfg["levels"][0]["containers"][0]["gate"])
         self.trace = []
         self.process = "armed"
-        self.current_logs = "INFO Started CurrentApplication in 0.2 seconds (process running for 0.4)"
 
     def change(self, action, cid, deadline):
         super().change(action, cid, deadline)
@@ -457,23 +451,18 @@ class GatedRestartTests(unittest.TestCase):
         result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED")
         row = self.engine.rows["sample-0"]
-        proof = next(e for e in result["events"] if e.get("operation") == "readiness")
-        self.assertEqual(proof["javaStartedAt"], row["startedAt"])
-        self.assertEqual(self.engine.asserted_log_request,
-                         ("logs", "--since", row["startedAt"], "--tail", "2000", row["cid"]))
+        self.assertEqual([e["outcome"] for e in result["events"] if e.get("operation") == "readiness"], ["UP"])
         self.assertEqual(self.engine.trace, [
             ("start", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "armed"), ("USR1", "sample-0"),
             ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
-            ("logs", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "application"),
+            ("inspect_gate", "sample-0"), ("pid1", "application"),
             ("start", "sample-1"), ("start", "sample-2")])
         self.assertEqual(self.start()["status"], "SUCCEEDED")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
-        self.assertEqual(self.engine.trace.count(("logs", "sample-0")), 1)
 
-    def test_running_java_reuses_started_proof_after_log_rotation(self):
+    def test_running_java_is_probed_again_without_a_second_signal(self):
         first = self.start()
         self.assertEqual(first["status"], "SUCCEEDED", first)
-        self.engine.current_logs = "INFO application running\n" * 2000
         self.reopen_controller()
         self.engine.trace.clear()
 
@@ -485,53 +474,6 @@ class GatedRestartTests(unittest.TestCase):
             ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
             ("inspect_gate", "sample-0"), ("pid1", "application"),
         ])
-        proof = next(e for e in retry["events"] if "javaStartedAt" in e)
-        self.assertEqual(proof["javaStartedAt"], self.engine.rows["sample-0"]["startedAt"])
-
-    def test_started_proof_is_bound_to_cid_and_started_at(self):
-        self.assertEqual(self.start()["status"], "SUCCEEDED")
-        self.engine.current_logs = "INFO application running\n" * 2000
-        row = self.engine.rows["sample-0"]
-        for field, value in (("cid", "f" * 64), ("startedAt", "2026-12-06T09:00:01Z")):
-            with self.subTest(field=field), patch.dict(row, {field: value}):
-                self.reopen_controller()
-                self.engine.trace.clear()
-                result = self.start()
-                self.assertEqual((result["status"], result.get("reason")),
-                                 ("HELD", "READINESS_NOT_UP"))
-                self.assertIn(("logs", "sample-0"), self.engine.trace)
-
-    def test_actuator_up_and_prior_started_marker_cannot_open_next_level(self):
-        self.engine.current_logs = "Starting CurrentApplication"
-        result = self.start()
-        self.assertEqual((result["status"], result["reason"], result["container"]),
-                         ("HELD", "READINESS_NOT_UP", "sample-0"))
-        self.assertEqual(self.engine.changes, [("start", "sample-0")])
-        self.assertIn(("GET", "/sample/ready"), self.engine.trace)
-        self.assertIn(("logs", "sample-0"), self.engine.trace)
-        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
-
-    def test_running_java_generation_still_requires_started_marker_on_new_apply(self):
-        started = self.engine.current_logs
-        self.engine.current_logs = "Starting CurrentApplication"
-        first = self.start()
-        self.assertEqual((first["status"], first["reason"]), ("HELD", "READINESS_NOT_UP"))
-        row = self.engine.rows["sample-0"]
-        generation = row["startedAt"]
-
-        self.reopen_controller()
-        retry = self.start()
-        self.assertEqual((retry["status"], retry.get("reason")), ("HELD", "READINESS_NOT_UP"))
-        self.assertEqual(retry["plan"]["steps"][0]["operation"], "skip")
-        self.assertEqual(row["startedAt"], generation)
-        self.assertEqual(self.engine.changes, [("start", "sample-0")])
-
-        self.engine.current_logs = started
-        retry = self.start()
-        self.assertEqual(retry["status"], "SUCCEEDED")
-        proof = next(e for e in retry["events"] if e.get("operation") == "readiness")
-        self.assertEqual(proof["javaStartedAt"], generation)
-        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_release_reads_only_projected_baseline_and_image_fields(self):
         from tools.platform_restart.docker import BASELINE_INSPECT, IMAGE_LAUNCH

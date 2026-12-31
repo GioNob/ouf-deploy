@@ -1,6 +1,7 @@
 """One MCP cycle under the boot and A2 publication locks.
 
 The guardian, a restart or a copy may hold them for a while. That is a wait, not a fault.
+The same holds while the platform is still starting and MCP is not on yet.
 """
 import os
 from pathlib import Path
@@ -19,6 +20,10 @@ else:
     from tools.platform_restart import docker, identity, profile
 
 
+class NotYet(Exception):
+    """MCP starts after its dependencies. Its own health is reported by ouf-stato."""
+
+
 def patient(cycle, clock=time.monotonic, pause=time.sleep):
     """The locks are taken before any effect, so a refused attempt can always be repeated."""
     deadline = clock() + PATIENCE
@@ -26,9 +31,9 @@ def patient(cycle, clock=time.monotonic, pause=time.sleep):
         try:
             cycle()
             return 0
-        except (BlockingIOError, identity.OpenTransaction):
+        except (BlockingIOError, identity.OpenTransaction, NotYet):
             if clock() >= deadline:
-                print("Manutenzione MCP in attesa, un'altra operazione di ouf è in corso", file=sys.stderr)
+                print("Manutenzione MCP in attesa: un'altra operazione di ouf è in corso o MCP non è ancora acceso", file=sys.stderr)
                 return BUSY
         pause(0.5)
 
@@ -38,7 +43,9 @@ def execute(cfg, runtime):
         name = cfg["generation"]["roles"]["mcp"]
         cid = runtime.command("inspect", "--type", "container", "--format", "{{.Id}}", name).strip()
         row = runtime.inspect(cid)
-        profile.require(row["name"] == name and row["running"] and not row["restarting"], "MCP_NOT_RUNNING")
+        profile.require(row["name"] == name, "MCP_CONTAINER_CHANGED")
+        if not row["running"] or row["restarting"]:
+            raise NotYet
         proof = {}
         identity.check_release("mcp", name, cid, proof)
         profile.require(proof.get("planSha256"), "MCP_RELEASE_UNPROVEN")

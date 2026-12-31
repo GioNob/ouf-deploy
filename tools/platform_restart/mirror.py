@@ -252,7 +252,7 @@ def select(root, batch, row, before, gid, transition=None):
     return row
 
 
-def ordered(ctl, step, report, started):
+def ordered(ctl, step, report):
     """Called after PostgreSQL readiness, under the receipt and A2 locks."""
     cfg = ctl.cfg
     spec = cfg["recovery"]["ontopia"]
@@ -309,10 +309,10 @@ def ordered(ctl, step, report, started):
         except subprocess.SubprocessError:
             raise TimeoutError from None
         if observed["running"] and row["before"] == observed["startedAt"]:
-            ctl.level("stop", [step], report, {}, {}, set())
+            ctl.level("stop", [step], report, {}, {})
             step = current()
         try:
-            ctl.level("start", [step], report, {}, {}, started)
+            ctl.level("start", [step], report, {}, {})
             return True
         except Held as error:
             if row["reason"] != "SWITCH" or str(error) not in (

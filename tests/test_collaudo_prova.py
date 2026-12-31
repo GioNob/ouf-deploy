@@ -601,12 +601,28 @@ class Readers(unittest.TestCase):
             def fake(args, **kw):
                 return real_popen([sys.executable, "-c", f"print('riga'); raise SystemExit({code})"], **kw)
             with patch("subprocess.Popen", fake):
-                rows = self.src.log("iam")
+                rows = self.src.log("sistema")
                 if code:
                     with self.assertRaises(TimeoutError):
                         list(rows)
                 else:
                     self.assertEqual([r.strip() for r in rows], [b"riga"])
+
+    def test_a_log_damaged_by_a_power_cut_is_read_to_the_end(self):
+        def row(text):
+            return json.dumps(dict(log=text+"\n", stream="stdout", time="2026-12-31T18:28:00Z")).encode()+b"\n"
+        self.src.batch = dict(recovery=dict(services=dict(iam=dict(name="prova-iam"))))
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)/"abc-json.log"
+            path.write_bytes(row("prima")+b"\0"*40+b'{"log":"mozz\n'+row('dopo "a" <b>'))
+            path.with_name(path.name+".1").write_bytes(row("ruotata"))
+            with patch.object(readers.runtime, "docker", return_value=str(path)+"\n") as docker:
+                rows = [r.strip() for r in self.src.log("iam")]
+            self.assertEqual(rows, [b"ruotata", b"prima", b'{"log":"mozz', b'dopo "a" <b>'])
+            self.assertEqual(docker.call_args.args[1:], ("inspect", "-f", "{{.LogPath}}", "prova-iam"))
+            path.unlink()
+            with patch.object(readers.runtime, "docker", return_value=str(path)+"\n"), self.assertRaises(Drift):
+                list(self.src.log("iam"))
 
 
 class Common(unittest.TestCase):
