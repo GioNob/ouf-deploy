@@ -102,6 +102,9 @@ def lab_session(identity, pin, stamp):
         and params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio"
         and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
     now = int(stamp)
+    if now-time.time() > 10:
+        # A suspended PC leaves this offline machine behind. A server would ask its time source.
+        time.clock_settime(time.CLOCK_REALTIME, now)
     if abs(time.time()-now) > 10:
         raise TimeoutError
     sample = dict(utc=now, uptime=time.clock_gettime(time.CLOCK_BOOTTIME),

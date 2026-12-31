@@ -1,4 +1,5 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
+import hashlib
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import uuid
 import zipfile
 
@@ -60,6 +61,32 @@ class Lab(unittest.TestCase):
         self.assertEqual(len(servers), 1)
         self.assertIn("--property=NetworkNamespacePath=/run/netns/banco", servers[0])
         self.assertEqual(checked.call_args.args[0], ["resolvectl", "dns", "ens3", "192.0.2.2"])
+
+    def test_suspended_pc_moves_the_offline_clock_forward_only(self):
+        identity = "0"*12+"4"+"0"*3+"8"+"0"*15
+        cfg = dict(dnsName="banco.vm.test")
+        params = dict(runner=False, ambiente="laboratorio", custode="laboratorio")
+        (self.work/"SHA256SUMS").write_bytes(b"x")
+        pin = hashlib.sha256(b"x").hexdigest()
+        clock = [1000]
+        with patch.object(guest, "MEDIA", self.work), patch.object(guest, "read", side_effect=lambda p:
+                    params if p.name == "parametri.json" else cfg), \
+                patch.object(guest.Path, "read_text", return_value=identity), \
+                patch.object(guest.os, "uname", return_value=Mock(nodename="banco.vm.test"), create=True), \
+                patch.object(guest.time, "CLOCK_REALTIME", 0, create=True), \
+                patch.object(guest.time, "CLOCK_BOOTTIME", 7, create=True), \
+                patch.object(guest.time, "clock_gettime", return_value=5, create=True), \
+                patch.object(guest.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(guest.time, "clock_settime", side_effect=lambda _, now: clock.__setitem__(0, now),
+                             create=True) as moved, \
+                patch.object(guest.tempfile, "NamedTemporaryFile", return_value=MagicMock()), \
+                patch.object(guest.os, "replace") as saved:
+            guest.lab_session(identity, pin, "2800")
+            self.assertEqual(clock, [2800])
+            with self.assertRaises(TimeoutError):
+                guest.lab_session(identity, pin, "1000")
+            moved.assert_called_once()
+            saved.assert_called_once()
 
     def test_dns_setup_failure_is_visible_before_the_first_journal(self):
         cfg = dict(paths=dict(bundle=str(self.work/"packages")))
