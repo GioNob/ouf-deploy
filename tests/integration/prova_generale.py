@@ -710,7 +710,7 @@ def publish(root, site, out, stage):
     sys.path[:0] = [str(tools/"privileged_executor"), str(tools)]
     try:
         from gateway_admin import connect
-        from gateway_operation import (chatbot_routes, publish_ingress, conforms, body_of, uninstalled_services,
+        from gateway_operation import (chatbot_routes, publish_ingress, conforms, body_of,
                                        window_matches, field_differences)
     finally:
         del sys.path[:2]
@@ -720,7 +720,7 @@ def publish(root, site, out, stage):
     require(ontopia.file_hash(out/"gateway.json") == load(out/"d213.json")["access"]["files"]["gateway.json"],
             "Impronta Gateway")
     resources = bundle["resources"]
-    chatbot_routes(bundle, profile["values"], stage, uninstalled_services(root) if stage == "AVVIO" else ())
+    chatbot_routes(bundle, profile["values"], stage)
     relay = foundation.ingress_rows(site, resources, stage=stage)
     require(relay, "Nessun ingresso pubblico")
     from tools.site_profile import first_features

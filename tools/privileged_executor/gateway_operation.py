@@ -133,7 +133,7 @@ def check_retirement(entry, before, desired, governed):
     raise error
 
 
-def chatbot_routes(projection, values, state, uninstalled=()):
+def chatbot_routes(projection, values, state):
     need(state in Stage.__members__, "GATEWAY_STAGE")
     stage = Stage[state]
     need(version_routes_valid(projection["resources"], values[INTERNAL], first_features.enabled("csvVersion")),
@@ -180,8 +180,6 @@ def chatbot_routes(projection, values, state, uninstalled=()):
         enabled = route.minimum is not None and stage >= route.minimum
         if route.service == "ouf-source-api-adapter" and nodes[0]["host"] == "non-configurato.invalid":
             enabled = False
-        if stage == AVVIO and route.service in uninstalled:
-            enabled = False
         body["status"] = int(enabled and body.get("status", 1))
         if body["status"]:
             active.add(item["id"])
@@ -198,8 +196,9 @@ def chatbot_routes(projection, values, state, uninstalled=()):
 
 
 def uninstalled_services(root):
-    # Only the initial generation may lack these peers. Never infer installation
-    # from DNS failure or downgrade an active route during an outage.
+    # AVVIO precedes these peers. Their routes are written enabled: Semantic announces its catalog and
+    # Onboarding reads it back before APERTO, and nothing writes AVVIO again. Until then callers just wait.
+    # Never infer installation from DNS failure.
     missing = set()
     if not (root / "module-semantic.installed").is_file():
         missing.add("ouf-semantic-registry")
@@ -268,7 +267,7 @@ def window_snapshot(cfg, root, files):
     previous = bundle("gateway-return.json")
     projected = bundle("gateway.json")
     profile = cfg["gateway"]
-    chatbot_routes(projected, profile["values"], "AVVIO", uninstalled_services(root))
+    chatbot_routes(projected, profile["values"], "AVVIO")
     allowed = {(r["kind"], r["id"]): r["body"] for r in previous["resources"]}
     scope = {(r["kind"], r["id"]) for r in projected["resources"] + projected.get("retired", [])}
     head = read(root / "gateway-head") if (root / "gateway-head").exists() else None
@@ -1001,7 +1000,7 @@ class GatewayRelease:
                      sorted(((r["kind"], r["id"]) for r in original),
                             key=lambda row: (KINDS.index(row[0]), row[1])), "GATEWAY_D213_SCOPE")
             stage = "APERTO" if "opening" in req else "AVVIO"
-            chatbot_routes(projected, self.profile["values"], stage, uninstalled_services(self.root))
+            chatbot_routes(projected, self.profile["values"], stage)
             verified = projected
         with connect(self.profile) as (admin, identity):
             photo = None
@@ -1025,7 +1024,7 @@ class GatewayRelease:
             changes = [] if phase == "plan" else None
             deferred = [] if self.projection else None
             external = check_upstreams(self.profile, self.semantic_profile, identity, verified["resources"],
-                                       deferred=deferred)
+                                       deferred=deferred, absent=self.absent(stage) if self.projection else ())
             rows = self.plan_rows(admin, verified["resources"], verified.get("retired", []),
                                   original["rows"] if pending else None, changes)
             if photo:
@@ -1129,7 +1128,12 @@ class GatewayRelease:
 
     def check_destinations(self, plan, identity, side):
         resources = [dict(kind=r["kind"], id=r["id"], body=r[side]) for r in plan["rows"] if r[side] is not None]
-        check_upstreams(self.profile, self.semantic_profile, identity, resources, deferred=[])
+        check_upstreams(self.profile, self.semantic_profile, identity, resources, deferred=[],
+                        absent=self.absent(plan.get("stage")))
+
+    def absent(self, stage):
+        """Services that the initial generation installs after AVVIO. Every other stage requires them all."""
+        return uninstalled_services(self.root) if stage == "AVVIO" else ()
 
     def diagnose_raw(self, admin, row):
         # A fresh pair can distinguish an Admin representation difference

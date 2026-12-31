@@ -36,7 +36,7 @@ class Opening(unittest.TestCase):
         self.enterContext(patch.object(operation, "ingress_selection", side_effect=lambda rows, side, *_:
             [r["id"] for r in rows if r["kind"] == "routes" and r[side] and r[side]["status"]]))
 
-        def project(bundle, values, stage, missing):
+        def project(bundle, values, stage):
             bundle["resources"][-1]["body"]["status"] = int(stage == "APERTO")
         self.enterContext(patch.object(operation, "chatbot_routes", side_effect=project))
         self.host = host = services.Host.__new__(services.Host)

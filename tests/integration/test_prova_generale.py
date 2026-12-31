@@ -1626,6 +1626,8 @@ class Rehearsal(unittest.TestCase):
                 self.assertEqual("public-open-data" in public, stage == "APERTO")
                 self.assertEqual("public-open-data-object-refusal" in public, stage == "APERTO")
                 self.assertEqual(active["public-open-data"]["status"], int(stage == "APERTO"))
+                # The live catalog is confirmed through these routes, between the two stages.
+                self.assertEqual({active[r]["status"] for r in ("row-model-catalog", "row-model-catalog-changed")}, {1})
                 self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
                 self.assertNotIn("row-model-destinations", public)
                 for role in lab.READERS:
