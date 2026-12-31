@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -65,6 +66,30 @@ class Certificates(unittest.TestCase):
             manager.cycle(table, self.root)
             self.assertEqual(adapter.return_value.issue.call_count, 2)
             self.assertEqual(adapter.return_value.verify.call_count, 2)
+
+    def test_resumed_installation_reads_the_reopened_verification_from_disk(self):
+        # The first verification found a service still changing. The installer that resumes reads the journal,
+        # not the memory of the process that reopened the delivery.
+        table = dict(inventory=dict(root=str(self.root)), rows=dict(public=dict(adapter="internal", files=[])))
+        # Only the internal adapter resumes from the verification, others restart from delivery.
+        owner = Mock(spec=manager.Internal)
+        owner.refresh_expired.return_value = False
+        adapter = Mock(return_value=owner)
+        def saved():
+            return json.loads((self.root/"giornale.json").read_bytes())["items"]["public"]
+        with patch.dict(manager.ADAPTERS, internal=adapter), patch.object(manager.expiry, "monitor", return_value=0):
+            now = time.time()
+            self.assertEqual(manager.cycle(table, self.root, "public", initial=True, now=now), 75)
+            owner.verify.side_effect = manager.flow.failure("public", "CHANGED")
+            manager.cycle(table, self.root, now=now+1)
+            self.assertEqual(saved()["phase"], manager.WAIT)
+            self.assertEqual(manager.cycle(table, self.root, "public", initial=True, now=now+10), 75)
+            self.assertEqual(saved()["phase"], manager.LIVE)
+            self.assertNotIn("retry", saved())
+            owner.verify.side_effect = None
+            manager.cycle(table, self.root, now=now+20)
+            self.assertEqual(saved()["phase"], manager.DONE)
+            owner.issue.assert_called_once()
 
     def test_gateway_requires_the_embedded_client_ca_and_mounted_configuration(self):
         import sys

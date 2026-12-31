@@ -43,6 +43,8 @@ def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
             return
         tx["phase"] = tx.pop("resume")
         tx.pop("retry", None)
+        # Publication can stop here without another effect. Readers of the journal need the reopened phase.
+        checkpoint()
     internal = isinstance(adapter, Internal)
 
     def publish():
