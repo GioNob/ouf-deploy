@@ -407,16 +407,182 @@ class FirstReference(unittest.TestCase):
 
 
 class ReferenceInstallation(unittest.TestCase):
+    def test_both_replacements_and_restart_between_publications(self):
+        import prova_percorso as csv
+        for first in ("source","target"):
+            source = Mock(observed=[],pair=["a","A","b","B","iri"])
+            source.mark.side_effect = source.observed.append
+            target = source.target
+            a2,b2 = Mock(),Mock()
+            plan = dict(rule=dict(relazione="iri"))
+            def replace(root,site,old,*args,target=False):
+                self.assertIs(old,source.target if target else source)
+                return b2 if target else a2
+            def groups(a,b,*args):
+                return ["a","A","b2" if b is b2.sample else "b","B","iri"],[],[]
+            with patch.dict(os.environ,OUF_REFERENCE_ORDER=first), \
+                    patch.object(csv,"replace_list",side_effect=replace) as install, \
+                    patch.object(lab,"delivered"),patch.object(lab,"active_index",return_value=(plan,[])) as read, \
+                    patch.object(lab,"index_groups",side_effect=groups),patch.object(lab,"related_pair") as graph:
+                self.assertIs(lab.recompose(None,None,source,None),a2)
+                self.assertEqual([c.kwargs["target"] for c in install.call_args_list],
+                                 [first=="target",first=="source"])
+                self.assertEqual([c.args[1:3] for c in read.call_args_list],
+                                 [(a2,target) if first=="source" else (source,b2),(a2,b2)])
+                self.assertEqual([c.args[2] for c in graph.call_args_list],[False,True])
+                self.assertEqual(set(source.observed),{"seconda_sorgente","seconda_destinazione","rottura","ricomposizione"})
+                source.observed.remove("ricomposizione")
+                read.reset_mock()
+                lab.recompose(None,None,source,None)
+                read.assert_called_once_with(None,a2,b2,source.rule_receipt)
+
+    def test_actual_doubt_flow_and_scope_switch(self):
+        import prova_percorso as csv
+        from uuid import uuid4
+        def identifier():
+            return str(uuid4())
+        source, left, right, rule = [identifier() for _ in range(4)]
+        pairs = [[source,"A",x,"B","iri"] for x in (left,right)]
+        pilot = Mock(sample=csv.Sample(single=True).references(),rule_receipt=dict(ruleId=rule,version=3))
+        pilot.retry.side_effect = lambda operation: operation()
+        pilot.rpc.return_value = dict(structuredContent=dict(hits=[]))
+        group = dict(ruleId=rule,ruleVersion=3,original=[pilot.sample.rows[3][1]],ordinal=1,
+                     reason="MULTIPLE",complete=True,rows=1,version=4,groupId=identifier(),groupHash=csv.digest(b"g"),
+                     candidates=[dict(optionId=identifier(),label=x) for x in (left,right)])
+        page = dict(contract="ReferenceDoubtsV1",listId=identifier(),page=1,groups=1,nextPage=None,items=[group])
+        users = Mock()
+        users.people.public = "https://lab.invalid"
+        def post(url,method,*,headers,json,expected):
+            self.assertEqual(json["choice"],"SELECT")
+            self.assertEqual(json["optionId"],group["candidates"][0]["optionId"])
+            reply = Mock(status_code=expected[0])
+            reply.json.return_value = (dict(code="REFERENCE_AUTHORITY") if expected==(403,) else
+                dict(commandKey=json["commandKey"],groupId=group["groupId"],version=5,decisionRef=identifier(),
+                     state="DECIDED",affected=1))
+            return reply
+        users.people.send.side_effect = post
+        response = Mock(headers={"X-CSRF-Header":"X-CSRF","X-CSRF-Token":"test"})
+        response.json.return_value = page
+        empty = Mock()
+        empty.json.return_value = dict(page,groups=0,items=[])
+        grant = Mock(return_value=contextlib.nullcontext())
+        with patch.object(lab,"doubts_page",side_effect=[response,response,empty,empty]), \
+                patch.object(lab,"related_pair") as graph, contextlib.redirect_stdout(io.StringIO()) as out:
+            lab.exercise_doubt(users,pilot,pairs,grant=None)
+            self.assertEqual([c.args[0] for c in pilot.mark.call_args_list],
+                             ["ambiguita","diniego_dubbio","dubbio_sospeso"])
+            self.assertIn("IN_ATTESA_PERMESSO_GRUPPO_1336",out.getvalue())
+            self.assertEqual(users.people.send.call_count,1)
+            lab.exercise_doubt(users,pilot,pairs,grant=grant)
+            grant.assert_called_once_with(users,group)
+            graph.assert_called_with(pilot,pairs[0],True)
+            pilot.mark.assert_called_with("dubbio")
+            calls = users.people.send.call_args_list
+            self.assertEqual([c.kwargs["expected"] for c in calls],[(403,),(403,),(200,)])
+            self.assertNotEqual(calls[1].kwargs["json"]["commandKey"],calls[2].kwargs["json"]["commandKey"])
+            with self.assertRaises(ValueError):
+                lab.exercise_doubt(users,pilot,pairs,grant=None)
+
+    def test_only_the_grant_may_be_pending(self):
+        checks = set(("nuovo aggiorna rinomina differenze pubblicazione ripubblicazione indirizzo continuita "
+                      "inesistente escluso ritirato locale porta_spenta riavvio_porta esterna attesa ripresa_catalogo "
+                      "riapertura memoria memoria_porta ritiro sentinelle revoche catalogo_relazioni senza_regole "
+                      "proposta anteprima_regola conferma_regola consegna riuso_regola attiva seconda_sorgente "
+                      "seconda_destinazione ambiguita diniego_dubbio attesa_chiavi saturazione ripresa_graduale "
+                      "andata ritorno rottura ricomposizione matrice pagine").split())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            lab.qualify(checks|{"dubbio_sospeso"})
+            self.assertIn(lab.DOUBT_PENDING,out.getvalue())
+            self.assertNotIn("D245 dubbio THS OK",out.getvalue())
+            lab.qualify(checks|{"dubbio"})
+            for name in ("ambiguita","diniego_dubbio","pagine","attiva","seconda_sorgente","seconda_destinazione"):
+                with self.assertRaises(ValueError):
+                    lab.qualify(checks- {name} | {"dubbio_sospeso"})
+            with self.assertRaises(ValueError):
+                lab.qualify(checks)
+
+    def test_application_inputs_and_plan_index(self):
+        import prova_percorso as csv
+        from uuid import uuid4
+        a = csv.Sample(single=True).references()
+        b = lab.reference_target(a,"b"*32)
+        self.assertEqual(len(set(row[0] for row in b.accepted)),len(b.accepted))
+        self.assertEqual(len(a.rows[2][1].split(csv.SEPARATOR)),csv.REFERENCE_LIMIT+1)
+        self.assertEqual(sum(r[0].strip()==a.rows[3][1] for r in b.accepted),2)
+        self.assertEqual(b.successor().identity,b.identity)
+        self.assertEqual(b.successor().rows[1][0],a.successor().rows[1][1])
+        self.assertNotEqual(b.successor().digest,b.digest)
+        posts = []
+        for offered, sample in ((False,a),(True,b)):
+            for row in sample.accepted:
+                obj = str(uuid4())
+                for key in row[sample.header.index(csv.LABEL)].split(csv.SEPARATOR):
+                    posts.append([offered,obj,csv.ADDRESS,csv.digest(json.dumps([key.strip()]).encode())])
+        pair, pages, doubt = lab.index_groups(a,b,posts,"urn:test")
+        self.assertEqual(len(pages),21)
+        self.assertEqual(len(doubt),2)
+        self.assertEqual(len(pair),5)
+        for bad in (posts[:-2],posts+posts[:1],posts[1:]):
+            with self.assertRaises(ValueError):
+                lab.index_groups(a,b,bad,"urn:test")
+
+    def test_cursor_walk_exact_destinations(self):
+        from uuid import uuid4
+        ids = [str(uuid4()) for _ in range(22)]
+        rows = [dict(urbanObjectId=x,relationshipId=str(uuid4()),canonicalType="B") for x in ids[1:]]
+        pairs = [[ids[0],"A",x,"B","urn:test"] for x in ids[1:]]
+        def reply(items, more=False):
+            return dict(structuredContent=dict(hits=items,truncated=more,partial=more,
+                                                **({"nextCursor":"next"} if more else {})))
+        pilot = Mock()
+        pilot.rpc.side_effect = [reply(rows[:20],True),reply(rows[20:])]
+        lab.paged_links(pilot,pairs)
+        first,second = [c.kwargs["arguments"] for c in pilot.rpc.call_args_list]
+        self.assertEqual(second,dict(first,continuation="next"))
+        self.assertEqual(first["limit"],20)
+        for bad in [reply([]),reply(rows[:1]),reply([dict(rows[-1],relationshipId=rows[0]["relationshipId"])]),
+                    reply([],True),dict(structuredContent=dict(hits=rows[20:],partial=True,truncated=False))]:
+            pilot.rpc.side_effect = [reply(rows[:20],True),bad]
+            with self.assertRaises(ValueError):
+                lab.paged_links(pilot,pairs)
+
+    def test_activation_precedes_exact_index_read(self):
+        import prova_percorso as csv
+        from uuid import uuid4
+        rule,decision = str(uuid4()), str(uuid4())
+        receipt = dict(ruleId=rule,version=7,decisionRef=decision)
+        a,b = ("csv-"+str(uuid4()) for _ in range(2))
+        source = Mock(practice=(a,),receipt=(a,None,None,2,csv.digest(b"a"),1),tenant="lab")
+        target = Mock(practice=(b,),receipt=(b,None,None,1,csv.digest(b"b"),1))
+        key = csv.digest(b"key")
+        plan = dict(id=rule,version=7,keyId=key,rule=dict(attiva=True,decisionRef=decision,relazione="urn:test"),
+                    binding=dict(sourceId=a,spec=dict(direction="OUTBOUND",target=dict(sourceId=b))))
+        active = dict(status="ACTIVE",version=7,decision=decision,active=plan)
+        pending = dict(active,status="PREPARING",active=dict(plan,version=6))
+        with patch.object(lab,"lab_query",side_effect=[key,json.dumps(dict(active,version=6)),
+                          json.dumps(pending),json.dumps(active),"",json.dumps(active),json.dumps([plan,[]])]) as query:
+            self.assertEqual(lab.active_index(None,source,target,receipt),(plan,[]))
+            self.assertEqual([call.args for call in source.pause.call_args_list],[(5,)]*3)
+            self.assertIn("version=7",query.call_args_list[0].args[2])
+            sql = query.call_args.args[2]
+            self.assertIn(csv.digest(json.dumps(plan,sort_keys=True,separators=(",",":")).encode()),sql)
+            for x in [source.receipt[4],target.receipt[4],"l.plan="]:
+                self.assertIn(x,sql)
+        for bad in [dict(active,version=8),dict(active,status="NEEDS_REVIEW"),dict(active,decision=rule),
+                    dict(active,active=dict(plan,version=6))]:
+            with patch.object(lab,"lab_query",side_effect=[key,json.dumps(bad)]), self.assertRaises(ValueError):
+                lab.active_index(None,source,target,receipt)
+
     def test_order_and_material_key(self):
         import prova_percorso as csv
-        sample = csv.Sample(single=True)
+        sample = csv.Sample(single=True).references()
         for order in ("source","target"):
             first,second = lab.reference_order(order)
             self.assertEqual((first,second),(order,"target" if order=="source" else "source"))
         target = lab.reference_target(sample,"a"*32)
         self.assertEqual(target.header[0],csv.LABEL)
         self.assertEqual({r[0] for r in target.accepted} & {r[1] for r in sample.accepted},
-                         {sample.accepted[1][1]})
+                         {sample.accepted[1][1],sample.accepted[3][1]})
         self.assertEqual(target.identity["fields"][target.header[0]]["target"]["role"], "IDENTITY")
         self.assertNotEqual(target.digest,sample.digest)
         self.assertEqual(sample.successor().accepted[0][1],sample.accepted[0][1])
@@ -425,7 +591,7 @@ class ReferenceInstallation(unittest.TestCase):
     def test_companion_sentinels(self):
         from prova_percorso import Sample, PRIVATE
         from prova_sentinelle import observe_versions
-        source = Sample(single=True)
+        source = Sample(single=True).references()
         target = lab.reference_target(source,"b"*32)
         pilot = Mock(sample=target,base="https://lab.invalid")
         finder = observe_versions(pilot)
@@ -601,7 +767,8 @@ class ReferenceInstallation(unittest.TestCase):
     def test_scoped_doubt_denial_and_decision(self):
         from uuid import uuid4
         group = dict(groupId=str(uuid4()),version=2,ruleId=str(uuid4()),groupHash="sha256:"+"a"*64,
-                     reason="MULTIPLE", complete=True, rows=2)
+                     reason="MULTIPLE", complete=True, rows=2,
+                     candidates=[dict(optionId=str(uuid4())) for _ in range(2)])
         page = dict(listId=str(uuid4()),page=1,items=[group])
         command = lab.doubt_command(page,group["ruleId"])
         self.assertNotIn("original",command)

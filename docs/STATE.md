@@ -5,6 +5,11 @@ Per preparare una macchina vuota, verificare gli accessi e recuperare un sito se
 31 dicembre 2026 - [Task 1329, orologio M8 e banco QEMU](OUF_OROLOGIO_M8_1329.md).
 A5 limita timesyncd attivo a 512 s e conserva l’attesa per sincronizzazione. Il banco sintetico usa una fonte SNTP legata all’host.
 332 prove locali superate e una saltata per permessi POSIX. Da verificare sul server e su VM nuova in Actions e WSL.
+31 dicembre 2026 - Task 1335. [Collegamenti, rinnovo CA e lettura dello stato](OUF_COLLEGAMENTI_RINNOVI_1335.md).
+La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e verifica pagine MCP, ambiguità e diniego.
+Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
+In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
+Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
 
 31 dicembre 2026 - Task 1326. [Letture delle banche e scrittori dei moduli](OUF_LETTURE_BANCHE_1326.md).
 Corrette le letture di catalogo, worker, frame, indici, pratica, lotto, testimoni UDP e salute MCP.

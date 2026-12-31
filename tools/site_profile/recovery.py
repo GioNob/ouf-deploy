@@ -297,8 +297,14 @@ def launchers(meta):
                            "systemctl show ouf-mcp-maintenance.service -p Result -p ExecMainStatus\n")
             script += 'test "$#" = 0\n'
             if "renewals" in meta:
-                script += ("rc=0\n" + shlex.join([py, "-I", "-B", *meta["renewals"]]) +
-                           " || rc=1\n" + command.replace("MODE", "status") + ' || rc=1\nexit "$rc"')
+                # Always read both snapshots. A fault takes precedence over a temporary wait.
+                script += ("renew=0\nguard=0\n" + shlex.join([py, "-I", "-B", *meta["renewals"]]) +
+                           " || renew=$?\n" + command.replace("MODE", "status") + ' || guard=$?\n'
+                           'case "$renew:$guard" in\n'
+                           '  0:0) exit 0 ;;\n'
+                           '  75:0|0:75|75:75) exit 75 ;;\n'
+                           '  *) exit 1 ;;\n'
+                           'esac')
             else:
                 script += 'exec ' + command.replace("MODE", "status")
         else:

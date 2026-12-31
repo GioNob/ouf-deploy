@@ -18,6 +18,34 @@
     "siteChanged": false,
     "vmBootVerified": false
   },
+  "referencesAndRenewals1335": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_COLLEGAMENTI_RINNOVI_1335.md",
+    "localTests": {
+      "passed": 301,
+      "skippedLinuxPermissions": 1,
+      "ciCoverageChecksPassed": 2
+    },
+    "udpInMemory": {
+      "order": [
+        "A1B1",
+        "A2B1",
+        "A1B2",
+        "A2B2"
+      ],
+      "matches": [
+        22,
+        21,
+        21,
+        22
+      ],
+      "multipleGroupsEach": 1,
+      "candidatesPerGroup": 2
+    },
+    "authorizedDecision": "IN_ATTESA_PERMESSO_GRUPPO_1336",
+    "liveVerified": false,
+    "githubLinuxVerified": false
+  },
   "installerReaders1326": {
     "dateLocal": "2026-12-31",
     "document": "docs/OUF_LETTURE_BANCHE_1326.md",

@@ -35,6 +35,26 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(recovery.os, "sysconf", create=True,
                                        side_effect=lambda key:4096 if key == "SC_PAGE_SIZE" else 1 << 19))
 
+    def test_read_only_status_retries_only_contention(self):
+        import runpy
+        import sys
+        from contextlib import redirect_stdout
+        script = Path(__file__).resolve().parents[1]/"scripts/platform-restart.py"
+        with patch.object(sys, "path", sys.path.copy()):
+            main = runpy.run_path(str(script))["main"]
+        argv = [str(script), "status", "--profile", "site", "--profile-sha256", "a"*64,
+                "--receipts", "state", "--incidents", "incidents"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output, \
+                patch("time.sleep") as pause:
+            for results, code in (([BlockingIOError(), 0], 0), ([BlockingIOError(), 1], 1),
+                                  ([BlockingIOError()]*9, 75), ([1], 1)):
+                execute = Mock(side_effect=results)
+                with patch.dict(main.__globals__, execute=execute):
+                    self.assertEqual(main(), code)
+                self.assertEqual(execute.call_count, len(results))
+            self.assertIn("ATTESA", output.getvalue())
+            self.assertEqual(pause.call_count, 10)
+
     def test_power_cut_after_each_stop_effect(self):
         for count in range(len(self.names) + 1):
             with self.subTest(stopped=count):

@@ -425,10 +425,15 @@ class Authority(unittest.TestCase):
     def test_real_return_after_ordinary_renewal_and_lost_ack(self):
         self.rollover_fixture(rollback=True)
 
+    def test_slow_ca_issue_after_scheduler_sample(self):
+        # OpenSSL signs at wall time. Force notBefore past the next two
+        # scheduler samples without sleeping or changing certificate validity.
+        self.rollover_fixture(rollback=True, scheduler_lag=10)
+
     def test_real_rollover_and_next_ordinary_issue(self):
         self.rollover_fixture(rollback=False)
 
-    def rollover_fixture(self, rollback):
+    def rollover_fixture(self, rollback, scheduler_lag=0):
         import time
         custody = self.local_issuer()
         from tools.cert_autorenew import identity, issue
@@ -484,10 +489,12 @@ class Authority(unittest.TestCase):
         self.enterContext(patch.object(adapters.Internal, "probe_path", return_value="probe"))
         self.enterContext(patch.object(adapters, "run", run))
         self.enterContext(patch.object(manager.expiry, "monitor", return_value=0))
-        now = time.time()
+        now = time.time() - scheduler_lag
         self.assertEqual(manager.cycle(self.table, self.home, now=now), 75)
         tx = self.state()
         self.assertEqual(tx["phase"], ca.HOLD, tx.get("waiting"))
+        if scheduler_lag:
+            self.assertTrue(identity.future(self.home/"successor.pem", now+2))
         self.assertEqual(ca.digest(chain.read_bytes()), tx["dual"])
         self.assertEqual(identity.validate(dict(row, chain=self.home/"successor.pem"), *paths),
                          tx["completed"]["mcp"]["new"])

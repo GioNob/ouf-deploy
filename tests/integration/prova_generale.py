@@ -22,7 +22,7 @@ REPO = HERE.parents[1]
 sys.path[:0] = [str(REPO), str(HERE)]
 import prova_a2
 from tools.module_release import contract, generation, instance, supervised_gate
-from tools.row_model_profiles import load, require
+from tools.row_model_profiles import H, load, require
 from tools.site_profile import access, d213, ontopia
 from tools.site_profile import foundation
 from tools.site_profile.foundation import (certificate_inputs, delegates, expect, key,
@@ -1116,20 +1116,30 @@ def reference_order(first):
 
 
 def reference_target(source, tag):
-    from prova_percorso import Sample, LABEL, PUBLIC, PLAN, LABEL_PROPERTY
+    from prova_percorso import Sample, LABEL, PUBLIC, PLAN, LABEL_PROPERTY, SEPARATOR, REFERENCE_LIMIT
     # The companion has a material key, never the source's local identifier.
     sample = Sample(single=True, tag=tag)
     sample.header = source.header[1:]
     sample.public_fields = PUBLIC[1:]
     sample.rows = [row[1:] for row in sample.accepted]
-    sample.rows[1][0] = source.accepted[1][source.header.index(LABEL)]
+    col = source.header.index(LABEL)
+    sample.rows[1][0] = source.accepted[1][col]
+    pages = source.accepted[2][col].split(SEPARATOR)
+    require(len(pages) == len(set(pages)) == REFERENCE_LIMIT+1, "Campione di paginazione")
+    for row, value in zip(sample.rows[2:2+len(pages)],pages,strict=True):
+        row[0] = value
+    # CSV keys trim Unicode White_Space only. The reference profile
+    # additionally trims the ASCII information separators (Mode.trim).
+    # Two distinct material identities therefore offer one comparison key.
+    ambiguous = source.accepted[3][col]
+    sample.rows[0][0] = ambiguous
+    sample.rows[-2][0] = ambiguous + "\x1f"
+    require(len({row[0] for row in sample.rows}) == len(sample.rows), "Identità ripetuta")
     sample.held = 0
     sample.identity = dict(PLAN,key=[LABEL],reason="Identità confermata sull’intera proprietà.",
                            fields={LABEL:dict(target=dict(node="record",role="IDENTITY",direction="FORWARD",
                                                           propertyIri=LABEL_PROPERTY))})
     sample.freeze()
-    from prova_percorso import Finder, PRIVATE
-    sample.finder = Finder({str(i):row[sample.header.index(PRIVATE)] for i,row in enumerate(sample.rows)})
     return sample
 
 
@@ -1510,11 +1520,12 @@ def publish_target(target):
 
 
 def confirm_reference(pilot,view):
-    from prova_percorso import LABEL
+    from prova_percorso import LABEL, SEPARATOR
     ordinal = pilot.sample.header.index(LABEL)
-    examples = [dict(row=n,values=[r[ordinal]],citations=[dict(parts=[r[ordinal]],effect="LOOKUP")])
+    examples = [dict(row=n,values=[r[ordinal]],citations=[
+                    dict(parts=[part],effect="LOOKUP") for part in r[ordinal].split(SEPARATOR)])
                 for n,r in enumerate(pilot.sample.accepted[:20])]
-    settings = dict(profileId="p1",separator=None,placeholders=[],visibility="RESTRICTED",precisionConfirmed=False)
+    settings = dict(profileId="p1",separator=SEPARATOR,placeholders=[],visibility="RESTRICTED",precisionConfirmed=False)
     first_question(pilot,view,ordinal,examples,settings,label=RELATION_LABEL)
 
 
@@ -1531,6 +1542,158 @@ def installed_definition(root, expected):
         LEFT JOIN ouf_sem.artifact_active_revision h ON h.revision_id=r.revision_id
     """)
     require(json.loads(observed) == [expected], "Definizione assente, duplicata o diversa dalla consegna")
+
+
+def active_index(root, source, target, receipt):
+    """Follow UDP ReferenceRules.receipt and LotReferenceIndex.parse."""
+    from prova_percorso import uuid, hash_ref, positive
+    rule, decision = uuid(receipt["ruleId"]), uuid(receipt["decisionRef"])
+    version = receipt["version"]
+    require(positive(version), "Versione della regola")
+    key = hash_ref(lab_query(root,"onboarding",f"""
+        SELECT template_hash FROM ouf_onboarding.csv_reference_decision
+        WHERE decision_ref='{decision}' AND rule_id='{rule}' AND choice='CONFIRM' AND version={version}
+    """))
+    tenant = source.tenant.encode().hex()
+    # PREPARING remains the plan status even after the installer has
+    # promoted pending to active. Recheck both publications on every read.
+    head = f"""
+        FROM ouf_udp.reference_head h JOIN ouf_udp.reference_plan p USING(event_id)
+        LEFT JOIN ouf_udp.lot_reference_install i ON i.tenant_id=h.tenant_id AND i.rule_id=h.rule_id
+        WHERE h.rule_id='{rule}' AND h.tenant_id=convert_from(decode('{tenant}','hex'),'UTF8')
+    """
+    query = f"""
+        SELECT json_build_object('version',h.version,'decision',h.payload->>'decisionRef','active',i.active,
+          'status', CASE
+            WHEN h.payload->>'action'<>'INSTALL' OR h.payload ? 'keyId' OR h.payload->'binding' ? 'keyId'
+                 OR i.held THEN 'NEEDS_REVIEW'
+            WHEN p.status<>'PREPARING' THEN p.status
+            WHEN i.pending IS NULL AND i.active=p.spec AND p.checked_no=p.change_no
+              AND i.active->>'version'=h.version::text AND i.active->'binding'=h.payload->'binding'
+              AND i.active->>'keyId'=p.key_id THEN 'ACTIVE'
+            ELSE 'PREPARING' END)
+        {head}
+    """
+    while True:
+        raw = lab_query(root,"udp",query)
+        if raw:
+            row = json.loads(raw)
+            if positive(row["version"]) and row["version"] < version:
+                source.pause(5)
+                continue
+            require(positive(row["version"]) and row["version"] == version and row["decision"] == decision,
+                    "Regola superata o decisione UDP discordante")
+            if row["status"] == "ACTIVE":
+                result = read_postings(root,source,target,head,rule,decision,version,key,row["active"])
+                if result is not None:
+                    return result
+            else:
+                require(row["status"] in ("WAITING","WAITING_TARGET","PREPARING"),
+                        "Regola UDP non attivabile, verificare consegna e revisione")
+        source.pause(5)
+
+
+def read_postings(root,source,target,head,rule,decision,version,key,plan):
+    from prova_percorso import hash_ref
+    binding, spec = plan["binding"], plan["binding"]["spec"]
+    require(plan["version"] == version and plan["id"] == rule and plan["keyId"] == key
+            and plan["rule"]["attiva"] is True and plan["rule"]["decisionRef"] == decision
+            and spec["direction"] == "OUTBOUND" and binding["sourceId"] == source.practice[0] == source.receipt[0]
+            and spec["target"]["sourceId"] == target.practice[0] == target.receipt[0],
+            "Piano attivo diverso dalla consegna")
+    pin = H(plan)
+    a,b = hash_ref(source.receipt[4]),hash_ref(target.receipt[4])
+    # Both sides must be current in the same statement. Only hashes and
+    # object identities leave the posting index. No raw CSV cells.
+    snapshot = lab_query(root,"udp",f"""
+        SELECT json_build_array(i.active, (SELECT coalesce(json_agg(
+                    json_build_array(l.offered,l.origin,x.canonical_type,l.key_hash)), '[]'::json)
+            FROM ouf_udp.lot_reference_posting l
+            JOIN ouf_udp.lot_visible_object x ON x.visible_hash=l.visible_hash AND x.urban_object_id=l.origin
+            WHERE l.plan='{pin}' AND x.tenant_id=h.tenant_id
+              AND ((NOT l.offered AND l.visible_hash='{a}' AND x.source_id=h.source_id)
+                OR (l.offered AND l.visible_hash='{b}' AND x.source_id=h.payload#>>'{{binding,spec,target,sourceId}}'))))
+        {head} AND h.version={version} AND i.active=p.spec AND i.pending IS NULL
+          AND p.checked_no=p.change_no AND p.status='PREPARING' AND NOT i.held
+    """)
+    if not snapshot:
+        return None  # The installer reopened the plan between the two read-only snapshots.
+    current, postings = json.loads(snapshot)
+    require(current == plan, "Indici di un altro piano")
+    return plan, postings
+
+
+def index_groups(source, target, postings, relation):
+    """Compare every citation and offer, including unmatched and ambiguous keys."""
+    from collections import Counter, defaultdict
+    from prova_percorso import LABEL, SEPARATOR, ADDRESS, REFERENCE_LIMIT, uuid
+    def key(value):
+        # PostgreSQL jsonb::text of the single, synthetic text component.
+        return H([value])
+
+    def expected(sample, offered):
+        for row in sample.accepted:
+            value = row[sample.header.index(LABEL)]
+            parts = [value] if offered else value.split(SEPARATOR)
+            yield tuple(sorted(key(part.strip()) for part in parts))
+
+    sides = {False:defaultdict(list),True:defaultdict(list)}
+    for offered, obj, kind, fingerprint in postings:
+        require(type(offered) is bool and kind == ADDRESS, "Tipo indicizzato inatteso")
+        sides[offered][uuid(obj)].append(fingerprint)
+    citations = list(expected(source,False))
+    material = list(expected(target,True))
+    for offered, wanted in ((False,citations),(True,material)):
+        require(Counter(tuple(sorted(keys)) for keys in sides[offered].values()) == Counter(wanted),
+                "Indici della regola incompleti o discordanti")
+    offers = defaultdict(list)
+    for obj, (fingerprint,) in sides[True].items():
+        offers[fingerprint].append(obj)
+    def pairs(index, count):
+        keys = citations[index]
+        anchors = [obj for obj,values in sides[False].items() if tuple(sorted(values)) == keys]
+        targets = [obj for fingerprint in keys for obj in offers[fingerprint]]
+        require(len(anchors) == 1 and len(targets) == len(set(targets)) == count,
+                "Numero di corrispondenze UDP inatteso")
+        return [[anchors[0],ADDRESS,obj,ADDRESS,relation] for obj in targets]
+    linked = pairs(1,int(citations[1] == material[1]))
+    if not linked:
+        # Even when B changed first, query a visible anchor in each direction.
+        origin, = [obj for obj,values in sides[False].items() if tuple(values) == citations[1]]
+        destination, = offers[material[1][0]]
+        linked = [[origin,ADDRESS,destination,ADDRESS,relation]]
+    return linked[0], pairs(2,REFERENCE_LIMIT+1), pairs(3,2)
+
+
+def paged_links(pilot, pairs):
+    from prova_percorso import REFERENCE_LIMIT, uuid
+    args,_ = next(searches(pairs[0]))
+    args["limit"] = REFERENCE_LIMIT
+    expected = {p[2] for p in pairs}
+    seen, edges, cursors = set(), set(), set()
+    require(len(expected) == len(pairs) > args["limit"], "Campione di paginazione insufficiente")
+    while True:
+        result = pilot.rpc("tools/call",name=RELATED,arguments=args)
+        require(not result.get("isError"), "Errore nella pagina MCP")
+        page = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        rows = page["hits"]
+        require(isinstance(rows,list) and len(rows) <= args["limit"]
+                and type(page["partial"]) is bool and type(page["truncated"]) is bool, "Pagina MCP non valida")
+        for hit in rows:
+            obj, edge = uuid(hit["urbanObjectId"]), uuid(hit["relationshipId"])
+            require(obj in expected-seen and edge not in edges and hit["canonicalType"] in args["targetTypeCodes"],
+                    "Collegamento MCP duplicato o inatteso")
+            seen.add(obj)
+            edges.add(edge)
+        cursor = page.get("nextCursor")
+        if not (page["truncated"] or page["partial"]):
+            require(cursor is None and cursors and seen == expected, "Collegamenti MCP mancanti")
+            return
+        require(isinstance(cursor,str) and re.fullmatch("[A-Za-z0-9_-]{1,256}",cursor)
+                and cursor not in cursors, "Continuazione MCP assente o ripetuta")
+        cursors.add(cursor)
+        args = dict(args,continuation=cursor)
+        pilot.pause(0)
 
 
 def installed_pair(root, site, pilot):
@@ -1555,58 +1718,28 @@ def installed_pair(root, site, pilot):
         confirm_reference(pilot,view)
     delivered(pilot,pilot.rule_receipt)
     pilot.mark("consegna")
-    # Read only stable identifiers of the single shared synthetic citation.
-    # No key or original value leaves PostgreSQL. MCP is the actual graph assertion.
-    rule = uuid(pilot.rule_receipt["ruleId"])
-    decision = uuid(pilot.rule_receipt["decisionRef"])
-    approved_key = lab_query(root,"onboarding",f"""
-        SELECT template_hash FROM ouf_onboarding.csv_reference_decision
-        WHERE decision_ref='{decision}' AND rule_id='{rule}' AND choice='CONFIRM' AND version=1
-    """)
-    from prova_percorso import hash_ref
-    hash_ref(approved_key)
-    query = f"""
-        SELECT json_build_array(a.origin,x.canonical_type,b.origin,y.canonical_type,h.definition->>'iri',
-                                h.payload#>>'{{binding,spec,direction}}',h.source_id,t.source_id,
-                                h.payload#>>'{{binding,spec,definitionId}}',
-                                h.payload#>'{{binding,spec,definitionVersion}}',
-                                h.payload#>>'{{binding,spec,definitionHash}}',p.key_id,h.payload->>'decisionRef',
-                                h.payload->'binding' ? 'keyId' or h.payload ? 'keyId')
-        FROM ouf_udp.reference_head h JOIN ouf_udp.reference_plan p USING(event_id)
-        JOIN ouf_udp.reference_key_publication s ON s.source_id=h.source_id AND s.tenant_id=h.tenant_id
-        JOIN ouf_udp.reference_key_publication t ON t.source_id=h.payload#>>'{{binding,spec,target,sourceId}}'
-                                                AND t.tenant_id=h.tenant_id
-        JOIN ouf_udp.lot_reference_posting a ON a.visible_hash=s.visible_hash AND NOT a.offered
-        JOIN ouf_udp.lot_reference_posting b ON b.visible_hash=t.visible_hash AND b.offered
-             AND (a.key_hash,a.canonical)=(b.key_hash,b.canonical)
-        JOIN ouf_udp.lot_visible_object x ON x.visible_hash=a.visible_hash AND x.urban_object_id=a.origin
-        JOIN ouf_udp.lot_visible_object y ON y.visible_hash=b.visible_hash AND y.urban_object_id=b.origin
-        WHERE h.rule_id='{rule}' AND h.version=1 AND h.payload->>'action'='INSTALL'
-    """
-    while True:
-        observation = lab_query(root,"udp",query)
-        if observation:
-            break
-        pilot.pause(5)
-    row = json.loads(observation)
-    require(row[11:] == [approved_key,decision,False],"Chiave della consegna discordante")
-    installed_definition(root,row[8:11])
+    plan, postings = active_index(root,pilot,target,pilot.rule_receipt)
+    spec = plan["binding"]["spec"]
+    installed_definition(root,[spec[k] for k in ("definitionId","definitionVersion","definitionHash")])
     revision = lab_query(root,"semantic",f"""
         SELECT d.revision_id FROM ouf_sem.reference_definition d
-        JOIN ouf_sem.artifact_revision r USING(revision_id) WHERE r.artifact_id='{uuid(row[8])}'
+        JOIN ouf_sem.artifact_revision r USING(revision_id) WHERE r.artifact_id='{uuid(spec["definitionId"])}'
+          AND r.revision_no={spec["definitionVersion"]}
     """)
     reference_catalog(root,pilot,revision)
-    require(row[6:8] == [pilot.practice[0],target.practice[0]] and row[5] == "OUTBOUND"
-            and row[4] == list(ordinary_relations(site))[-1]["semanticId"],
-            "Consegna ad altri elenchi")
-    pair = row[:5]
+    relation = plan["rule"]["relazione"]
+    require(relation == list(ordinary_relations(site))[-1]["semanticId"],"Relazione non confermata")
+    pair, pages, doubt = index_groups(pilot.sample,target.sample,postings,relation)
+    pilot.mark("attiva")
     related_pair(pilot,pair,True)
+    paged_links(pilot,pages)
+    pilot.mark("pagine")
     pilot.pair = pair
     pilot.mark("andata")
     pilot.mark("ritorno")
     with reference_users(root) as users:
         reference_matrix(users,pair)
-        doubt_denial(users,pilot)
+        exercise_doubt(users,pilot,doubt,grant=None)
         role = users.plan["roles"]["titolare"]
         users.people.revoke_role(users.users[role],role)
         token = users.connector_token(role)
@@ -1620,31 +1753,29 @@ def installed_pair(root, site, pilot):
     pilot.remember()
 
 
-def recompose(root,site,pilot,update):
+def recompose(root,site,pilot,phase):
+    """The functional matrix owns two isolated runs, one per order."""
     import prova_percorso as csv
-    delivered(update,pilot.rule_receipt)
-    related_pair(update,pilot.pair,False)
-    pilot.mark("rottura")
-    # Same stable source and role. Restore only the changed citation.
-    sample = update.sample.successor()
-    sample.rows[1][1] = pilot.sample.rows[1][1]
-    sample.header[-1] = pilot.sample.header[-1]
-    sample.freeze()
-    restored = csv.Pilot(root,site,refresh,sample=sample,deadline=pilot.end)
-    restored.predecessor = update
-    restored.references = sys.modules[__name__]
-    restored.exercise_references = True
-    from prova_sentinelle import observe_versions
-    observe_versions(restored)
-    restored.resume(root,"ricomposizione")
-    restored.discover()
-    if not restored.receipt:
-        restored.follow()
-    csv.receipts(restored)
-    delivered(restored,pilot.rule_receipt)
-    related_pair(restored,pilot.pair,True)
-    pilot.mark("ricomposizione")
-    pilot.remember()
+    current = {"source":pilot, "target":pilot.target}
+    first,second = reference_order(os.environ.get("OUF_REFERENCE_ORDER","source"))
+    steps = ((first,"rottura",False), (second,"ricomposizione",True))
+    for role,stage,linked in steps:
+        current[role] = csv.replace_list(root,site,current[role],phase,refresh,sys.modules[__name__],
+                                         target=role=="target")
+        if stage in pilot.observed:
+            continue  # Never read a superseded generation after a restart.
+        source,target = current["source"], current["target"]
+        delivered(source,pilot.rule_receipt)
+        plan,postings = active_index(root,source,target,pilot.rule_receipt)
+        require(plan["rule"]["relazione"] == pilot.pair[4], "Relazione cambiata al riuso")
+        pair,_,_ = index_groups(source.sample,target.sample,postings,pilot.pair[4])
+        require(pair[0] == pilot.pair[0] and (pair[2] == pilot.pair[2]) == (target is pilot.target),
+                "Continuità degli oggetti discordante")
+        related_pair(source,pair,linked)
+        pilot.mark("seconda_sorgente" if role == "source" else "seconda_destinazione")
+        pilot.mark(stage)
+        pilot.remember()
+    return current["source"]
 
 
 def doubt_command(page, rule):
@@ -1653,41 +1784,77 @@ def doubt_command(page, rule):
     candidates = [g for g in page["items"] if g["ruleId"] == rule]
     require(len(candidates) == 1, "Dubbio non univoco")
     group, = candidates
-    require(group["reason"] in ("MULTIPLE","TYPE","CONTRADICTED") and group["complete"] is True
-            and positive(group["version"]), "Gruppo non decidibile")
+    require(group["reason"] == "MULTIPLE" and group["complete"] is True and positive(group["version"])
+            and len(group["candidates"]) == 2 and len({uuid(c["optionId"]) for c in group["candidates"]}) == 2,
+            "Gruppo non decidibile")
     return dict(contract="ReferenceDecisionV1",commandKey=str(uuid4()),listId=uuid(page["listId"]),
                 page=page["page"],groupId=uuid(group["groupId"]),expectedVersion=group["version"],
-                groupHash=hash_ref(group["groupHash"]),choice="REJECT",optionId=None,reason="NO_VALID_TARGET")
+                groupHash=hash_ref(group["groupHash"]),choice="SELECT",
+                optionId=group["candidates"][0]["optionId"],reason="CONFIRMED_TARGET")
 
 
 def doubt_result(command,group,status,body,*,authorized):
-    from prova_percorso import uuid, fields
+    from prova_percorso import uuid, fields, positive
     if not authorized:
         require(status == 403 and body.get("code") == "REFERENCE_AUTHORITY", "Dubbio senza autorità")
         return
     fields(body,"commandKey groupId version decisionRef state affected")
     require(status == 200 and body["state"] == "DECIDED" and uuid(body["decisionRef"])
             and body["commandKey"] == command["commandKey"] and body["groupId"] == command["groupId"]
-            and body["version"] == command["expectedVersion"]+1 and body["affected"] == group["rows"],
+            and positive(body["version"]) and body["version"] == command["expectedVersion"]+1
+            and positive(body["affected"]) and body["affected"] == group["rows"],
             "Decisione fuori dal gruppo autorizzato")
 
 
-def doubt_denial(users,pilot):
-    # A transport scope is not a group grant. Never write an installation-wide override.
+DOUBT_PENDING = "D245 dubbio THS IN_ATTESA_PERMESSO_GRUPPO_1336"
+
+
+def exercise_doubt(users,pilot,pairs,*,grant=None):
+    """Only task 1336 can supply a scoped authority for this exact group."""
+    from prova_percorso import LABEL, uuid
     session = users.people
     base = session.public
     path = base+"/trusted-human/reference-doubts/api/"
-    response = doubts_page(users)
+    response = pilot.retry(lambda: doubts_page(users))
     page = response.json()
-    rule = pilot.rule_receipt["ruleId"]
-    if not any(group["ruleId"] == rule for group in page["items"]):
-        return
-    command = doubt_command(page,rule)
+    receipt = pilot.rule_receipt
+    command = doubt_command(page,receipt["ruleId"])
     group, = [g for g in page["items"] if g["groupId"] == command["groupId"]]
+    ordinal = pilot.sample.header.index(LABEL)
+    require(page["contract"] == "ReferenceDoubtsV1" and page["groups"] == 1 and page["nextPage"] is None
+            and group["ruleVersion"] == receipt["version"] and group["ordinal"] == ordinal
+            and group["rows"] == 1 and group["original"] == [pilot.sample.rows[3][ordinal]]
+            and {uuid(c["label"]) for c in group["candidates"]} == {p[2] for p in pairs},
+            "Dubbio THS diverso dalle corrispondenze del piano")
+    for pair in pairs:
+        related_pair(pilot,pair,False)
+    pilot.mark("ambiguita")
     headers = {"Origin":base,response.headers["X-CSRF-Header"]:response.headers["X-CSRF-Token"]}
-    reply = session.send(path+"decide","POST",headers=headers,json=command,expected=(403,))
-    doubt_result(command,group,reply.status_code,reply.json(),authorized=False)
+
+    def decide(body,authorized):
+        reply = pilot.retry(lambda: session.send(path+"decide","POST",headers=headers,json=body,
+                                                 expected=(200 if authorized else 403,)))
+        doubt_result(body,group,reply.status_code,reply.json(),authorized=authorized)
+
+    decide(command,False)
     pilot.mark("diniego_dubbio")
+    if grant is None:
+        pilot.mark("dubbio_sospeso")
+        print(DOUBT_PENDING,flush=True)
+        return
+    selected = group["candidates"][0]["label"]
+    with grant(users,group):
+        decide(doubt_command(page,receipt["ruleId"]),True)
+    fresh = pilot.retry(lambda: doubts_page(users)).json()
+    require(fresh["contract"] == "ReferenceDoubtsV1" and fresh["groups"] == 0 and not fresh["items"]
+            and fresh["nextPage"] is None, "Dubbio ancora aperto")
+    for pair in pairs:
+        if pair[2] == selected:
+            related_pair(pilot,pair,True)
+        else:
+            args,_ = list(searches(pair))[1]
+            require(not hits(pilot.rpc("tools/call",name=RELATED,arguments=args)), "Alternativa ancora collegata")
+    pilot.mark("dubbio")
 
 
 def reference_path(pilot):
@@ -1828,10 +1995,15 @@ def qualify(observed):
         required["MCP"] += " generica senza_proprieta lessico"
         required["A5"] += " recinto_catalogo personale riservata specifica"
     if first_features.enabled("references"):
-        required["THS"] += " catalogo_relazioni senza_regole proposta anteprima_regola conferma_regola consegna riuso_regola diniego_dubbio dubbio"
+        required["THS"] += " catalogo_relazioni senza_regole proposta anteprima_regola conferma_regola consegna riuso_regola attiva seconda_sorgente seconda_destinazione ambiguita diniego_dubbio"
+        if "dubbio_sospeso" in observed:
+            require("dubbio" not in observed, "Esito del dubbio contraddittorio")
+            print(DOUBT_PENDING,flush=True)
+        else:
+            required["THS"] += " dubbio"
         if os.environ.get("OUF_REFERENCE_ORDER","source") == "source":
             required["THS"] += " attesa_chiavi saturazione ripresa_graduale"
-        required["MCP"] += " andata ritorno rottura ricomposizione matrice"
+        required["MCP"] += " andata ritorno rottura ricomposizione matrice pagine"
     missing = False
     for where, checks in required.items():
         for check in checks.split():

@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import sys
+import time
 
 if Path(__file__).is_file():  # Repository entry point. A zipapp already contains the package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -26,6 +27,23 @@ def main():
     if ((args.mode in ("boot", "watch", "status")) != (args.action is None)
             or (args.mode == "apply") != (args.plan_sha256 is not None)):
         parser.error("plan/apply require --action; only apply requires --plan-sha256")
+    if args.mode != "status":
+        return execute(args)
+    # Status reads the atomically published snapshot without taking a
+    # writer's lock. Only actual contention may defer the read.
+    for attempt in range(9):
+        try:
+            return execute(args)
+        except BlockingIOError:
+            if not attempt:
+                print("Attesa breve · lettura della sorveglianza occupata", flush=True)
+            if attempt == 8:
+                print("ATTESA · sorveglianza ancora occupata, riprovare ouf-stato")
+                return 75
+            time.sleep(.25)
+
+
+def execute(args):
     action = args.action or "start"
     try:
         import fcntl
@@ -61,6 +79,8 @@ def main():
                         "OUTPUT_BINDING_CHANGED")
                 source_hash = sha(Path(sys.argv[0]).read_bytes())
             except (OSError, Held) as error:
+                if args.mode == "status":
+                    raise  # Read-only, including on failure. No receipt or incident.
                 fallback["reason"] = (str(error) if isinstance(error, Held) else
                                       "OPERATION_BUSY" if isinstance(error, BlockingIOError) else "IO_FAILED")
                 if boot_id:
@@ -115,6 +135,8 @@ def main():
                 owner.close()
                 os.close(fd)
     except (OSError, ImportError, Held, ValueError, KeyError, TypeError) as error:
+        if args.mode == "status" and isinstance(error, BlockingIOError):
+            raise
         code = str(error) if isinstance(error, Held) else "PLATFORM_RESTART_CUSTODY_OR_IO_FAILED"
         print("<3>" + code, messages.describe(code), file=sys.stderr)
         return 1

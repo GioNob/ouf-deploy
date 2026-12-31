@@ -204,6 +204,9 @@ def describe(profile, member, *, fault=None, with_state=False):
     healthy = state == CURRENT and row["exp"] > now[0] and left >= -60
     reason = REASONS[row["reason"]] if state != CURRENT or healthy else "rinnovo in ritardo"
     detail = f"{state} · {reason} dal {date(row['since'])} · prossimo tentativo {date(now[0]+left)}"
+    if state in (REQUESTING, WAITING) and (left <= 0 or row["exp"] <= now[0] or row["boot"] != now[2]):
+        detail += " · attesa scaduta, riavvio o token non valido"
+        state = None  # No longer a bounded wait with a still valid previous token.
     return (healthy, detail, state) if with_state else (healthy, detail)
 
 
@@ -233,6 +236,8 @@ def summaries(profile, name, *, with_state=False):
             title += " e chiave IAM"
         try:
             yield title, *describe(profile, member, with_state=with_state)
+        except BlockingIOError:
+            yield (title, False, "lettura temporaneamente occupata") + (("BUSY",) if with_state else ())
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             yield (title, False, "stato non disponibile") + ((None,) if with_state else ())
 
@@ -297,31 +302,54 @@ def mirror_status(root, delivery):
                 f"ultimo controllo {date(row['at'])}, prossimo tentativo dal {date(row['next'])}, {reason}")
 
 
-def status(folder, pin):
-    raw = (folder/"d213.json").read_bytes()
+def status_rows(folder, pin):
+    try:
+        raw = (folder/"d213.json").read_bytes()
+    except BlockingIOError:
+        yield "IAM", False, "distinta temporaneamente occupata", "BUSY"
+        return
     if hashlib.sha256(raw).hexdigest() != pin:
         raise ValueError
-    good = True
     batch = json.loads(raw)
     delivery = batch.get("ontopia", {})
     if "weekly" in delivery.get("policy", {}):
         try:
             ok, detail = mirror_status(Path(delivery["snapshot"]).parent.parent, delivery)
+        except BlockingIOError:
+            yield "OntoPiA", False, "lettura temporaneamente occupata", "BUSY"
         except Exception:
-            ok, detail = False, "ricevuta non disponibile"
-        print("Rinnovo" if ok else "AVVISO rinnovo", "OntoPiA", detail)
-        good &= ok
+            yield "OntoPiA", False, "ricevuta non disponibile", None
+        else:
+            yield "OntoPiA", ok, detail, None
     for name, expected in sorted(batch["access"]["files"].items()):
         if not name.startswith("tokens-") or not name.endswith(".json"):
             continue
-        data = (folder/name).read_bytes()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError
-        profile = json.loads(data)
-        for title, ok, detail in summaries(profile, name):
-            print("Rinnovo" if ok else "AVVISO rinnovo", title, detail)
-            good &= ok
-    return 0 if good else 1
+        try:
+            data = (folder/name).read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError
+            yield from summaries(json.loads(data), name, with_state=True)
+        except BlockingIOError:
+            yield name[7:-5], False, "lettura temporaneamente occupata", "BUSY"
+
+
+def status(folder, pin):
+    # Atomic snapshots, never acquire the worker lock. One bounded wait
+    # for the whole installation, even when several scopes renew together.
+    transient = (REQUESTING, WAITING, "BUSY")
+    for attempt in range(9):
+        rows = list(status_rows(folder, pin))
+        failed = any(not ok and state not in transient for _, ok, _, state in rows)
+        pending = any(state in transient for _, _, _, state in rows)
+        if failed or not pending or attempt == 8:
+            break
+        if not attempt:
+            print("Attesa breve · rinnovo in corso o lettura occupata", flush=True)
+        time.sleep(.25)
+    for title, ok, detail, state in rows:
+        label = "Rinnovo" if ok else "ATTESA rinnovo" if state in transient else "AVVISO rinnovo"
+        print(label, title, detail)
+    return 1 if failed else 75 if pending else 0
 
 
 if __name__ == "__main__":
