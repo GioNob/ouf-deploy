@@ -11,7 +11,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from . import pki, signing
+from . import clock, pki, signing
 
 
 CONTRACT = "ouf.deploy.analysis-mandate.references.v1"
@@ -203,7 +203,7 @@ def gateway_v3(values, link, store, timeout):
     signing.validate_signing_paths(values)
     result = gateway(values, link, local=True)
     result.update(contract="ouf.analysis.batch.installation.v3", store=store,
-                  localClock=dict(mode="linux-adjtimex", maxErrorMs=1000, holdoverMs=10000),
+                  localClock=dict(mode="linux-adjtimex", maxErrorMs=clock.MAX_ERROR_MS, holdoverMs=10000),
                   rowModelEnabled=True, rowModelV2Enabled=True, columnMeaningEnabled=True,
                   csvReaderProofsEnabled=True, timeoutSeconds=timeout)
     return result

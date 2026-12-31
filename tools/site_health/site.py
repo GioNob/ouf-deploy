@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 
+from tools.analysis_mandate_deploy import clock
 from tools.platform_restart import controller, identity, recovery, register
 from tools.module_release.contract import digest
 from tools.module_release.profile_options import validate_readiness
@@ -20,6 +21,17 @@ PLATFORM = Path("/opt/ouf-platform")
 STATE = Path("/var/lib")
 COPY_ROOT = Path("/var/backups/ouf-a5")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
+
+
+def clock_health():
+    observation = clock.observe()
+    if not observation.sample.ready:
+        return Result(2, observation.summary, status=75, human="verificare la fonte dell'ora")
+    if observation.configured is None:
+        return Result(1, observation.summary, status=75)
+    if not observation.configured:
+        return Result(1, observation.summary, human="verificare il servizio e il file orologio OUF")
+    return Result(0, observation.summary)
 
 
 def pinned(path, digest):
@@ -531,6 +543,7 @@ class Site:
                 del self.samples[key]
         self.check("Memoria", lambda: checks.memory(Path("/proc/meminfo").read_text(),
                                                    cfg.get("reserveMiB", 2048)))
+        self.check("Orologio M8", clock_health)
         self.check("Ricostruzione", reconstruction)
         spec = self.backup_spec()
         if self.paused(spec):

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import uuid
-import tempfile
 from pathlib import Path
 import shutil
 import socket
@@ -92,7 +91,81 @@ def lab_dns(cfg):
     Path("/etc/resolv.conf").write_text("nameserver 192.0.2.2\n")
 
 
-def lab_session(identity, pin, stamp):
+# Solo sul banco sintetico. Il canale TCP non trasporta l'ora della VM.
+NS = 10**9
+MAX_RTT_NS = NS//2
+
+
+def fetch_time():
+    with socket.create_connection(("10.0.2.100", 9123), timeout=MAX_RTT_NS/NS) as peer:
+        # Anche una lettura parziale non prolunga il termine della richiesta.
+        until = time.monotonic() + MAX_RTT_NS/NS
+        data = bytearray()
+        while len(data) < 9:
+            left = until-time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            peer.settimeout(left)
+            chunk = peer.recv(9-len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        return bytes(data)
+
+
+def ntp_stamp(ns):
+    seconds, fraction = divmod(ns, NS)
+    return (((seconds+2208988800) & 0xffffffff) << 32 | (fraction << 32)//NS).to_bytes(8, "big")
+
+
+def ntp_request(query):
+    return len(query) == 48 and query[0] in (0x1b, 0x23) and any(query[40:])
+
+
+def ntp_reply(query, sample, elapsed):
+    if not ntp_request(query) or len(sample) != 8 or not 0 <= elapsed <= MAX_RTT_NS:
+        return None
+    utc = int.from_bytes(sample, "big")
+    if not 0 < utc < 2**63:
+        return None
+    # Stima simmetrica. I tempi di ricezione e invio delimitano la lettura
+    # dell'host. Il campo origine è il cookie opaco scelto da timesyncd.
+    receive = ntp_stamp(utc-elapsed//2)
+    transmit = ntp_stamp(utc+elapsed//2)
+    header = bytes([query[0]+1, 2, query[2], 0xec])
+    dispersion = max(1, (elapsed << 15)//NS)
+    return (header+bytes(4)+dispersion.to_bytes(4, "big")+b"HOST"
+            +receive+query[40:]+receive+transmit)
+
+
+def answer_time(query):
+    if not ntp_request(query):
+        return None
+    start = time.monotonic_ns()
+    wall = time.time_ns()
+    try:
+        sample = fetch_time()
+    except OSError:
+        return None
+    elapsed = time.monotonic_ns()-start
+    # Un salto durante la misura invalida solo questo scambio. Anche dopo
+    # una sospensione si riparte sempre da una nuova lettura dell'host.
+    if abs(time.time_ns()-wall-elapsed) > NS//10:
+        return None
+    return ntp_reply(query, sample, elapsed)
+
+
+def serve_time():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.2", 123))
+        while True:
+            query, peer = sock.recvfrom(49)
+            reply = answer_time(query)
+            if reply:
+                sock.sendto(reply, peer)
+
+
+def lab_session(identity, pin):
     cfg = read(MEDIA/"macchina.json")
     params = read(MEDIA/"ingressi/parametri.json")
     require(uuid.UUID(identity).version == 4 and uuid.UUID(
@@ -101,17 +174,6 @@ def lab_session(identity, pin, stamp):
         and hashlib.sha256((MEDIA/"SHA256SUMS").read_bytes()).hexdigest() == pin
         and params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio"
         and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
-    now = int(stamp)
-    if now-time.time() > 10:
-        # A suspended PC leaves this offline machine behind. A server would ask its time source.
-        time.clock_settime(time.CLOCK_REALTIME, now)
-    if abs(time.time()-now) > 10:
-        raise TimeoutError
-    sample = dict(utc=now, uptime=time.clock_gettime(time.CLOCK_BOOTTIME),
-                  boot=BOOT.read_text().strip(), host=cfg["dnsName"])
-    with tempfile.NamedTemporaryFile(dir="/run", delete=False) as f:
-        f.write(json.dumps(sample, sort_keys=True, separators=(",", ":")).encode())
-    os.replace(f.name, "/run/ouf-a5-clock.json")
 
 
 def effect(root, phase):
@@ -153,17 +215,13 @@ def custody():
     return Path(chosen.read_text())
 
 
-def install(small, phase, prepare=False, identity="-", pin="-", stamp="0"):
+def install(small, phase, prepare=False, identity="-", pin="-"):
     mount()
     if identity != "-":
         require(not small)
         os.umask(0o077)
         LAB.mkdir(mode=0o700, exist_ok=True)
-        try:
-            lab_session(identity, pin, stamp)
-        except TimeoutError:
-            LOG.write_text("Attesa preparazione, orologio\n")
-            return 75
+        lab_session(identity, pin)
         cfg = read(MEDIA/"macchina.json")
         if not (Path(cfg["paths"]["bundle"]).parent/"macchina.pronta").exists():
             try:
@@ -397,7 +455,12 @@ def site_checks(root, targets=None):
             generation.site.configure(base/"site.json")
             generation.verify(store, read(base/store["configDir"]/"s3.json"), False)
             point = 31
-            runtime.ready(read(root/"tls.json"), "m8", 5)
+            try:
+                runtime.ready(read(root/"tls.json"), "m8", 5)
+            except runtime.flow.Pending as exc:
+                if exc.args == ("m8", "CLOCK"):
+                    point = 38
+                raise
             point = 37
             from tools.site_profile import control
             runtime.ready(read(root/"tls.json"), "control", 5)
@@ -599,7 +662,7 @@ def diagnose(root):
     print(json.dumps(data))
 
 
-def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-", stamp="0"):
+def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-"):
     small = mode == "minima"
     current = BOOT.read_text().strip()
     if action == "boot":
@@ -611,14 +674,14 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     if action in ("reboot", "poweroff"):
         run("systemctl", action)
     elif action in ("installa", "prepara"):
-        return install(small, phase, action == "prepara", identity, pin, stamp)
+        return install(small, phase, action == "prepara", identity, pin)
     elif action == "scrivi":
         writes(small, nonce)
     elif action in ("aggiorna", "ritorno", "copia"):
         require(not small and identity != "-" and re.fullmatch("[a-f0-9]{32}", nonce))
         os.umask(0o077)
         mount()
-        lab_session(identity, pin, stamp)
+        lab_session(identity, pin)
         root = Path(path)
         require(str(root) == read(MEDIA/"macchina.json")["paths"]["root"])
         code = release_code(root)
@@ -663,7 +726,9 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["dns"]:
+    if sys.argv[1:] == ["ora"]:
+        serve_time()
+    elif sys.argv[1:] == ["dns"]:
         serve_dns()
     else:
         sys.exit(main(*sys.argv[1:]))

@@ -89,7 +89,7 @@ jobs:
           printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_aggiornamenti_macchina \
             test_collaudo test_collaudo_prova test_collaudo_accessi \
             test_vps_workflows_manual_only test_repository_hygiene test_configuration_register test_first_recovery \
-            test_a5_machine test_a5_services test_a5_consegna |
+            test_a5_machine test_a5_services test_a5_consegna integration/test_orologio |
             xargs -P 4 -n 1 bash -ec 'timeout 59 "$PY" -B -m unittest discover -s "tests/$(dirname "$1")" -p "$(basename "$1").py"' _
       - name: Modello per il DHCP del banco
         timeout-minutes: 2
