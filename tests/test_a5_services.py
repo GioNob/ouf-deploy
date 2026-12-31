@@ -594,6 +594,16 @@ class ManagedKeycloak(unittest.TestCase):
         host.next_job = resume
         with patch.object(endpoints, "Services") as services, patch.object(s.d213, "database_result", side_effect=TimeoutError):
             services.return_value.postgres.side_effect = events.append
+            for kind in ("keycloak-ouf", "existing-iam"):
+                with self.subTest(kind=kind):
+                    host.c["iamKind"] = kind
+                    events.clear()
+                    with self.assertRaises(TimeoutError):
+                        host.reconcile("banche", None)
+                    self.assertEqual(events, [self.peer["postgresCid"], "bootstrap"])
+            db["instanceSha256"] = "0"*64
+            (host.draft/"d213.json").write_text(json.dumps(draft))
+            events.clear()
             with self.assertRaises(TimeoutError):
                 host.reconcile("banche", None)
-        self.assertEqual(events, [self.peer["postgresCid"], "bootstrap"])
+            self.assertEqual(events, ["bootstrap"])

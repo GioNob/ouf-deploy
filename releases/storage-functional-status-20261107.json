@@ -14,6 +14,13 @@
     "machineVerified": false,
     "applicationPathVerified": false
   },
+  "a5ModuleResume1306": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_RIPRESA_MODULI_1306.md",
+    "tests": ["tests/test_module_resume.py", "tests/test_first_install_checks.py", "tests/test_module_release_generation_install.py"],
+    "siteChanged": false
+  },
   "a5GatewayRefusal1281": {
     "dateLocal": "2026-12-31",
     "status": "OFFLINE_ONLY",

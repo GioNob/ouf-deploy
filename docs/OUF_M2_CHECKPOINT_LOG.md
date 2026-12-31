@@ -1895,3 +1895,10 @@ Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.
 
 [Prove offline e limiti](OUF_PROVA_MACCHINA_1307.md). 258 test superati, un salto POSIX.
 Restano da verificare i tagli sulla VM e i servizi reali. Nessun cambio al sito o ai sigilli.
+
+## 31 dicembre 2026 · Task 1306, riavvio dei moduli
+
+[Prove di ripresa D-213](OUF_RIPRESA_MODULI_1306.md) su giornali locali con Engine simulato.
+Il controllore riconosce Onboarding prima di AVVIO e le installazioni READY in attesa di pubblicazione.
+A2 verifica la partenza attestata e la disponibilità. Corretti anche l’ordine del timer MCP e il ripristino
+di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.

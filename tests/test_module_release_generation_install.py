@@ -109,6 +109,9 @@ class FirstInstall(unittest.TestCase):
     def test_semantic_bad_archive_stays_closed_and_returns(self):
         self.first_install("semantic-bad-backup")
 
+    def test_restart_after_native_receipt(self):
+        self.first_install("receipt.json", restart=True)
+
     def test_native_install_resumes_under_applied_gateway(self):
         self.first_install("resume")
 
@@ -193,7 +196,7 @@ class FirstInstall(unittest.TestCase):
             self.assertEqual(missing.exception.missing, "signal.json")
             self.assertRegex(missing.exception.refused, r"^FileNotFoundError identity.py:[0-9]+$")
 
-    def first_install(self, cut, boundary=None):
+    def first_install(self, cut, boundary=None, *, restart=False):
         import test_module_install as first
         from tools.module_release import install_operation as install
 
@@ -420,6 +423,23 @@ class FirstInstall(unittest.TestCase):
                 with patch.object(operation, "record", side_effect=interrupt), patch.object(
                         install, "record", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
                     action()
+                if restart:
+                    root = Path(p["journal"])/stamp
+                    receipt = operation.read(root, "receipt.json")
+                    current = rt.docs[receipt["cid"]]
+                    current["State"].update(StartedAt="restarted", Pid=333)
+                    current["NetworkSettings"]["SandboxID"] = "new"
+                    current["NetworkSettings"]["Networks"]["example-net"]["EndpointID"] = "new"
+                    with patch.object(install, "RESTART_RECEIPTS", root), patch.object(install, "restart_custody"):
+                        self.assertEqual(action()["reason"], "GENERATION_CHANGED")
+                        operation.record(root, "restart-"+stamp+".json", dict(
+                            cid=current["Id"], planSha256=stamp, startedAt="restarted", pid=333))
+                        self.assertEqual(action(), receipt)
+                        with patch.dict(current["Config"], Cmd=["other"]):
+                            self.assertEqual(action()["status"], "HELD")
+                    self.assertEqual(rt.events.count("signal:1"), 1)
+                    self.assertEqual(rt.events.count("create"), 1)
+                    return
                 final = action()
                 if cut in ("signal.json", "park-intent.json", "parked.json"):
                     self.assertEqual(final.get("rollback", final["status"]), "ROLLED_BACK", final)
