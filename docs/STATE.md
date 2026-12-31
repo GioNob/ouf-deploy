@@ -12,6 +12,11 @@ La causa sulla macchina resta aperta. Alla prossima corsa leggere le righe
 può lasciare `gateway-head` a `null`. A5 rimanda la transazione al Gateway
 prima di ripianificare. [Prova offline](../tests/test_a5_consegna.py)
 con custode locale. Il contenuto del puntatore della macchina resta da verificare.
+31 dicembre 2026 ? D-213, proposta iniziale dei permessi (1282).
+Il compilatore di Onboarding 0600944a accetta offline la proposta di 12 voci.
+La pubblicazione HUMAN della base include ora la lettura delle definizioni
+Semantic per Onboarding. Il modello CSV resta nella scheda THS.
+Restano da verificare i laboratori estensioni e tls su una nuova installazione.
 
 30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
 La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.

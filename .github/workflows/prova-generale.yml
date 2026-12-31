@@ -86,8 +86,11 @@ jobs:
           with TemporaryDirectory() as work:
               artifacts.check_contracts(Path(work))
               env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
+                         OUF_AUTHORIZATION_SOURCES=os.pathsep.join(str(Path(work)/name)
+                                                                  for name in ("onboarding", "mcp", "gateway")),
                          OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"))
               subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                              "test_site_authorization.Authorization.test_bootstrap",
                               "test_gateway_release.PublishedGateway.test_reference_delivery",
                               "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
                               "test_gateway_release.PublishedGateway.test_internal_review_denials",

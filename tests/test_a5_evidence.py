@@ -121,7 +121,8 @@ class Readers(unittest.TestCase):
             self.assertIn(scope, self.ctx["producers"][role]["files"].values())
             self.assertTrue(any(g.get("servicePrincipalId") == self.plan["clients"][role]
                                 and g["capabilityId"] == scope and g["constraints"]["resourceType"] == "semantic.reference-definition"
-                                for g in self.plan["proposals"][0]["members"]))
+                                for g in (self.plan["bundle"]["grants"] if role == "onboarding"
+                                          else self.plan["proposals"][0]["members"])))
         self.assertEqual([role for role, scopes in self.ctx["scopes"].items() if "authority.override" in scopes], ["ths"])
         self.assertNotIn("authority.override", {g["capabilityId"] for g in self.plan["proposals"][0]["members"]})
         self.assertEqual(props["ouf.udp.open-data.object-url-enabled"], "true")

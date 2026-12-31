@@ -20,6 +20,13 @@
     "dateLocal": "2026-12-30",
     "status": "OFFLINE_ONLY",
     "tests": ["tests/test_a5_consegna.py", "tests/test_module_release_generation_install.py"],
+  "d213PermissionProposal1282": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "onboarding": "0600944a768790055315df6fe99232ea2b8d9011",
+    "originalRejection": "AUTH_POLICY_SERVICE_CONFLICT",
+    "proposalEntries": 12,
+    "finalGrants": 148,
     "siteChanged": false
   },
   "installerD245": {

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import subprocess
 
+from scripts.a5.diagnostics import module_http
 from tools.cert_autorenew import flow
 
 AREAS = ("Distinta", "Ruoli e permessi", "Rotte", "Certificati", "Grant database",
@@ -44,8 +45,11 @@ class Report:
             yield
         except Drift as exc:
             self.add(area, point, BAD, exc.args[0])
-        except (TimeoutError, ConnectionError, subprocess.TimeoutExpired, flow.Pending):
-            self.add(area, point, UNKNOWN, WAIT)
+        except (TimeoutError, ConnectionError, subprocess.TimeoutExpired, flow.Pending) as exc:
+            reason = module_http(exc)
+            self.add(area, point, UNKNOWN, WAIT + (" · " + reason if reason else ""))
+        except ValueError as exc:
+            self.add(area, point, UNKNOWN, module_http(exc) or INCOMPLETE)
         except (FileNotFoundError, PermissionError, ImportError, NotImplementedError):
             self.add(area, point, UNKNOWN, MISSING)
         except Exception:
@@ -58,8 +62,8 @@ class Report:
             totals[area] = {state: sum(r["casi"] for r in rows if r["esito"] == state)
                             for state in (OK, BAD, UNKNOWN)}
             totals[area]["provato"] = totals[area][OK] + totals[area][BAD]
-        waiting = sum(r["motivo"] == WAIT and r["esito"] == UNKNOWN for r in self.rows)
-        broken = sum(r["esito"] == UNKNOWN and r["motivo"] != WAIT and not r.get("limite")
+        waiting = sum(r["motivo"].startswith(WAIT) and r["esito"] == UNKNOWN for r in self.rows)
+        broken = sum(r["esito"] == UNKNOWN and not r["motivo"].startswith(WAIT) and not r.get("limite")
                      for r in self.rows)
         code = (2 if any(r["esito"] == BAD for r in self.rows) else 75 if waiting
                 else 3 if broken or not any(t["provato"] for t in totals.values()) else 0)

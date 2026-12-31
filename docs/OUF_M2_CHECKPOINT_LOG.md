@@ -1864,3 +1864,13 @@ il test ha fornito al produttore il commit dell'archivio al posto di
 testa iniziale, Admin e pubblicazione ingress simulati, la finestra ha
 raggiunto `APPLIED` (228 risorse). Il rifiuto della macchina resta da
 identificare. Nessuna modifica alle regole di rilascio o al sito.
+## 31 dicembre 2026 ? D-213, proposta permessi 1282
+
+Riprodotto offline il rifiuto della proposta del run 52790070486 con
+PermissionProposalService.compile, riga 245 di Onboarding 0600944a.
+Il modello CSV e il grant diretto ripetevano la coppia Onboarding e
+`ouf.semantic.reference-definition.read` su risorse diverse.
+Spostato il grant diretto nella base approvata. Il compilatore accetta
+12 voci e restituisce i 148 grant previsti, con ID e vincoli invariati.
+Il laboratorio contratti controlla le coppie dopo l'espansione CSV.
+Nessuna prova HTTP sul sito o esecuzione dei due laboratori completi.
