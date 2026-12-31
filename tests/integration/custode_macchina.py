@@ -74,7 +74,7 @@ def calculate(host, name, source):
             require(machine.checked_file(source/filename, mode=0o600) == batch["access"]["files"][filename])
         return iam_pin(host.plan, host.iam_changes())
     if name.startswith("a2-"):
-        require(source == host.work/name[3:]/"a2.json")
+        require(source == getattr(host, name[3:], host.work/name[3:])/"a2.json")
         result = json.loads(services.run(sys.executable, "-I", "-B", services.INSTALL, "plan", source))
         pin = digest(result["files"])
         require(pin == result["planSha256"] and result["files"])
@@ -113,7 +113,7 @@ def people(host, plan, initial):
 
         def read(self, role):
             if role.startswith("user-"):
-                return foundation.key(work/role).decode()
+                return foundation.key(getattr(host, "users", work)/role).decode()
             return super().read(role)
 
     lab = People(work, site, base=host.root, admin=cfg["admin"], callback=cfg["callback"])
@@ -167,7 +167,7 @@ def humans(host, initial):
         # vote() presents the exact request on the first pass and checks it again on retry.
         review = host.work/"pubblica.review.json"
         pin = digest(services.private(str(review))) if initial and review.exists() else None
-        args = SimpleNamespace(conferma=pin, sostituisce=None, porta=None)
+        args = SimpleNamespace(conferma=pin, sostituisce=getattr(host, "prepare_after", None), porta=None)
         ingresso.authorize(host, batch, plan, lab, args, not initial, authenticate=login, confirm=lab.execute)
     finally:
         lab.http.close()

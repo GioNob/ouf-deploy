@@ -1916,3 +1916,8 @@ Il kit confronta SHA-256 del runner, livelli delle basi pubbliche, digest di Wee
 dei blob Git verificati. Le prove negative rilevano anche un segreto in un livello aggiunto
 e nel runner con impronta diversa. Superati 60 test offline. Resta la prova su GitHub
 con le immagini e le ricevute reali.
+## 31 dicembre 2026 · Prova generale A5, task 1314
+
+[Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
+Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
+Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.

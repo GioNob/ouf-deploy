@@ -58,6 +58,7 @@ jobs:
             test_authority
             test_certificati
             test_detach_guard
+            test_gateway_opening
             test_issuer_public_key
             test_operator_messages
             test_release_register
@@ -69,6 +70,7 @@ jobs:
             test_chatbot_scopes
             test_discovery_activation_bindings
             test_live_egress
+            test_module_resume
             test_prove_in_ci
             test_salute_soccorso
             test_storage_cold_plan_impact

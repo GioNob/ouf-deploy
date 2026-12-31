@@ -11,6 +11,16 @@
     "passed": 60,
     "workflowVerified": false
   },
+  "a5Rehearsal1314": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_PROVA_GENERALE_1314.md",
+    "passed": 418,
+    "skipped": 4,
+    "plannedInterruptions": 6,
+    "workflowVerified": false,
+    "applicationPathVerified": false
+  },
   "a5Machine1307": {
     "dateLocal": "2026-12-31",
     "status": "OFFLINE_ONLY",

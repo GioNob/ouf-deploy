@@ -345,28 +345,31 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.advance()["action"], "PREPARE")
 
     def test_resume_after_logout_and_before_readback(self):
+        from types import SimpleNamespace
         from unittest.mock import Mock
-        import prova_generale
+        from scripts.a5 import ingresso
         self.published()
-        lab = Mock()
-        lab.iam_state.side_effect = [dict(self.iam, bootstrapSessionClosed=False), self.iam]
-        def interrupted(action, plan):
-            self.assertEqual(action["action"], "CLOSE_BOOTSTRAP_SESSION")
-            raise TimeoutError
-        lab.execute.side_effect = interrupted
-        self.enterContext(patch.object(os, "fchown", create=True))
+        session = Mock()
+        session.project.side_effect = [dict(self.iam,bootstrapSessionClosed=False),self.iam]
+        host = SimpleNamespace(work=self.root,root=self.root,plan="installation")
+        args = SimpleNamespace(conferma=None)
+        person = dict(id=str(uuid4()),roles=["amministratore"])
+        (self.root/"pubblica.decision.json").touch()
+        self.enterContext(patch.object(ingresso.services,"private",return_value=person))
+        self.enterContext(patch.object(ingresso.lettura,"service"))
+        self.enterContext(patch.object(ingresso.ontopia_check,"query",return_value=self.db))
+        self.enterContext(patch.object(os,"fchown",create=True))
+        retire = self.enterContext(patch.object(ingresso,"retire",side_effect=TimeoutError))
         with self.assertRaises(TimeoutError):
-            prova_generale.align(self.root, lab, self.plan, lambda:self.db, initial=True)
-        self.assertTrue((self.root/"bootstrap-scope.removed").exists())
-        self.assertFalse((self.root/"bootstrap-session.closed").exists())
+            ingresso.authorize(host,{"receipts":{"onboarding":{}}},self.plan,session,args,False)
+        target = self.root/"human-bootstrap.sha256"
+        self.assertFalse(target.exists())
         resume = load(self.root/"authorization.wait")["resume"]
-        active = dict(policy=self.db["active"], policyRef=self.plan["bundle"]["bundleId"]+":1")
-        with patch("time.time", return_value=resume), \
-                patch("tools.site_profile.authorization_step.administrative", return_value=active) as read:
-            prova_generale.align(self.root, lab, self.plan, lambda:self.db, initial=True)
-        read.assert_called_once()
-        lab.execute.assert_called_once()
-        self.assertTrue((self.root/"bootstrap-session.closed").exists())
+        with patch("time.time",return_value=resume):
+            ingresso.authorize(host,{"receipts":{"onboarding":{}}},self.plan,session,args,False)
+        retire.assert_called_once_with(session,"CLOSE_BOOTSTRAP_SESSION",person)
+        self.assertEqual(target.read_text().strip(),
+                         ingresso.digest(dict(stage="bootstrap",installation=host.plan,authorization=self.plan)))
 
     def test_no_blind_registration(self):
         item = dict(ownerRef="authorization", descriptor=dict(capabilityId=auth.ADMIN))

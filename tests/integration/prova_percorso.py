@@ -1622,70 +1622,48 @@ class Pilot:
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 
-def restart_module(root, plan, rt, doc, previous, restart):
-    """The bench installs directly, so the owner is its saved READY receipt and approval."""
-    from tools.module_release import contract, supervised_gate
-    from tools.platform_restart import controller, docker, install
-    name, container, cid = plan["module"], plan["container"], doc["Id"]
-    approval = load(root/(name+".approval"))
-    receipt = load(root/(name+".receipt"))
-    stamp = approval["stamp"]
-    require(approval["profile"] == contract.digest(plan) and receipt["planSha256"] == stamp
-            and receipt["status"] == "READY" and receipt["cid"] == cid
-            and receipt["imageId"] == plan["ci"]["imageId"] and plan["resilience"]["restart"],
-            "Ricevuta di installazione diversa")
+def installed_module(folder, name, doc):
+    from scripts.a5.services import A2
+    from tools.site_profile import window
+    batch = load(folder/"d213.json")
+    plan = batch["modules"][name]
+    proof = window.install_receipt(batch, A2/"state", name)
+    require(proof and plan == load(folder/(name+".json")) and plan["module"] == name
+            and doc["Id"] == proof["cid"] and doc["Image"] == proof["imageId"] == plan["ci"]["imageId"]
+            and doc["Config"]["Labels"]["ouf.install.plan"] == proof["planSha256"], "Servizio estraneo")
+    return batch
 
-    def verify(current):
-        require(current["Id"] == cid and current["State"]["Running"] and current["Image"] == receipt["imageId"]
-                and current["Config"]["Labels"]["ouf.install.plan"] == stamp, "Servizio estraneo")
 
-    verify(doc)
-    binary = "/usr/bin/docker"
-    cfg = dict(receipts=str(root), levels=[], dockerSocket=plan["dockerSocket"],
-               docker=dict(path=binary, sha256=install.filehash(binary)))
-    ctl = controller.Controller(cfg, approval["profile"], docker.Docker(cfg))
-    ctl.gates = {container: dict(entrypoint=supervised_gate.ENTRY, command=plan["gate"]["command"],
-                                 imageId=receipt["imageId"])}
-    step = dict(containerName=container, observation=dict(cid=cid, startedAt=previous),
-                release=dict(planSha256=stamp))
-    fresh = doc["State"]["StartedAt"] == previous
-    if fresh:
-        path, binding = ctl.gate_intent(step)
-        save_private(path, dict(binding, phase="starting", previousStartedAt=previous))
-        restart()
-    else:
-        step["observation"]["startedAt"] = doc["State"]["StartedAt"]
-    current = rt.inspect(container)
-    verify(current)
-    require(current["State"]["StartedAt"] != previous, "Riavvio")
-    for bind in plan["install"]["binds"]:
-        if "sha256" in bind:
-            rt.verify_mounted_bind(current, bind)
-    # On a lost reply open_gate rechecks the start witness or recognises an admitted application.
-    since, _ = ctl.open_gate(step, {}, "start" if fresh else "skip", time.monotonic()+60, {})
-    require(current["State"]["StartedAt"] == since, "Riavvio")
-    return since
+def resume_module(batch, name, rt, before):
+    from scripts.a5.services import A2
+    from tools.site_profile import recovery
+    recovery.resume_modules(batch, A2/"state", roles={name})
+    current = rt.inspect(batch["modules"][name]["container"])
+    require(current["Id"] == before[0] and current["State"]["Running"]
+            and current["State"]["StartedAt"] != before[1], "Riavvio")
+    return current["State"]["StartedAt"]
 
 
 def restart_service(pilot, root, lab, name, containers):
     require(name in ("onboarding","mcp"), "Servizio inatteso")
-    installed = root/("live" if name == "mcp" else "created")
-    plan = load(installed/(name+".json"))
+    folder = root/("live" if name == "mcp" else "created")
+    plan = load(folder/(name+".json"))
     rt = lab.instance.Docker(plan)
     doc = rt.inspect(plan["container"])
+    batch = installed_module(folder,name,doc)
     cid = doc["Id"]
-    require(cid in containers and doc["State"]["Running"] and doc["Image"] == plan["ci"]["imageId"]
-            and doc["Config"]["Labels"]["ouf.install.plan"] == load(root/(name+".approval"))["stamp"],
-            "Servizio estraneo")
     if not hasattr(pilot,"restarts"):
         pilot.restarts = {}
-    before = pilot.restarts.setdefault(name,[cid,doc["State"]["StartedAt"]])
+    if name not in pilot.restarts:
+        require(cid in containers and doc["State"]["Running"], "Servizio fermo prima della prova")
+        pilot.restarts[name] = [cid,doc["State"]["StartedAt"]]
+        pilot.remember()
+    before = pilot.restarts[name]
     require(before[0] == cid, "Container cambiato durante la ripresa")
-    pilot.remember()
-    require(plan["module"] == name, "Modulo inatteso")
-    since = restart_module(root, plan, rt, doc, before[1],
-                           lambda: lab.docker("restart", "--time", "15", cid, timeout=30))
-    pilot.retry(lambda: lab.health(installed, name))
+    if doc["State"]["Running"] and before[1] == doc["State"]["StartedAt"]:
+        lab.docker("stop", "--time", "15", cid, timeout=30)
+    since = resume_module(batch,name,rt,before)
+    pilot.retry(lambda: lab.health(folder, name))
     current = rt.inspect(plan["container"])
     require(current["Id"] == cid and current["State"]["StartedAt"] == since, "Riavvio")
 
@@ -1904,6 +1882,12 @@ def extended(root, site, lab):
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
 
 
+def application_receipt(batch, practice, lot):
+    from tools.module_release.contract import digest
+    return dict(distinta=digest(batch), practiceRef=practice, publicationRef=lot[1],
+                lotId=lot[2], sequenceNo=lot[3], visibleHash=lot[4])
+
+
 def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
@@ -1929,8 +1913,9 @@ def run(root, site, refresh, phase, *, lab=None):
         first = exercise_public(site,phase,pilot,initial=True)
     if lab and pilot.exercise_references:
         lab.installed_pair(root,site,pilot)
+    proof = application_receipt(pilot.batch, pilot.practice[1], first)
     if not first_features.enabled("csvVersion"):
-        return first
+        return first, proof
     sample = pilot.sample.successor()
     update = Pilot(root, site, refresh, sample=sample, deadline=pilot.end)
     update.predecessor = pilot
@@ -1975,7 +1960,7 @@ def run(root, site, refresh, phase, *, lab=None):
             checked.add("ripubblicazione")
         lab.save(root/"funzioni.json",dict(binding=ontopia.hash_json(pilot.batch),checks=sorted(checked)))
     # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
-    return first
+    return first, proof
 
 
 def exercise_public(site, phase, pilot, *, initial=False):

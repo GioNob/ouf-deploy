@@ -579,8 +579,14 @@ class SystemUnits(unittest.TestCase):
             return 2
         output = io.StringIO()
         cfg = dict(sources=dict(onboarding="a", mcp="b", gateway="c"))
-        with patch.object(lab.d213, "main", fail), contextlib.redirect_stdout(output), self.assertRaises(ValueError):
-            lab.generate(Path("."), cfg, "draft")
+        with patch.object(lab.d213, "main", fail), contextlib.redirect_stdout(output), self.assertRaises(lab.machine.Stop):
+            import prova_a2 as bench
+            host = bench.Host.__new__(bench.Host)
+            host.work = host.draft = Path(".")
+            host.created, host.live = Path("created"), Path("live")
+            host.cfg = dict(cfg, site="site",policy="policy",a2Base="base")
+            host.state = {"done":{}}
+            host.compile(host.draft)
         self.assertNotIn("privato", output.getvalue())
 
     def test_tls_pending_preserves_explicit_stop_only(self):
@@ -926,9 +932,14 @@ class Rehearsal(unittest.TestCase):
         for name in ("permessi", "rinnova"):
             minutes = int(workflow.split("name: "+name)[1].split("timeout-minutes:")[1].split()[0])
             self.assertGreaterEqual(minutes*60, 2700)
-        main = Path(lab.__file__).read_text().split('elif args.step == "permessi":')[1]
-        self.assertLess(main.index('install(root,out,name)'), main.index('refresh(out)'))
-        self.assertLess(main.index('refresh(out)'), main.index('permissions(root,site,out,prepare_after'))
+        import prova_a2 as bench
+        host = bench.Host.__new__(bench.Host)
+        host.state = dict(done={"moduli":"m8","catalogo":"catalog"},pending="apertura")
+        phases = []
+        host.reconcile = lambda step,expected: phases.append((step,expected)) or expected
+        host.stage = lambda step: phases.append(step)
+        host.resume_opening()
+        self.assertEqual(phases,[("moduli","m8"),"apertura"])
 
     def test_missing_approved_producer_stops_before_refresh(self):
         lab.save(self.root/"d213.json", dict(access=dict(files={
@@ -1137,7 +1148,8 @@ class Rehearsal(unittest.TestCase):
         steps = [source.index("name: "+name+"\n") for name in lab.STEPS]
         self.assertEqual(steps, sorted(steps))
         self.assertEqual(lab.STEPS[-6:], ["rinnova", "controlla", "percorso", "sentinelle", "estensioni", "spegni"])
-        simulation = source.index("operations simulate")
+        self.assertNotIn("operations simulate",source)
+        simulation = source.index('bash "$STEP" finestra')
         self.assertLess(steps[-2], simulation)
         self.assertLess(simulation, steps[-1])
 
@@ -1371,16 +1383,93 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), b"a")
 
     def test_resume_same_approval(self):
-        runner = Mock()
-        runner.plan.return_value = dict(status="PLANNED", planSha256="a"*64)
-        runner.apply.side_effect = [dict(status="RETRY"), dict(status="READY")]
-        with self.assertRaises(TimeoutError):
-            lab.apply(self.root, "pg", runner, {}, "READY")
-        lab.apply(self.root, "pg", runner, {}, "READY")
-        runner.plan.assert_called_once()
-        self.assertEqual(runner.apply.call_args_list[0], runner.apply.call_args_list[1])
-        with self.assertRaises(ValueError):
-            lab.apply(self.root, "pg", runner, {"changed": True}, "READY")
+        from scripts.a5 import local_a2, services
+        import prova_a2 as bench
+        host = bench.Host.__new__(bench.Host)
+        host.plan, host.work = "a"*64, self.root
+        host.state = {"pending":"moduli"}
+        host.inputs = {"routes":None}
+        host.local = True
+        self.enterContext(patch.object(services,"A2",self.root))
+        directory = self.root/"state"/local_a2.number(host.plan,"semantic")
+        directory.mkdir(parents=True)
+        record = dict(module="semantic")
+        pin = lab.contract.digest(record)
+        path = directory/"plan"
+        lab.save(path,dict(plan=record,planSha256=pin,status="PLANNED"))
+        vote = self.root/"rilascio-semantic.sha256"
+        calls = []
+        def dispatch(owner,batch,flow):
+            calls.append(flow)
+            if not vote.exists():
+                print("Custode laboratorio, esaminare",path.as_posix(),"e depositare",pin,"in",vote.as_posix())
+            raise TimeoutError
+        flow = dict(next=dict(step="semantic",workflow="module-install.yml"))
+        with patch.object(local_a2,"advance",side_effect=dispatch), patch.object(services,"private",lab.load), \
+                patch.object(bench,"cut") as cut, patch.object(bench.custode,"request",
+                return_value=("rilascio-semantic",path,pin)) as request, \
+                patch.object(lab.machine.seed,"sync_directory"):
+            request.side_effect = [("rilascio-semantic",path,pin),None,None]
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    host.next_job({}, flow=flow)
+            self.assertEqual(calls, [flow]*3)
+            self.assertEqual(vote.read_text().strip(),pin)
+            cut.assert_not_called()
+            with self.assertRaises(ValueError):
+                bench.custode.approve(host,("rilascio-semantic",path,"b"*64))
+
+    def test_profiles_use_a5_compile_and_window(self):
+        import prova_a2 as bench
+        from scripts.a5 import services
+        host = bench.Host.__new__(bench.Host)
+        host.work = self.root
+        host.plan = "a"*64
+        host.draft, host.created, host.live = (self.root/k for k in ("draft","created","live"))
+        host.cfg = dict(policy="policy",site="site",a2Base="base",semanticService="lab_semantic",
+                        sources=dict(onboarding="o",mcp="m",gateway="g"))
+        draft = dict(ontopia={"frame":"bound"})
+        host.draft.mkdir()
+        lab.save(host.draft/"d213.json",draft)
+        host.state = dict(done=dict(distinta=lab.contract.digest(draft)))
+        with patch.object(lab.d213,"main",return_value=75) as main:
+            for folder in (host.created,host.live):
+                with self.assertRaises(TimeoutError):
+                    host.compile(folder)
+                args = main.call_args.args[0]
+                self.assertEqual(args[args.index("--database-state")+1],str(services.A2/"state"))
+                self.assertEqual(args[args.index("--a2-base")+1],"base" if folder==host.created else str(host.created/"a2.json"))
+                self.assertEqual(main.call_args.kwargs["baseline_frame"],draft["ontopia"])
+                self.assertTrue(main.call_args.kwargs["bench"])
+
+    def test_resume_rechecks_the_draft_before_using_it(self):
+        import prova_a2 as bench
+        host = bench.Host.__new__(bench.Host)
+        host.draft = self.root/"draft"
+        host.state = {"done":{"distinta":lab.contract.digest({"id":"original"})}}
+        with patch.object(host,"compile",return_value={"id":"changed"}) as compile:
+            with self.assertRaises(ValueError):
+                host.verify_draft()
+            compile.assert_called_once_with(host.draft)
+
+    def test_human_bootstrap_waits_for_review_and_checks_closure(self):
+        import prova_a2 as bench
+        host = bench.Host.__new__(bench.Host)
+        host.work, host.step, host.created = self.root,"permessi", self.root/"created"
+        def synthetic(owner, initial):
+            if not (host.work/"pubblica.review.json").exists():
+                lab.save(host.work/"pubblica.review.json", {"installation":"one"})
+                raise TimeoutError
+            (host.work/"human-bootstrap.sha256").write_text("f"*64)
+        with patch.object(bench.custode,"calculate",return_value="f"*64) as pin, \
+                patch.object(bench.custode.machine,"checked_file",return_value=True), \
+                patch.object(bench.custode,"humans",side_effect=synthetic) as vote, \
+                patch.object(lab.services.Host,"authorization") as verify:
+            host.authorization(False)
+            host.authorization(False)
+            pin.assert_called_with(host, "human-bootstrap",host.created/"authorization.json")
+            self.assertEqual(vote.call_count,2)
+            self.assertEqual(verify.call_count,2)
 
     def test_foreign_container_never_stopped(self):
         with patch.object(lab, "docker", return_value="") as docker:
@@ -1434,7 +1523,8 @@ class Rehearsal(unittest.TestCase):
         matrix.parent.mkdir(parents=True)
         shutil.copyfile(source/(data["exchangeSha256"]+".json"),matrix)
         lab.save(source/"policy.json",{})
-        self.enterContext(patch.object(lab.bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
+        from tools.module_release import bootstrap
+        self.enterContext(patch.object(bootstrap, "MCP_INVENTORIES", {42: SQL_INVENTORY}))
         commits = iter([cfg["modules"][k]["ci"]["sourceCommit"] for k in lab.MODULES]+
                        [data["gateway"]["ci"]["sourceCommit"]])
         self.enterContext(patch.object(lab,"run",side_effect=lambda *a,**kw: next(commits) if "rev-parse" in a else ""))
@@ -1570,22 +1660,195 @@ class Rehearsal(unittest.TestCase):
         renewal = generated["access"]["storage"]["renewal"]
         self.assertGreater(renewal["caThresholdDays"], renewal["leafDays"])
 
-    def test_gateway_additions_are_named_without_values(self):
+    def test_kill_caller_after_durable_pending(self):
+        import shutil
         import sys
-        tools = lab.REPO/"tools"
-        with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]):
-            from gateway_operation import window_matches, field_differences
-        rows = [dict(kind="routes", id="one", body=dict(uri="/a", plugins={"limit-count":{"count":1}})),
-                dict(kind="plugin_configs", id="two", body=dict(plugins={"cors":{}}))]
-        live = {"one":dict(uri="/a", priority=0, status=1, plugins={"limit-count":{"count":1}}),
-                "two":dict(plugins={"cors":{"secret":"PRIVATE"}})}
-        lines = lab.strict_differences(rows, lambda row: live[row["id"]], window_matches, field_differences)
-        self.assertEqual(lines, ["plugin_configs/two campi=plugins.cors"])
+        from scripts.a5 import local_a2
+        lib = self.root/"lib"
+        lib.mkdir()
+        for module in ("store","mandate"):
+            shutil.copyfile(lab.REPO/"tools/privileged_executor"/(module+".py"),lib/(module+".py"))
+        run = local_a2.number("a"*64,"apertura")
+        folder = self.root/"state"/run
+        folder.mkdir(parents=True)
+        plan = dict(stage="APERTO")
+        for name,value in (("gateway.plan",plan),("gateway.snapshot",plan),("approvals",["apply"])):
+            lab.save(folder/name,value)
+        (self.root/"rilascio-apertura.sha256").write_text(lab.contract.digest(plan))
+        program = """
+import os,sys
+from pathlib import Path
+from types import SimpleNamespace
+root,repo = map(Path,sys.argv[1:])
+sys.path[:0] = [str(root/"lib"),str(repo),str(repo/"tests/integration"),str(repo/"tools"),str(repo/"tools/privileged_executor")]
+import prova_a2 as bench
+import store
+if os.name != "posix":
+    store.sync_dir = lambda path: None
+elif os.geteuid() != 0:
+    os.fchown = lambda *args: None
+bench.services.A2 = root
+host = SimpleNamespace(work=root,plan="a"*64)
+run = bench.local_a2.number(host.plan,"apertura")
+head = root/"state/gateway-head"
+with bench.observe(host,"apertura"):
+    if not head.exists():
+        store.save(head,dict(phase="apply",status="PENDING",run=run),replace=True)
+        raise AssertionError("caller survived")
+    assert bench.load(head) == dict(phase="apply",status="PENDING",run=run)
+    store.save(head,dict(status="APPLIED",run=run),replace=True)
+    bench.verify_cut(host,"apertura")
+"""
+        for expected in (76,0):
+            result = subprocess.run([sys.executable,"-I","-B","-c",program,self.root,lab.REPO],
+                                    timeout=30,capture_output=True)
+            self.assertEqual(result.returncode,expected,result.stderr.decode())
+            self.assertEqual(lab.load(folder/"approvals"),["apply"])
+
+    def test_catalogue_does_not_recalculate_reference(self):
+        draft = self.root/"draft"
+        draft.mkdir()
+        (draft/"semantic.properties").write_bytes(b"synthetic")
+        lab.save(draft/"d213.json",dict(ontopia=dict(phase="BASE",frame="a"*64,
+            propertiesSha256=lab.d213.sha(b"synthetic"))))
+        with patch.object(lab.ontopia,"calculate",side_effect=AssertionError):
+            lab.catalog_binding(self.root)
+            (draft/"semantic.properties").write_bytes(b"different")
+            with self.assertRaises(ValueError):
+                lab.catalog_binding(self.root)
+
+    def test_memory_uses_site_limits_when_possible(self):
+        from tools.site_profile import minima, recovery
+        modules = lab.first_site.publisher_template()[0]
+        for live in (False,True):
+            available = minima.minimum_mib(caddy=False,live=live)
+            self.assertEqual(lab.memory_profile(modules,available,live), (modules,recovery.DEFAULTS))
+            selected, limits = lab.memory_profile(modules,available-1,live)
+            self.assertEqual(selected,modules)
+            self.assertEqual(limits["reserveMiB"],minima.BENCH_RESERVE)
+        selected, limits = lab.memory_profile(modules,15000,True)
+        self.assertEqual(selected["ingestion"]["memoryMiB"],minima.BENCH["ingestion"])
+        self.assertEqual(limits["iam"],minima.BENCH["iam"])
+
+    def test_audit_uses_same_memory_contract_as_generation(self):
+        from tools.site_profile import minima
+        size = minima.BENCH["iam"] << 20
+        host = minima.protections.host("iam",size)
+        src = Mock(bench=True,batch=dict(recovery=dict(services=dict(iam=dict(memoryBytes=size))),
+                                      readers={},modules={},instance={}))
+        src.service.return_value = json.dumps([host,"image",[],True])
+        with patch.object(minima,"inventory"), patch.object(minima,"applications"):
+            self.assertEqual(minima.installed(src),1)
+            src.bench = False
+            with self.assertRaises(ValueError):
+                minima.installed(src)
+
+    def test_synthetic_session_only_confirms_the_human_card(self):
+        from prova_iam import Lab
+        session = Lab.__new__(Lab)
+        session.admin = session.send = Mock()
+        for op in ("CLOSE_BOOTSTRAP_SESSION","REMOVE_TEMPORARY_SCOPE","REGISTER","CREATE_DRAFT","HUMAN_PUBLISH"):
+            with self.assertRaises(ValueError):
+                session.execute(dict(action=op),{})
+        session.send.assert_not_called()
+
+    def test_stops_only_receipted_processes_and_requires_new_start(self):
+        import prova_a2 as bench
+        from scripts.a5 import local_a2, services
+        state = self.root/"state"
+        state.mkdir()
+        host = Mock(work=self.root,plan="a"*64,created=self.root,live=self.root)
+        host.state = {"done":{"gateway":"b"*64}}
+        lab.save(self.root/"d213.json",{})
+        self.enterContext(patch.object(services,"A2",self.root))
+        exit_ = self.enterContext(patch.object(os,"_exit",side_effect=SystemExit))
+        proof = self.enterContext(patch.object(bench.window,"install_receipt"))
+        native = self.enterContext(patch.object(bench.window,"native_ready"))
+        for name in ("gateway","onboarding","semantic","udp","mcp"):
+            role = "banche" if name=="gateway" else name
+            run = local_a2.number(host.plan,role)
+            folder = state/run
+            folder.mkdir()
+            plan = dict(module=role,gateway=dict(generation=dict(cid="b"*64)))
+            pin = lab.contract.digest(plan)
+            ready = dict(status="READY",cid="b"*64,planSha256=pin)
+            lab.save(folder/"plan",plan if role=="banche" else dict(plan=plan))
+            lab.save(folder/"approvals",[])
+            lab.save(folder/"apply.result",ready)
+            (host.work/("rilascio-"+role+".sha256")).write_text(pin)
+            native.return_value = ready
+            proof.return_value = None if role=="udp" else ready
+            host.docker.reset_mock()
+            host.docker.return_value = "true old"
+            with self.assertRaises(SystemExit):
+                bench.cut(host,name)
+            self.assertEqual(host.docker.call_args.args,("stop","--time","40","b"*64))
+            if role!="banche":
+                lab.save(state/("module-"+role+".installed"),dict(run=run))
+                proof.return_value = ready
+            with self.assertRaises(ValueError):
+                bench.verify_cut(host,name)
+            host.docker.return_value = "true new"
+            bench.verify_cut(host,name)
+        self.assertEqual(exit_.call_count,5)
+        self.assertEqual([c.args for c in host.health.call_args_list],[(0,),(2,)])
+        native.assert_called_once()
+
+    def test_exact_dispatch_interruptions(self):
+        import prova_a2 as bench
+        from scripts.a5 import local_a2, services
+        state = self.root/"state"
+        host = Mock(plan="a"*64)
+        run = local_a2.number(host.plan,"apertura")
+        with patch.object(services,"A2",self.root), patch.object(bench,"cut") as cut:
+            def observe(event,path,value):
+                frame = Mock(f_locals=dict(path=path,value=value))
+                frame.f_code.co_name = "save"
+                frame.f_code.co_filename = str(self.root/"lib/store.py")
+                bench.interrupt(host,event,frame)
+            pending = dict(phase="apply",run=run,status="PENDING")
+            observe("call",state/"gateway-head",pending)
+            observe("return",state/"gateway-head",dict(pending,run="1"))
+            observe("return",state/"gateway-head",dict(pending,status="APPLIED"))
+            observe("return",state/"module-udp.installed",{})
+            cut.assert_not_called()
+            observe("return",state/"gateway-head",pending)
+            cut.assert_called_once_with(host,"apertura")
+            observe("call",state/"module-udp.installed",dict(run=local_a2.number(host.plan,"udp")))
+            cut.assert_called_with(host,"udp")
+
+    def test_pending_requires_original_plan_and_single_approval(self):
+        import prova_a2 as bench
+        from scripts.a5 import local_a2, services
+        host = Mock(plan="a"*64,work=self.root)
+        run = local_a2.number(host.plan,"apertura")
+        state = self.root/"state"
+        folder = state/run
+        folder.mkdir(parents=True)
+        plan = dict(stage="APERTO")
+        pin = lab.contract.digest(plan)
+        lab.save(folder/"gateway.plan",plan)
+        lab.save(folder/"gateway.snapshot",plan)
+        lab.save(folder/"approvals",["apply"])
+        lab.save(state/"gateway-head",dict(phase="apply",run=run,status="PENDING"))
+        (self.root/"rilascio-apertura.sha256").write_text(pin)
+        with patch.object(services,"A2",self.root), patch.object(os,"_exit",side_effect=SystemExit) as exit_:
+            with self.assertRaises(SystemExit):
+                bench.cut(host,"apertura")
+            exit_.assert_called_once_with(76)
+            (folder/"approvals").write_text("[]")
+            with self.assertRaises(ValueError):
+                bench.verify_cut(host,"apertura")
+            (folder/"approvals").write_text('["apply"]')
+            (folder/"gateway.plan").write_text("{}")
+            with self.assertRaises(ValueError):
+                bench.verify_cut(host,"apertura")
 
     def check_publication(self, root, site, cfg, out):
         import sys
         from tools.site_profile import keycloak
-        endpoint = lab.Laboratory(root, site, cfg, "ouf.lab=abc")
+        with patch.object(lab.services,"run",return_value="a"*40):
+            endpoint = lab.Laboratory(root, site, cfg, "ouf.lab=abc")
         self.assertEqual(endpoint.h.c["iamKind"], "keycloak-ouf")
         endpoint.h.created.mkdir()
         peer = dict(postgresCid="pg")
@@ -1596,56 +1859,28 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(endpoint.iam(None), "iam")
             verify.assert_called_once_with(site, peer)
 
-        lab.save(root/"gateway.cid", "gateway")
-        active = {}
-        admin = Mock()
-        admin.get.side_effect = lambda row: active.get(row["id"])
-        def write(row, body):
-            active[row["id"]] = body
-            return body
-        def rewritten(row, body):
-            write(row, body)
-            return body | dict(uri="/rewritten")
-        admin.list_routes.return_value = active
+        # Check the contract on the generated bundle, without a second publisher.
         tools = lab.REPO/"tools"
-        with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]), \
-                patch("gateway_admin.connect", side_effect=lambda profile:contextlib.nullcontext((admin, dict(cid="gateway")))), \
-                patch("gateway_operation.publish_ingress") as relay:
-            # A field changed only in the write answer stops the real installer, so it stops the rehearsal.
-            admin.write.side_effect = rewritten
-            with self.assertRaisesRegex(ValueError, "Risorse Gateway diverse"):
-                lab.publish(root, site, out, "AVVIO")
-            relay.assert_not_called()
-            active.clear()
-            admin.write.side_effect = write
-            for stage in ("AVVIO", "APERTO"):
-                lab.publish(root, site, out, stage)
-                public = {row["id"] for row in relay.call_args.args[1]}
-                self.assertEqual(public, {k for k, body in active.items()
-                                          if body["labels"]["ouf-exposure"] == "public" and body["status"]})
-                self.assertEqual("public-open-data" in public, stage == "APERTO")
-                self.assertEqual("public-open-data-object-refusal" in public, stage == "APERTO")
-                self.assertEqual(active["public-open-data"]["status"], int(stage == "APERTO"))
-                # The live catalog is confirmed through these routes, between the two stages.
-                self.assertEqual({active[r]["status"] for r in ("row-model-catalog", "row-model-catalog-changed")}, {1})
-                self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
-                self.assertNotIn("row-model-destinations", public)
-                for role in lab.READERS:
-                    rows = [r for r in active.values() if r.get("upstream", {}).get("nodes", [{}])[0].get("host")
-                            == site["access"]["installationId"]+"-"+role]
-                    self.assertTrue(rows)
-                    for row in rows:
-                        self.assertEqual(row["labels"]["ouf-exposure"], "internal")
-                        self.assertEqual(row["status"], int(stage == "APERTO"))
-
-            def closed(bundle, *_):
-                for row in bundle["resources"]:
-                    if row["id"] == "public-open-data":
-                        row["body"]["status"] = 0
-
-            with patch("gateway_operation.chatbot_routes", side_effect=closed), self.assertRaisesRegex(
-                    ValueError, "Esposizione open data"):
-                lab.publish(root, site, out, "APERTO")
+        with patch.object(sys, "path", [str(tools/"privileged_executor"), str(tools), *sys.path]):
+            from gateway_operation import chatbot_routes
+        for stage in ("AVVIO","APERTO"):
+            bundle = lab.load(out/"gateway.json")
+            chatbot_routes(bundle, endpoint.h.a2["gateway"]["values"], stage)
+            rows = bundle["resources"]
+            # The live catalog is confirmed through these routes, between the two stages.
+            self.assertEqual({r["body"]["status"] for r in rows if r["id"] in ("row-model-catalog","row-model-catalog-changed")},{1})
+            public = {row["id"] for row in lab.foundation.ingress_rows(site,rows,stage=stage)}
+            self.assertEqual("public-open-data" in public,stage=="APERTO")
+            self.assertEqual("public-open-data-object-refusal" in public,stage=="APERTO")
+            self.assertFalse(any(name.startswith("row-model-csv-version-") for name in public))
+            self.assertNotIn("row-model-destinations",public)
+            for role in lab.READERS:
+                readers = [r["body"] for r in rows if r["body"].get("upstream",{}).get("nodes",[{}])[0].get("host")
+                           == site["access"]["installationId"]+"-"+role]
+                self.assertTrue(readers)
+                for reader in readers:
+                    self.assertEqual(reader["labels"]["ouf-exposure"],"internal")
+                    self.assertEqual(reader["status"],int(stage=="APERTO"))
 
     @unittest.skipIf(lab.os.name == "nt", "Permessi Linux")
     def test_code_readable_by_issuer(self):
@@ -1773,23 +2008,52 @@ class Rehearsal(unittest.TestCase):
             lab.expect(dict(status="HELD",reason="BOOTSTRAP_ACL_CHANGED"), "READY")
 
     def test_disconnect_observer_on_interruption(self):
-        peer = dict(planSha256="a"*64, system="42", postgresCid="b"*64, container="pg",
-                    dockerSocket=lab.SOCKET, journal="/journal")
-        lab.save(self.root/"d213.json",dict(instanceReceipt=peer,receipts=dict(onboarding=dict(database="new_onboarding"))))
-        self.enterContext(patch.object(lab.instance,"approved",return_value=peer))
-        self.enterContext(patch.object(lab.instance,"system_id",return_value="42"))
-        self.enterContext(patch.object(lab,"docker",return_value="192.0.2.1"))
-        self.enterContext(patch.object(lab,"key",return_value=b"synthetic"))
-        self.enterContext(patch.dict(lab.os.environ,{}))
-        sql = self.enterContext(patch.object(lab,"run"))
-        with self.assertRaises(TimeoutError), lab.reader(self.root,self.root,"onboarding"):
-            raise TimeoutError
-        grant, revoke = [call.kwargs["data"] for call in sql.call_args_list]
-        self.assertIn(b"GRANT CONNECT ON DATABASE new_onboarding TO read_onboarding",grant)
-        self.assertIn(b"REVOKE CONNECT ON DATABASE new_onboarding FROM read_onboarding",revoke)
-        self.assertIn(b"NOLOGIN PASSWORD NULL", revoke)
-        self.assertIn(b"VALID UNTIL", grant)
-        self.assertNotIn(b"GRANT ALL",grant)
+        from scripts.a5 import lettura
+        batch = dict(instanceReceipt={}, receipts={})
+        lab.save(self.root/"d213.json", batch)
+        with patch.object(lettura, "service", return_value=contextlib.nullcontext()) as service:
+            with self.assertRaises(TimeoutError), lab.reader(self.root,self.root,"semantic"):
+                raise TimeoutError
+            service.assert_called_once_with(self.root/"new", batch, "semantic", "lab_semantic")
+        self.assertFalse((self.root/"semantic.conf").exists())
+
+    def test_live_capacity_checks_every_role(self):
+        from tools.module_release.pg_capacity import CONNECTIONS
+        clients = {k:["db","role_"+k] for k in CONNECTIONS if not k.startswith("evidence_")}
+        evidence = {k:"evidence_"+k for k in ("udp","ingestion")}
+        peer = dict(databaseRoles=clients, evidenceRoles=evidence)
+        limits = {clients[k][1] if k in clients else k:v for k,v in CONNECTIONS.items()}
+        with patch.object(lab,"lab_query",return_value=json.dumps(limits)) as query:
+            lab.connection_limits(self.root, peer)
+            self.assertIn("rolconnlimit", query.call_args.args[-1])
+            for role in limits:
+                query.return_value = json.dumps(dict(limits, **{role:-1}))
+                with self.assertRaises(ValueError):
+                    lab.connection_limits(self.root, peer)
+
+    def test_read_only_audit_propagates_exit(self):
+        with patch("tools.collaudo.main.run") as run, patch("tools.collaudo.report.display"):
+            for code, error in ((0,None),(2,ValueError),(3,ValueError),(75,TimeoutError)):
+                run.return_value = dict(codice=code)
+                with self.assertRaises(error) if error else contextlib.nullcontext():
+                    lab.collaudo(self.root)
+                run.assert_called_with(self.root,"leggi",bench=True)
+
+    def test_independent_lot_binds_practice_and_live_batch(self):
+        from tools.collaudo.report import Report
+        from prova_percorso import application_receipt
+        src = Mock(batch={"site":"one"})
+        practice = "12345678-1234-1234-1234-123456789abc"
+        lot = ("source","pub","12345678-1234-1234-1234-123456789def",1,"sha256:"+"a"*64,2)
+        receipt = application_receipt(src.batch, practice, lot)
+        src.application.return_value = receipt
+        report = Report("percorso")
+        lab.verify_application(self.root, report, src, receipt)
+        self.assertEqual(report.result()["codice"],0)
+        src.application.assert_called_once_with(practice)
+        src.application.return_value = dict(receipt, sequenceNo=2)
+        lab.verify_application(self.root, report, src, receipt)
+        self.assertEqual(report.result()["codice"],2)
 
     def test_spegnimento(self):
         self.enterContext(patch.object(lab,"docker",side_effect=["a"*64,""]))

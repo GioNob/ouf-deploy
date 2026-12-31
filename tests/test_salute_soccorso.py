@@ -97,7 +97,7 @@ class Operazioni(unittest.TestCase):
     def test_sql_wait(self):
         import subprocess
         src = readers.Installed.__new__(readers.Installed)
-        src.bench = True
+        src.bench, src.bench_health = True, False
         src.site = {"modules": {"udp": {"database": "db", "role": "app"}}}
         src.batch = dict(instanceReceipt=dict(postgresCid="a"*64, system="1", planSha256="b"*64),
                          receipts=dict(udp=dict(status="CREATED", module="udp", postgresCid="a"*64,

@@ -5,6 +5,8 @@ Per preparare una macchina vuota, verificare gli accessi e recuperare un sito se
 31 dicembre 2026 - Task 1315. Kit per versione, 60 test offline superati.
 Il kit verifica runner, livelli delle immagini e copie dei sorgenti A5.
 Resta da verificare su GitHub la raccolta reale e il nuovo esito delle 119 segnalazioni.
+31 dicembre 2026 - [Task 1314, prova generale sulla finestra A5](OUF_PROVA_GENERALE_1314.md).
+La suite offline ha superato 418 prove con quattro salti. Su GitHub restano da verificare i sei rientri, i limiti PostgreSQL, le risposte APISIX, il lotto UDP e le durate delle fasi.
 
 31 dicembre 2026 - [Task 1307, macchina sintetica](OUF_PROVA_MACCHINA_1307.md).
 Ripresa HUMAN, gate, timer, TLS, collector e grant verificati offline.

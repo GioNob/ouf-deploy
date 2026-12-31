@@ -298,6 +298,7 @@ class Audit(unittest.TestCase):
                     src.sql("semantic", sql)
                     return run.call_args.kwargs["input"].decode()
                 self.assertEqual(query(readers.Installed(root, True), readers.ACL), readers.ACL)
+                self.assertIn("reader="+readers.reader_name("semantic",rec),run.call_args.args[0])
                 config.write_text(json.dumps(dict(root=site["root"],
                     batchSha256=readers.d213.sha((root/"live/d213.json").read_bytes()))))
                 src = readers.Installed(root, True)
