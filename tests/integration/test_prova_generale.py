@@ -490,6 +490,9 @@ class ReferenceInstallation(unittest.TestCase):
                       "proposta anteprima_regola conferma_regola consegna riuso_regola attiva seconda_sorgente "
                       "seconda_destinazione ambiguita diniego_dubbio attesa_chiavi saturazione ripresa_graduale "
                       "andata ritorno rottura ricomposizione matrice pagine").split())
+        if lab.first_features.discovery_v2(True):
+            checks |= set(("alternativa_visibile decisione_esterna due_finestre adozione offerta_verificata pagina_attiva "
+                           "generica senza_proprieta lessico recinto_catalogo personale riservata specifica").split())
         with contextlib.redirect_stdout(io.StringIO()) as out:
             lab.qualify(checks|{"dubbio_sospeso"})
             self.assertIn(lab.DOUBT_PENDING,out.getvalue())
