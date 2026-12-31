@@ -3,8 +3,13 @@ from .contract import require
 
 # Keycloak --db-pool-max-size, four Spring publishers, MCP and two READ roles.
 # Apply the same ceiling on the database side, including clients without Hikari.
+POOL = 10
 CONNECTIONS = dict.fromkeys(("iam", "onboarding", "udp", "ingestion", "semantic", "mcp",
-                             "evidence_ingestion", "evidence_udp"), 10)
+                             "evidence_ingestion", "evidence_udp"), POOL)
+# flyway.spring_properties gives Flyway its own URL, so it never borrows from the pool: main, migration
+# and event connections. Hikari fills its pool at once. Without this room a slower start is refused forever.
+MIGRATION = 3
+CONNECTIONS.update(dict.fromkeys(("onboarding", "udp", "ingestion", "semantic"), POOL+MIGRATION))
 FIELDS = {"memoryMiB", "sharedBuffersMiB", "maxConnections"}
 
 
