@@ -1938,3 +1938,8 @@ Resta il confronto fra impronte UDP per il task 1326.
 Limite M8 invariato a 1.000 ms. Intervallo massimo di 512 s per timesyncd attivo, verifica della misura nel collaudo e nella salute.
 Il banco QEMU sintetico riceve l’ora via guestfwd e SNTP. Rimosso il campione SSH.
 332 prove locali superate e una saltata per permessi POSIX. Restano da verificare le perdite consecutive sul server e i riavvii, i tagli e la sospensione sul banco.
+31 dicembre 2026 - Task 1335. [Collegamenti, rinnovo CA e lettura dello stato](OUF_COLLEGAMENTI_RINNOVI_1335.md).
+La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e verifica pagine MCP, ambiguità e diniego.
+Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
+In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
+Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
