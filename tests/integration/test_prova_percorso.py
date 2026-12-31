@@ -12,7 +12,9 @@ class PathTest(unittest.TestCase):
         p = self.pilot()
         ref = str(pilot.uuid4())
         plan = dict(commandKey="k",assetId=str(pilot.uuid4()),unitProfileRef=dict(unitRef="table:0"))
-        message = p.base+pilot.REVIEW+"?view=destinations&selectionRef="+ref
+        # As MCP writes it: the link, then the line on whose turn it is.
+        message = ("Scegli l’elenco nella pagina riservata. "+p.base+pilot.REVIEW+"?view=destinations&selectionRef="+ref
+                   +"\nAdesso: rispondi qui a questa domanda sull’elenco")
         step = dict(reasonCode="DESTINATION_REQUIRED",action="WAIT_FOR_HUMAN",userMessage=message,
                     alternatives=[dict(tool="source.analysis.plan",arguments=plan)])
         context = html.escape(json.dumps(dict(csrfHeader="X-CSRF",csrfToken="private")))

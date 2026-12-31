@@ -660,7 +660,10 @@ class Pilot:
             require(cursor not in seen, "Cursore MCP")
             seen.add(cursor)
             args = dict(cursor=cursor)
-        require({UPLOAD, READ, DECIDE, SEARCH, WAIT} <= self.tools, "Manifesto CSV")
+        missing = sorted({UPLOAD, READ, DECIDE, SEARCH, WAIT} - self.tools)
+        if missing:
+            print("Strumenti assenti", *missing, "su", len(self.tools), flush=True)
+        require(not missing, "Manifesto CSV")
         self.mark("login")
 
     def get(self, path, page=False):
@@ -788,8 +791,8 @@ class Pilot:
         return view
 
     def destination(self, nxt, args):
-        # The URL is offered as the final word of the protected MCP question.
-        url = nxt["userMessage"].split()[-1]
+        # One link in the protected MCP question. The line that says whose turn it is comes after it.
+        url, = [word for word in nxt["userMessage"].split() if "://" in word] or [""]
         prefix = self.base+REVIEW+"?view=destinations&selectionRef="
         require(url.startswith(prefix), "CSV_REF")
         ref = uuid(url[len(prefix):])
