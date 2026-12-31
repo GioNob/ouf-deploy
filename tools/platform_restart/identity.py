@@ -1,6 +1,5 @@
 """Read-only interpretation of the privileged executor's two release journals."""
 from contextlib import ExitStack, contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,10 +9,10 @@ import subprocess
 import time
 
 if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
-    from module_release import history, messages
+    from module_release import history, messages, public_output
     from module_release.frame import provenance_labels, request, snapshot
 else:
-    from ..module_release import history, messages
+    from ..module_release import history, messages, public_output
     from ..module_release.frame import provenance_labels, request, snapshot
 from .profile import HEX, Held, canonical, custody, require, sha, unique, validate_command
 
@@ -273,6 +272,24 @@ def installed_mounts(module, stamp, binds, facts):
     return [dict(fact, dev=dev, ino=ino) for fact, (dev, ino) in zip(facts, record["physical"])]
 
 
+def pending_install(state, journal, module, stamp, cid):
+    """Project the existing READY through the same checks as publication, without writing it."""
+    try:
+        prior = history.classify(state, journal, module, read)
+        candidate = history.unpublished(prior)
+        require(not prior.head and not prior.warnings and candidate and candidate[0] == stamp
+                and candidate[2] == "apply", "INSTALL_POINTER_DRIFT")
+        run = state/candidate[1]
+        tip = dict(run=run.name, phase="apply", planSha256=stamp)
+        receipt = read(journal/stamp/"receipt.json")
+        require(receipt["cid"] == cid and "windowRun" in read(run/"apply.review")["request"]
+                and not os.path.lexists(run/"apply.held"), "INSTALL_POINTER_DRIFT")
+        history.preview(state, prior, module, run/"apply.result", receipt, state/("module-"+module+".installed"), tip)
+        return tip
+    except history.Held as error:
+        raise Held(str(error)) from None
+
+
 def install_gate(identity, state, profile, name, live, docker, context):
     """ModuleInstall publishes .installed after READY. Parking never republishes it."""
     module = identity["module"]
@@ -281,9 +298,14 @@ def install_gate(identity, state, profile, name, live, docker, context):
     require(profile["journal"] == str(journal) and profile["container"] == name
             and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
     ancestors = set()
-    plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context, ancestors=ancestors)
+    pending = docker.cfg.get("unpublished", {}).get(module)
+    if pending:
+        installed = pending_install(state, journal, module, pending, live["Id"])
+        plan, terminal = read(journal/pending/"plan.json"), journal/pending/"receipt.json"
+    else:
+        plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context, ancestors=ancestors)
+        installed = read(state / ("module-" + module + ".installed"))
     stamp = terminal.parent.name
-    installed = read(state / ("module-" + module + ".installed"))
     run = state / installed["run"]
     receipt = read(terminal)
     cid = live["Id"]
@@ -305,42 +327,37 @@ def install_gate(identity, state, profile, name, live, docker, context):
         require(plan["operation"] == history.INSTALL and installed["planSha256"] == stamp,
                 "INSTALL_POINTER_DRIFT")
         require(receipt["imageId"] == live["Image"], "INSTALL_RECEIPT_DRIFT")
-    if not released and module == "mcp" and "generation" in docker.cfg:
+    if pending or docker.cfg.get("beforeAvvio"):
+        request = read(run/"apply.review")["request"]
+        require("windowRun" in request and not released, "MODULE_APPROVAL_DRIFT")
+        parent = state/request["windowRun"]
+        require(not history.return_started(terminal.parent)
+                and not any(os.path.lexists(parent/"guard-retirement"/file) for file in
+                            ("returning.json", "restoring.json", "restored.json")), "MODULE_RETURN_STARTED")
+        policy = read(state.parent/"profile.json")
+        try:
+            with public_output.scope(profile, key_path=policy.get("fingerprintKeyFile")):
+                require(plan["profileSha256"] == public_output.profile_binding(profile, plan)
+                        and receipt["imageId"] == profile["ci"]["imageId"]
+                        and receipt["readyHttp"] in profile["readiness"]["acceptStatus"], "INSTALL_RECEIPT_DRIFT")
+        except history.Held as error:
+            raise Held(str(error)) from None
+    if docker.cfg.get("beforeAvvio"):
+        require(module == "onboarding" and read(parent/"plan")["gateway"]["parent"] is None
+                and not any(os.path.lexists(parent/file) for file in ("gateway.binding", "semantic.run"))
+                and not any(state.glob("*/gateway.apply.result")), "GATEWAY_AVVIO_REQUIRED")
+    if not released and module == "mcp" and "generation" in docker.cfg and (
+            not pending or os.path.lexists(run/"apply.result") or os.path.lexists(run/"maintenance.proof")):
         require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
                 frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
     # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
     found, label, mounts, networks = docker.install_frame(cid)
     require(found == cid and label == installed["planSha256"], "INSTALL_OWNER_CHANGED")
-    binds = profile["install"].get("binds", [])
-    require(len(mounts) == len(binds) and
-            {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
-            == {(b["source"], b["target"], b["mode"] == "rw") for b in binds}, "INSTALL_MOUNT_DRIFT")
-    facts = plan["preconditions"]["bindCustody"]
-    require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
-    local = installed_mounts(module, installed["planSha256"], binds, facts) if "generation" in docker.cfg else facts
-    for bind, fact in zip(binds, local):
-        path = Path(bind["source"])
-        info = path.lstat()
-        require(path.resolve() == path and (info.st_dev, info.st_ino) == (fact["dev"], fact["ino"]),
-                "INSTALL_MOUNT_DRIFT")
-        if local is not facts:
-            require((info.st_uid, info.st_gid, info.st_mode) == (fact["uid"], fact["gid"], fact["mode"]),
-                    "INSTALL_MOUNT_DRIFT")
-            if "sha256" in bind:
-                with path.open("rb") as stream:
-                    require(hashlib.file_digest(stream, "sha256").hexdigest() == bind["sha256"], "INSTALL_MOUNT_DRIFT")
-    require(networks.keys() == profile["networks"].keys() == plan["preconditions"]["networks"].keys(),
-            "INSTALL_NETWORK_DRIFT")
-    for key, endpoint in networks.items():
-        wanted = profile["networks"][key]
-        aliases = set(wanted["aliases"])
-        observed = set(endpoint.get("Aliases") or [])
-        observed.difference_update(ancestors - aliases)
-        require((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == wanted["ipv4"]
-                and endpoint.get("IPAddress", "") in ("", wanted["ipv4"])
-                and observed in (aliases, aliases | {cid[:12]})
-                and endpoint.get("NetworkID") in ("", plan["preconditions"]["networks"][key]["NetworkID"]),
-                "INSTALL_NETWORK_DRIFT")
+    try:
+        history.install_materials(profile, plan, installed["planSha256"], cid, mounts, networks,
+                                  ancestors=ancestors, physical=installed_mounts if "generation" in docker.cfg else None)
+    except history.Held as error:
+        raise Held(str(error)) from None
     context.update(planSha256=stamp, terminal="receipt.json")
     return live["Config"]["Entrypoint"], profile["gate"]["command"]
 
@@ -594,7 +611,11 @@ def resolve_locked(gate, name, row, docker, context, resume=None):
     state = root / "state"
     try:
         custody(state, stat.S_ISDIR)
-        if "recovery" in docker.cfg:
+        if docker.cfg.get("beforeAvvio"):
+            require(identity["source"] == "module-install" and identity["module"] == "onboarding"
+                    and docker.cfg["generation"]["roles"] == {"onboarding":name}
+                    and not os.path.lexists(state/"gateway-head"), "GATEWAY_AVVIO_REQUIRED")
+        elif "recovery" in docker.cfg:
             gateway = read_head(state / "gateway-head")
             if not gateway or gateway.get("status") != "APPLIED":
                 raise OpenTransaction("gateway-status")

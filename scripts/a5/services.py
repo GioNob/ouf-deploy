@@ -1037,12 +1037,11 @@ class Host:
             try:
                 d213.database_result(A2/"state", draft)
             except TimeoutError:
-                if self.c["iamKind"] == "keycloak-ouf":
-                    from tools.module_release import instance
-                    db = draft["databases"]["mcp"]
-                    if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
-                        peer = instance.approved(db)
-                        service.postgres(peer["postgresCid"])
+                from tools.module_release import instance
+                db = draft["databases"]["mcp"]
+                if (Path(db["journal"])/("instance-"+db["instanceSha256"])/"receipt.json").exists():
+                    peer = instance.approved(db)
+                    service.postgres(peer["postgresCid"])
                 self.next_job(draft)
             batch = self.compile(self.created)
             require(batch["status"] == "CREATED" and all(r["status"] == "CREATED" for r in batch["receipts"].values()),
@@ -1059,8 +1058,8 @@ class Host:
             return contract.digest(batch)
         if step == "moduli":
             roles = set(profile.GATED)-{"mcp"}
-            installed = {role for role in roles if (A2/"state"/("module-"+role+".installed")).exists()}
-            if expected or installed and (A2/"state/gateway-head").exists():
+            installed = window.resume_roles(self.created, A2/"state", roles)
+            if expected or installed:
                 batch = self.compile(self.created)
                 require(contract.digest(batch) == done["banche"], "Distinta delle banche cambiata")
                 try:
@@ -1093,7 +1092,7 @@ class Host:
         if step == "apertura":
             batch = load(self.live/"d213.json")
             # MCP dipende dai lettori e dal profilo installato nella fase catalogo.
-            if expected or (A2/"state/module-mcp.installed").exists():
+            if expected or window.resume_roles(self.live, A2/"state", {"mcp"}):
                 recovery.resume_modules(batch, A2/"state", roles={"mcp"})
             self.local_steps(batch, opening=True)
             endpoints.ready(lambda: service.m8(done["moduli"], operational=True))

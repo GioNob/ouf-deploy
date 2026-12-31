@@ -1890,3 +1890,10 @@ alle attese oltre soglia, alla saturazione e alle riprese distinte. Allineati gl
 Verifica locale con 232 test Python superati, 2 saltati e 15 test della pagina superati. Test Java aggiuntivo compilato.
 Restano la copia della domanda in MCP, la scelta sul singolo dubbio e la verifica su macchina con distinta aggiornata.
 Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.
+
+## 31 dicembre 2026 · Task 1306, riavvio dei moduli
+
+[Prove di ripresa D-213](OUF_RIPRESA_MODULI_1306.md) su giornali locali con Engine simulato.
+Il controllore riconosce Onboarding prima di AVVIO e le installazioni READY in attesa di pubblicazione.
+A2 verifica la partenza attestata e la disponibilità. Corretti anche l’ordine del timer MCP e il ripristino
+di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.

@@ -203,6 +203,50 @@ def preview(state, h, module, target, result, pointer=None, tip=None):
         require(future.states[result["planSha256"]] == RETURN, "MODULE_RETURN_DRIFT")
 
 
+def return_started(root):
+    return any(exists(root/name) for name in (
+        "return-intent.json", "return-receipt.json", "rollback-intent.json", "restore-start.json",
+        "park-intent.json", "parked.json", "failure.json", "install-return.json"))
+
+
+def install_materials(profile, plan, stamp, cid, mounts, networks, *, ancestors=frozenset(),
+                      physical=None, running=False):
+    """Persistent part of the install gate, also checked by A2 after an admitted start."""
+    binds = profile["install"].get("binds", [])
+    require(len(mounts) == len(binds) and
+            {(m["Source"], m["Destination"], m["RW"]) for m in mounts if m["Type"] == "bind"}
+            == {(b["source"], b["target"], b["mode"] == "rw") for b in binds}, "INSTALL_MOUNT_DRIFT")
+    facts = plan["preconditions"]["bindCustody"]
+    require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
+    local = physical(profile["module"], stamp, binds, facts) if physical else facts
+    for bind, fact in zip(binds, local):
+        path = Path(bind["source"])
+        info = path.lstat()
+        require(path.resolve() == path and (info.st_dev, info.st_ino) == (fact["dev"], fact["ino"]),
+                "INSTALL_MOUNT_DRIFT")
+        if physical or running:
+            require((info.st_uid, info.st_gid, info.st_mode) == (fact["uid"], fact["gid"], fact["mode"]),
+                    "INSTALL_MOUNT_DRIFT")
+            if "sha256" in bind:
+                with path.open("rb") as stream:
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == bind["sha256"], "INSTALL_MOUNT_DRIFT")
+    require(networks.keys() == profile["networks"].keys() == plan["preconditions"]["networks"].keys(),
+            "INSTALL_NETWORK_DRIFT")
+    for key, endpoint in networks.items():
+        wanted = profile["networks"][key]
+        network_id = plan["preconditions"]["networks"][key]["NetworkID"]
+        allowed_ids = (network_id,) if running else ("", network_id)
+        addresses = (wanted["ipv4"],) if running else ("", wanted["ipv4"])
+        aliases = set(wanted["aliases"])
+        observed = set(endpoint.get("Aliases") or [])
+        observed.difference_update(ancestors - aliases)
+        require((endpoint.get("IPAMConfig") or {}).get("IPv4Address") == wanted["ipv4"]
+                and endpoint.get("IPAddress", "") in addresses
+                and observed in (aliases, aliases | {cid[:12]})
+                and endpoint.get("NetworkID") in allowed_ids,
+                "INSTALL_NETWORK_DRIFT")
+
+
 def check_return(plan, path, read):
     source = path.parent.name
     receipt = read(path)

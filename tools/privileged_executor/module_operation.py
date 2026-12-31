@@ -96,16 +96,22 @@ def verify_successor(profile, rt, root, plan, run, phase, receipt, reviewed):
 
 
 def verify_install(profile, rt, root, plan, run, receipt):
-    from module_release import install_operation as install
-    doc = rt.inspect(profile["container"])
-    cid = receipt["cid"]
+    from module_release import generation, install_operation as install
     need(set(receipt) - operation.event_fields(receipt).keys() == {"operation", "status", "cid", "imageId", "frameSha256", "planSha256", "readyHttp"}
-         and doc["Id"] == cid and doc["State"]["Running"] and doc["Image"] == receipt["imageId"]
-         and install.snapshot(doc) == receipt["frameSha256"]
          and receipt["readyHttp"] in profile["readiness"]["acceptStatus"], "INSTALL_POINTER_DRIFT")
-    if "generation" in profile and plan["module"] == "mcp":
-        need(read(run / "maintenance.proof") == dict(cid=cid, planSha256=root.name,
+
+    def checked():
+        doc = rt.inspect(profile["container"])
+        need(doc["Image"] == receipt["imageId"] and install.ready_frame(profile, doc, receipt), "INSTALL_POINTER_DRIFT")
+        return doc
+
+    if "generation" not in profile:
+        checked()
+        return
+    if plan["module"] == "mcp":
+        need(read(run / "maintenance.proof") == dict(cid=receipt["cid"], planSha256=root.name,
              frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+    generation.confirm_available(profile, rt, checked)
 
 
 def verify_rollback(profile, rt, root, plan, result):
@@ -165,9 +171,7 @@ def publish_completion(state, profile, module, rt, prior, source, issuer, phase,
             verify_rollback(profile, rt, root, plan, result)
             save(target, result)
             return
-        need(not any(history.exists(root / name) for name in (
-             "return-intent.json", "return-receipt.json", "rollback-intent.json", "restore-start.json",
-             "park-intent.json", "parked.json", "failure.json", "install-return.json")), "MODULE_RETURN_STARTED")
+        need(not history.return_started(root), "MODULE_RETURN_STARTED")
         result = read(root / "receipt.json")
         pointer = state / ("module-" + module + (".installed" if installing else ".ready"))
         tip = dict(run=issuer, phase=phase, planSha256=source)
@@ -268,18 +272,29 @@ def maintenance_proof(profile, rt, directory, receipt, guard=None):
     proof = directory / "maintenance.proof"
     def live():
         doc = rt.inspect(cid)
-        snapshot = operation.snapshot if profile.get("sameSchema") else install.snapshot
-        need(doc["Id"] == cid and doc["State"]["Running"] and snapshot(doc) == binding["frameSha256"],
-             "WORKER_FRAME_DRIFT")
+        if profile.get("sameSchema"):
+            need(doc["Id"] == cid and doc["State"]["Running"] and operation.snapshot(doc) == binding["frameSha256"],
+                 "WORKER_FRAME_DRIFT")
+        else:
+            need(install.ready_frame(profile, doc, receipt), "WORKER_FRAME_DRIFT")
         return doc
-    generation.confirm_available(profile, rt, live)
     if proof.is_file():
         need(read(proof) == dict(binding, status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+        generation.confirm_available(profile, rt, live)
         return
+    generation.confirm_available(profile, rt, live)
     index = 0
-    while (directory / f"maintenance-{index}.failed").exists():
+    while True:
+        prefix = f"maintenance-{index}"
+        key = prefix+".exec"
+        outcomes = [suffix for suffix in (".failed", ".lost")
+                    if history.exists(directory/(prefix+suffix))]
+        if not outcomes:
+            break
+        prior = read(directory/key)
+        need(len(outcomes) == 1 and hex64(prior["execId"]) and prior == dict(binding, execId=prior["execId"])
+             and read(directory/(prefix+outcomes[0])) == prior, "WORKER_EXEC_DRIFT")
         index += 1
-    key = f"maintenance-{index}.exec"
     if not (directory / key).exists():
         command = ["/usr/local/bin/ouf-mcp", "maintenance-worker", "--once"]
         if guard:
@@ -293,7 +308,21 @@ def maintenance_proof(profile, rt, directory, receipt, guard=None):
     need(hex64(ident) and claim == dict(binding, execId=ident), "WORKER_EXEC_DRIFT")
     path = "/exec/" + ident
     for attempt in range(profile["readiness"]["attempts"]):
-        status = rt.api("GET", path + "/json")
+        status = rt.api("GET", path + "/json", missing=True)
+        if status is None:
+            # The daemon may have forgotten an exec even while its process survives.
+            # No durable exit: only a new, distinct periodic cycle can prove success.
+            if live().get("ExecIDs"):
+                raise generation.Retry("WORKER_PENDING")
+            top = rt.api("GET", "/containers/"+cid+"/top?ps_args=-eo%20pid,args")
+            rows = top["Processes"]
+            need(top["Titles"] == ["PID", "COMMAND"] and rows
+                 and all(len(row) == 2 and row[0].isdigit() and row[1] for row in rows), "WORKER_EXEC_DRIFT")
+            if any("maintenance-worker" in command for _, command in rows):
+                raise generation.Retry("WORKER_PENDING")
+            generation.confirm_available(profile, rt, live)
+            save(directory/(prefix+".lost"), claim)
+            break
         need(status["ContainerID"] == cid and status["ID"] == ident, "WORKER_EXEC_DRIFT")
         if status["Running"] is False:
             code = status["ExitCode"]
@@ -303,8 +332,10 @@ def maintenance_proof(profile, rt, directory, receipt, guard=None):
                     guard()
                 rt.api("POST", path + "/start", dict(Detach=True, Tty=False))
             elif code == 0:
-                generation.confirm_available(profile, rt, live)
+                # This records the worker's exit, not the current health of PID 1.
+                live()
                 save(proof, dict(binding, status="SUCCEEDED"))
+                generation.confirm_available(profile, rt, live)
                 return
             elif code == 1:
                 save(directory / f"maintenance-{index}.failed", claim)
@@ -381,8 +412,7 @@ class ModuleInstall:
                     journal = Path(profile["journal"]) / stamp
                     need(ready.get("status") == "READY" and ready.get("planSha256") == stamp
                          and read(journal / "receipt.json") == ready and read(journal / "plan.json") == proposal["plan"]
-                         and not any((journal / name).exists() for name in
-                                     ("park-intent.json", "parked.json", "failure.json", "install-return.json"))
+                         and not history.return_started(journal)
                          and (req["module"] != "mcp" or (path / "maintenance.proof").is_file()),
                          "INSTALL_POINTER_DRIFT")
                 from d213 import guarded
@@ -416,8 +446,7 @@ class ModuleInstall:
             if not tip.exists() or read(tip) != pointer:
                 try:
                     current = rt.inspect(profile["container"], missing=True)
-                    need(current and current["Id"] == result["cid"]
-                         and install.snapshot(current) == result["frameSha256"], "INSTALL_POINTER_DRIFT")
+                    need(install.ready_frame(profile, current, result), "INSTALL_POINTER_DRIFT")
                     if "windowRun" in req:
                         active(path.parent, parent, window)
                     save(tip, pointer, replace=True)

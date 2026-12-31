@@ -323,8 +323,7 @@ def installed_semantic(root, cfg, head):
         rt = install.engine(profile)
         def checked():
             live = rt.inspect(result["cid"])
-            need(live["Id"] == result["cid"] and live["State"]["Running"]
-                 and install.snapshot(live) == result["frameSha256"], "WORKER_PROOF_DRIFT")
+            need(install.ready_frame(profile, live, result), "WORKER_PROOF_DRIFT")
             return live
         confirm_available(profile, rt, checked)
     return plan
