@@ -1282,13 +1282,497 @@ def measured_memory(root, batch):
     save(root/"memoria.json",dict(binding=ontopia.hash_json(batch),services=records))
 
 
+def reference_order(first):
+    require(first in ("source","target"), "Ordine dei due CSV")
+    return first, "source" if first == "target" else "target"
+
+
+def reference_target(source, tag):
+    from prova_percorso import Sample, LABEL, PUBLIC, PLAN, LABEL_PROPERTY
+    # The companion has a material key, never the source's local identifier.
+    sample = Sample(single=True, tag=tag)
+    sample.header = source.header[1:]
+    sample.public_fields = PUBLIC[1:]
+    sample.rows = [row[1:] for row in sample.accepted]
+    sample.rows[1][0] = source.accepted[1][source.header.index(LABEL)]
+    sample.held = 0
+    sample.identity = dict(PLAN,key=[LABEL],reason="Identità confermata sull’intera proprietà.",
+                           fields={LABEL:dict(target=dict(node="record",role="IDENTITY",direction="FORWARD",
+                                                          propertyIri=LABEL_PROPERTY))})
+    sample.freeze()
+    from prova_percorso import Finder, PRIVATE
+    sample.finder = Finder({str(i):row[sample.header.index(PRIVATE)] for i,row in enumerate(sample.rows)})
+    return sample
+
+
+def lab_query(root, module, sql):
+    # Only for the disposable installation under the rehearsal lock. Never return cell contents.
+    batch = load(root/"live/d213.json")
+    peer = batch["instanceReceipt"]
+    cid = peer["postgresCid"]
+    db = batch["receipts"][module]["database"]
+    require(db == "new_"+module and instance.system_id(peer,cid) == peer["system"], "Destinazione osservatore")
+    return run(*instance.local(peer,cid),"-d",db,
+               data=("BEGIN READ ONLY; SET LOCAL statement_timeout='5s'; "+sql+"; COMMIT;").encode()).strip()
+
+
+def no_seed(query):
+    for module,tables in (("onboarding",("ouf_onboarding.csv_reference_template",
+                                         "ouf_onboarding.csv_reference_decision")),
+                          ("semantic",("ouf_sem.reference_definition",)),
+                          ("udp",("ouf_udp.reference_event","ouf_udp.lot_reference_definition"))):
+        statement = "SELECT "+" AND ".join("NOT EXISTS (SELECT FROM "+table+")" for table in tables)
+        require(query(module,statement) == "t", "Regole o definizioni già presenti")
+
+
+def recovery(before, after, *, revoked=False):
+    transitions = {"WAITING":{"WAITING","RUNNING","PAUSED_EXHAUSTED","DONE","BLOCKED"},
+                   "RUNNING":{"WAITING","RUNNING","DONE","BLOCKED","PAUSED_EXHAUSTED"},
+                   "PAUSED_EXHAUSTED":{"PAUSED_EXHAUSTED"},"BLOCKED":{"BLOCKED"},"DONE":{"DONE"}}
+    exhausted = after["attempts"] == 128 or after["remaining"] == 0
+    require(after["state"] in transitions[before["state"]]
+            and (not exhausted or after["state"] in ("PAUSED_EXHAUSTED","DONE","BLOCKED"))
+            and (after["state"] != "PAUSED_EXHAUSTED" or exhausted and after["incidents"] == 1)
+            and (not revoked or after["state"] == "BLOCKED")
+            and before["attempts"] <= after["attempts"] <= 128 and after["incidents"] <= 1
+            and 0 <= after["active"] <= 2 and 0 <= after["remaining"] <= before["remaining"]
+            and (before["state"] != "PAUSED_EXHAUSTED" or after == before),
+            "Ripresa dei collegamenti discordante")
+
+
+RELATED = "urban.object.related_search"
+
+
+def searches(pair):
+    start,kind,end,other,relation = pair
+    for direction,key,source,target,expected in (("OUTBOUND",start,kind,other,end),
+                                                 ("INBOUND",end,other,kind,start)):
+        yield dict(anchorObjectId=key,anchorTypeCode=source,relationIri=relation,direction=direction,
+                   targetTypeCodes=[target],limit=10), expected
+
+
+def hits(result):
+    require(not result.get("isError"), "Consultazione dei collegamenti")
+    page = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+    require(not page.get("partial") and not page.get("truncated") and not page.get("nextCursor")
+            and isinstance(page.get("hits"),list), "Consultazione incompleta")
+    return page["hits"]
+
+
+def related_pair(pilot, pair, expected):
+    from prova_percorso import uuid
+    edges = set()
+    for args, target in searches(pair):
+        rows = hits(pilot.rpc("tools/call",name=RELATED,arguments=args))
+        require([row["urbanObjectId"] for row in rows] == ([target] if expected else []),
+                "Destinazione del collegamento discordante")
+        edges.update(uuid(row["relationshipId"]) for row in rows)
+    require(len(edges) == int(expected), "Relazione discordante nei due versi")
+
+
+def reference_users(root):
+    from tools.collaudo import prove_access
+    from tools.collaudo.readers import Installed
+    from tools.collaudo.report import Report
+    from tools.collaudo.wire import Patience
+    return prove_access.Access(Installed(root,bench=True),Report("collegamenti"),Patience()).open()
+
+
+def doubts_page(users, expected=200):
+    session = users.people
+    role = users.plan["roles"]["riferimenti"]
+    base = session.public
+    session.send(session.login(base+"/oauth2/authorization/ouf-ths",
+                               base+"/login/oauth2/code/ouf-ths",users.users[role]))
+    response = session.send(base+"/trusted-human/reference-doubts/api/page",
+                            headers={"Accept":"application/json"},expected=(expected,))
+    require(response.status_code == expected, "Autorità sui dubbi discordante")
+    return response
+
+
+@contextmanager
+def revoke_during_pause(users):
+    doubts_page(users)
+    role = users.plan["roles"]["riferimenti"]
+    def revoke():
+        users.people.revoke_role(users.users[role],role)
+        users.people.logout(users.users[role])
+    yield revoke
+    doubts_page(users,403)
+
+
+def reference_matrix(access, pair):
+    from tools.collaudo.prove_access import refusal
+    require(len(access.users) == 9, "Matrice utenti incompleta")
+    # The nine temporary users do not own either practice.
+    for role in access.users:
+        token = access.connector_token(role)
+        for args,_ in searches(pair):
+            status,result = access.rpc(token,"tools/call",name=RELATED,arguments=args)
+            require(status in (403,404) or status == 200 and (
+                refusal(result)[0] == 403 or not result.get("isError") and not hits(result)),
+                "Relazione riservata accessibile")
+
+
+def pause_discovery(root,pilot):
+    import prova_percorso as csv
+    from prova_iam import Lab
+    from prova_sentinelle import observe_versions
+    practice = csv.uuid(pilot.practice[1])
+    def state():
+        snapshot = lab_query(root,"onboarding",f"""
+            SELECT json_build_object('state',w.state,'attempts',w.attempts,
+              'remaining',greatest(0,86400-extract(epoch from clock_timestamp()-w.began)),
+              'incidents',(SELECT count(*) FROM ouf_onboarding.csv_reference_dependency_impact i
+                           WHERE i.tenant_id=w.tenant_id AND i.dependency=w.dependency AND i.incident_open),
+              'active',(SELECT count(*) FROM ouf_onboarding.csv_reference_work b
+                         WHERE b.tenant_id=w.tenant_id AND b.state='RUNNING'))
+            FROM ouf_onboarding.csv_reference_work w
+            WHERE w.practice_id='{practice}' AND w.operation='DISCOVER'
+        """)
+        return json.loads(snapshot)
+
+    # Stop only the signed lab instance. Do not edit retry clocks, fences or budgets.
+    plan = load(root/"created/udp.json")
+    doc = instance.Docker(plan).inspect(plan["container"])
+    cid = doc["Id"]
+    containers = set(docker("ps","-q","--no-trunc").splitlines())
+    require(cid in containers and doc["Image"] == plan["ci"]["imageId"]
+            and doc["Config"]["Labels"]["ouf.install.plan"] == load(root/"udp.approval")["stamp"],
+            "Servizio estraneo")
+    with reference_users(root) as users, revoke_during_pause(users) as revoke:
+        try:
+            docker("stop","--time","15",cid,timeout=30)
+            answer = pilot.get(reference_path(pilot))
+            require(answer["state"] == "WAITING" and answer["items"] == [], "Attesa UDP non osservata")
+            before = state()
+            require(before["state"] == "WAITING" and before["incidents"] == 0, "Attesa non persistita")
+            csv.restart_service(pilot,root,sys.modules[__name__],"onboarding",containers)
+            recovery(before,state())
+            revoke()
+        finally:
+            docker("start",cid)
+            pilot.retry(lambda:health(root/"created","udp"))
+    pilot.mark("attesa_chiavi")
+    pilot.remember()
+    pilot.ths = Lab(root,pilot.ths.site)
+    pilot.renew = 0
+    observe_versions(pilot)
+
+
+def companion(root, site, pilot):
+    import prova_percorso as csv
+    first,_ = reference_order(os.environ.get("OUF_REFERENCE_ORDER","source"))
+    marker = root/"inizio-collegamenti.json"
+    initial = dict(binding=ontopia.hash_json(pilot.batch),first=first)
+    if not marker.exists():
+        no_seed(lambda module,sql:lab_query(root,module,sql))
+        save(marker,initial)
+    require(load(marker) == initial, "Ordine o installazione cambiati")
+    target = csv.Pilot(root,site,refresh,deadline=pilot.end,
+                       sample=reference_target(pilot.sample,csv.sample_tag(root,"destinazione")))
+    from prova_sentinelle import observe_versions
+    target.private_markers = observe_versions(target)
+    target.resume(root,"destinazione")
+    if first == "target":
+        publish_target(target)
+    return target
+
+
+def publish_target(target):
+    import prova_percorso as csv
+    if not target.finished:
+        target.discover()
+        if not target.receipt:
+            target.follow()
+        csv.receipts(target)
+        no_questions(target)
+        target.mark("senza_regole")
+        target.finished = True
+        target.remember()
+
+
+def confirm_reference(pilot,view):
+    from prova_percorso import LABEL
+    ordinal = pilot.sample.header.index(LABEL)
+    examples = [dict(row=n,values=[r[ordinal]],citations=[dict(parts=[r[ordinal]],effect="LOOKUP")])
+                for n,r in enumerate(pilot.sample.accepted[:20])]
+    settings = dict(profileId="p1",separator=None,placeholders=[],visibility="RESTRICTED",precisionConfirmed=False)
+    first_question(pilot,view,ordinal,examples,settings)
+
+
+def installed_definition(root, expected):
+    from prova_percorso import hash_ref, positive, uuid
+    require(len(expected) == 3 and uuid(expected[0]) and positive(expected[1]) and hash_ref(expected[2]),
+            "Revisione della regola non valida")
+    # The isolated run began without any 3f definition. A second draft is also a failure.
+    observed = lab_query(root,"semantic","""
+        SELECT coalesce(json_agg(CASE WHEN r.lifecycle_status='ACTIVE' AND h.revision_id IS NOT NULL
+            THEN json_build_array(r.artifact_id,r.revision_no,d.definition_hash) END),'[]'::json)
+        FROM ouf_sem.reference_definition d
+        JOIN ouf_sem.artifact_revision r ON r.revision_id=d.revision_id
+        LEFT JOIN ouf_sem.artifact_active_revision h ON h.revision_id=r.revision_id
+    """)
+    require(json.loads(observed) == [expected], "Definizione assente, duplicata o diversa dalla consegna")
+
+
+def installed_pair(root, site, pilot):
+    import html
+    from tools.collaudo.prove_access import refusal
+    from prova_percorso import REVIEW, _json, uuid
+    target = pilot.target
+    publish_target(target)
+    require(pilot.practice[0] != target.practice[0] and pilot.asset != target.asset, "Elenchi non distinti")
+    if pilot.pair and "matrice" in pilot.observed:
+        # The next publication may already have removed the edge during an interrupted run.
+        return
+    if not pilot.rule_receipt and not pilot.rule_command and "attesa_chiavi" not in pilot.observed:
+        pause_discovery(root,pilot)
+    page = pilot.get(REVIEW+"references/",page=True)
+    meta = re.findall(r'<meta name="reference-review" content="([^"]+)">',page)
+    require(len(meta) == 1, "Pagina dei collegamenti assente")
+    view = _json(html.unescape(meta[0]).encode(),"reference-review")
+    require({pilot.practice[1],target.practice[1]} <= {l["practiceRef"] for l in view["lists"]},
+            "Manca una pratica pubblicata")
+    if not pilot.rule_receipt:
+        confirm_reference(pilot,view)
+    delivered(pilot,pilot.rule_receipt)
+    pilot.mark("consegna")
+    # Read only stable identifiers of the single shared synthetic citation.
+    # No key or original value leaves PostgreSQL. MCP is the actual graph assertion.
+    rule = uuid(pilot.rule_receipt["ruleId"])
+    query = f"""
+        SELECT json_build_array(a.origin,x.canonical_type,b.origin,y.canonical_type,h.definition->>'iri',
+                                h.payload#>>'{{binding,spec,direction}}',h.source_id,t.source_id,
+                                h.payload#>>'{{binding,spec,definitionId}}',
+                                h.payload#>'{{binding,spec,definitionVersion}}',
+                                h.payload#>>'{{binding,spec,definitionHash}}')
+        FROM ouf_udp.reference_head h
+        JOIN ouf_udp.reference_key_publication s ON s.source_id=h.source_id AND s.tenant_id=h.tenant_id
+        JOIN ouf_udp.reference_key_publication t ON t.source_id=h.payload#>>'{{binding,spec,target,sourceId}}'
+                                                AND t.tenant_id=h.tenant_id
+        JOIN ouf_udp.lot_reference_posting a ON a.visible_hash=s.visible_hash AND NOT a.offered
+        JOIN ouf_udp.lot_reference_posting b ON b.visible_hash=t.visible_hash AND b.offered
+             AND (a.key_hash,a.canonical)=(b.key_hash,b.canonical)
+        JOIN ouf_udp.lot_visible_object x ON x.visible_hash=a.visible_hash AND x.urban_object_id=a.origin
+        JOIN ouf_udp.lot_visible_object y ON y.visible_hash=b.visible_hash AND y.urban_object_id=b.origin
+        WHERE h.rule_id='{rule}' AND h.version=1 AND h.payload->>'action'='INSTALL'
+    """
+    while True:
+        observation = lab_query(root,"udp",query)
+        if observation:
+            break
+        pilot.pause(5)
+    row = json.loads(observation)
+    installed_definition(root,row[8:])
+    require(row[6:8] == [pilot.practice[0],target.practice[0]] and row[5] in ("OUTBOUND","INBOUND"),
+            "Consegna ad altri elenchi")
+    pair = row[:5] if row[5] == "OUTBOUND" else row[2:4]+row[:2]+row[4:5]
+    related_pair(pilot,pair,True)
+    pilot.pair = pair
+    pilot.mark("andata")
+    pilot.mark("ritorno")
+    with reference_users(root) as users:
+        reference_matrix(users,pair)
+        doubt_denial(users,pilot)
+        role = users.plan["roles"]["titolare"]
+        users.people.revoke_role(users.users[role],role)
+        token = users.connector_token(role)
+        for args,_ in searches(pair):
+            status,result = users.rpc(token,"tools/call",name=RELATED,arguments=args)
+            require(status in (403,404) or status == 200 and refusal(result)[0] == 403,
+                    "Consultazione dopo revoca")
+        related_pair(pilot,pair,True)
+        pilot.mark("revoche")
+    pilot.mark("matrice")
+    pilot.remember()
+
+
+def recompose(root,site,pilot,update):
+    import prova_percorso as csv
+    delivered(update,pilot.rule_receipt)
+    related_pair(update,pilot.pair,False)
+    pilot.mark("rottura")
+    # Same stable source and role. Restore only the changed citation.
+    sample = update.sample.successor()
+    sample.rows[1][1] = pilot.sample.rows[1][1]
+    sample.header[-1] = pilot.sample.header[-1]
+    sample.freeze()
+    restored = csv.Pilot(root,site,refresh,sample=sample,deadline=pilot.end)
+    restored.predecessor = update
+    restored.references = sys.modules[__name__]
+    restored.exercise_references = True
+    from prova_sentinelle import observe_versions
+    observe_versions(restored)
+    restored.resume(root,"ricomposizione")
+    restored.discover()
+    if not restored.receipt:
+        restored.follow()
+    csv.receipts(restored)
+    delivered(restored,pilot.rule_receipt)
+    related_pair(restored,pilot.pair,True)
+    pilot.mark("ricomposizione")
+    pilot.remember()
+
+
+def doubt_command(page, rule):
+    from uuid import uuid4
+    from prova_percorso import uuid, positive, hash_ref
+    candidates = [g for g in page["items"] if g["ruleId"] == rule]
+    require(len(candidates) == 1, "Dubbio non univoco")
+    group, = candidates
+    require(group["reason"] in ("MULTIPLE","TYPE","CONTRADICTED") and group["complete"] is True
+            and positive(group["version"]), "Gruppo non decidibile")
+    return dict(contract="ReferenceDecisionV1",commandKey=str(uuid4()),listId=uuid(page["listId"]),
+                page=page["page"],groupId=uuid(group["groupId"]),expectedVersion=group["version"],
+                groupHash=hash_ref(group["groupHash"]),choice="REJECT",optionId=None,reason="NO_VALID_TARGET")
+
+
+def doubt_result(command,group,status,body,*,authorized):
+    from prova_percorso import uuid, fields
+    if not authorized:
+        require(status == 403 and body.get("code") == "REFERENCE_AUTHORITY", "Dubbio senza autorità")
+        return
+    fields(body,"commandKey groupId version decisionRef state affected")
+    require(status == 200 and body["state"] == "DECIDED" and uuid(body["decisionRef"])
+            and body["commandKey"] == command["commandKey"] and body["groupId"] == command["groupId"]
+            and body["version"] == command["expectedVersion"]+1 and body["affected"] == group["rows"],
+            "Decisione fuori dal gruppo autorizzato")
+
+
+def doubt_denial(users,pilot):
+    # A transport scope is not a group grant. Never write an installation-wide override.
+    session = users.people
+    base = session.public
+    path = base+"/trusted-human/reference-doubts/api/"
+    response = doubts_page(users)
+    page = response.json()
+    rule = pilot.rule_receipt["ruleId"]
+    if not any(group["ruleId"] == rule for group in page["items"]):
+        return
+    command = doubt_command(page,rule)
+    group, = [g for g in page["items"] if g["groupId"] == command["groupId"]]
+    headers = {"Origin":base,response.headers["X-CSRF-Header"]:response.headers["X-CSRF-Token"]}
+    reply = session.send(path+"decide","POST",headers=headers,json=command,expected=(403,))
+    doubt_result(command,group,reply.status_code,reply.json(),authorized=False)
+    pilot.mark("diniego_dubbio")
+
+
+def reference_path(pilot):
+    from prova_percorso import REVIEW, uuid
+    return REVIEW+"api/"+uuid(pilot.practice[1])+"/references"
+
+
+def questions(pilot):
+    from prova_percorso import fields, positive, hash_ref
+    while True:
+        page = pilot.get(reference_path(pilot))
+        fields(page, "contract practiceRef revision expectedVersion configurationHash state items nextCursor")
+        pilot.sample.private(json.dumps(page,ensure_ascii=False))
+        require(page["contract"] == "ReferenceQuestionsV1" and page["practiceRef"] == pilot.practice[1]
+                and positive(page["expectedVersion"]) and positive(page["revision"])
+                and page["revision"] <= 2147483647 and hash_ref(page["configurationHash"])
+                and page["nextCursor"] is None and isinstance(page["items"],list) and len(page["items"]) <= 25,
+                "REFERENCE_PREVIEW_CHANGED")
+        if page["state"] == "WAITING":
+            require(not page["items"], "REFERENCE_PREVIEW_CHANGED")
+            pilot.pause(5)
+            continue
+        require(page["state"] == "READY", "REFERENCE_PREVIEW_CHANGED")
+        return page
+
+
+def no_questions(pilot):
+    require(not questions(pilot)["items"], "Proposta senza secondo elenco")
+
+
+def delivered(pilot, receipt):
+    # Reopen the current projection. APPROVED alone says nothing about UDP.
+    while True:
+        items = questions(pilot)["items"]
+        require(len(items) == 1 and items[0]["ruleId"] == receipt["ruleId"], "REFERENCE_PREVIEW_CHANGED")
+        state = items[0]["state"]
+        if state == "DELIVERED":
+            return
+        require(state in ("APPROVED","PENDING","DELIVERING","WAITING"), "REFERENCE_PREVIEW_CHANGED")
+        pilot.pause(5)
+
+
+def first_question(pilot, view, ordinal, examples, settings):
+    from prova_percorso import fields, positive, uuid, hash_ref, fresh
+    path = reference_path(pilot)
+    changed = "REFERENCE_PREVIEW_CHANGED"
+    page = questions(pilot)
+    card = view.get("card")
+    if card:
+        require(page["configurationHash"] == hash_ref(card["configuration_hash"])
+                and page["expectedVersion"] == card["lockVersion"]
+                and page["revision"] == card["rowModel"]["revision"], changed)
+    require(len(page["items"]) == 1, "Prima proposta assente o ambigua")
+    item, = page["items"]
+    fields(item, "ruleId ordinal ordinals state question options nextCursor")
+    rule = uuid(item["ruleId"])
+    require(type(item["ordinal"]) is int and item["ordinal"] == ordinal and item["ordinals"] == [ordinal]
+            and 0 <= ordinal <= 511 and 0 < len(item["question"]) <= 512 and item["nextCursor"] is None
+            and 1 <= len(item["options"]) <= 25, changed)
+    # This synthetic case asks explicitly for the outgoing direction.
+    selected = [option for option in item["options"] if option["direction"] == "OUTBOUND"]
+    require(len(selected) == 1, changed)
+    option, = selected
+    fields(option, "optionId label direction profiles requiresPublication precise")
+    current = dict(expectedVersion=page["expectedVersion"],revision=page["revision"],ruleId=rule)
+    selector = dict(current,optionId=uuid(option["optionId"]))
+    if not pilot.rule_command:
+        require(item["state"] in ("PROPOSED","PREPARING_DEFINITION","WAITING_APPROVAL","PREVIEWED")
+                and option["requiresPublication"] is True and option["precise"] is False
+                and option["profiles"] == [settings["profileId"]], changed)
+        pilot.mark("proposta")
+        prepared = pilot.post(path+"/prepare",view,dict(contract="ReferencePrepareV1",
+                              commandKey=pilot.command_id("prepare/"+rule),**selector))
+        pilot.sample.private(json.dumps(prepared,ensure_ascii=False))
+        fields(prepared,"contract ruleId optionId state reviewBatchId reviewHash expiresAt")
+        require(prepared["contract"] == "ReferencePreparationV1" and prepared["state"] == "READY"
+                and prepared["ruleId"] == rule and prepared["optionId"] == selector["optionId"]
+                and uuid(prepared["reviewBatchId"]) and re.fullmatch("[a-f0-9]{64}",prepared["reviewHash"])
+                and fresh(prepared["expiresAt"]), changed)
+        fields(settings,"profileId separator placeholders visibility precisionConfirmed")
+        preview = pilot.post(path+"/preview",view,dict(contract="ReferenceLocalPreviewV1",**selector,**settings))
+        fields(preview,"contract ruleId optionId expectedVersion revision examples publication previewHash expiresAt")
+        publication = preview["publication"]
+        pilot.sample.private(json.dumps(publication,ensure_ascii=False))
+        require(preview["contract"] == "ReferenceLocalPreviewResultV1"
+                and all(preview[k] == v for k,v in selector.items()) and fresh(preview["expiresAt"])
+                and isinstance(publication,dict) and all(publication[k] == prepared[k] for k in ("reviewBatchId","reviewHash"))
+                and 1 <= len(examples) <= 20 and preview["examples"] == examples, changed)
+        fields(publication,"reviewBatchId reviewHash label description")
+        pilot.mark("anteprima_regola")
+        pilot.rule_command = dict(commandKey=pilot.command_id("rule/"+rule),**current,
+                                  previewHash=hash_ref(preview["previewHash"]),decision="CONFIRM")
+        pilot.remember()
+    require(all(pilot.rule_command[k] == v for k,v in current.items()), changed)
+    receipt = pilot.post(path+"/decide",view,pilot.rule_command)
+    pilot.sample.private(json.dumps(receipt,ensure_ascii=False))
+    fields(receipt,"ruleId version decisionRef state")
+    require(receipt["ruleId"] == rule and positive(receipt["version"])
+            and uuid(receipt["decisionRef"]) and receipt["state"] == "APPROVED", changed)
+    pilot.rule_receipt = receipt
+    pilot.mark("conferma_regola")
+    pilot.remember()
+    return receipt
+
+
 def qualify(observed):
     required = {
-        "THS": "nuovo aggiorna rinomina differenze pubblicazione ripubblicazione proposta anteprima_regola conferma_regola riuso_regola dubbio",
+        "THS": "nuovo aggiorna rinomina differenze pubblicazione ripubblicazione",
         "GATEWAY": "indirizzo continuita inesistente escluso ritirato",
-        "MCP": "locale porta_spenta riavvio_porta esterna attesa ripresa_catalogo andata ritorno rottura ricomposizione riapertura",
+        "MCP": "locale porta_spenta riavvio_porta esterna attesa ripresa_catalogo riapertura",
         "A5": "memoria memoria_porta ritiro sentinelle revoche",
     }
+    if first_features.enabled("references"):
+        required["THS"] += " senza_regole proposta anteprima_regola conferma_regola consegna riuso_regola diniego_dubbio dubbio"
+        if os.environ.get("OUF_REFERENCE_ORDER","source") == "source":
+            required["THS"] += " attesa_chiavi"
+        required["MCP"] += " andata ritorno rottura ricomposizione matrice"
     missing = False
     for where, checks in required.items():
         for check in checks.split():

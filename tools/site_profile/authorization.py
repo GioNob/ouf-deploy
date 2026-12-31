@@ -1,5 +1,6 @@
 """D-213. Compile only. Publication and each THS decision belong to the designated human."""
 import hashlib
+import json
 import re
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -366,6 +367,26 @@ def validity(plan, observed=()):
     return start
 
 
+def check_installation(change):
+    # PermissionProposalApi and PermissionProposalService validate the single HUMAN card.
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    entries = change["entries"]
+    error = "Piano permessi oltre i limiti di Onboarding"
+    require(1 <= len(entries) <= 32 and size({"Arguments":change}) <= 5*1024*1024, error)
+    for entry in entries:
+        require(len(entry["reason"]) <= 1000, error)
+        if entry["operation"] == "REPLACE_ROLES":
+            catalogue = entry["roleCatalogue"]
+            roles = catalogue["roles"]
+            require(size(entry) <= 48000 and len(roles) <= 100 and len(catalogue["assignments"]) <= 1000
+                    and all(len(r["permissions"]) <= 100 for r in roles)
+                    and sum(len(r["permissions"]) for r in roles) <= 200, error)
+        else:
+            require(size(entry) <= 16384 and len(entry["grantId"]) <= 128, error)
+
+
 def compile_policy(site, plan):
     a, tenant, roles = site["access"], site["tenant"], plan["roles"]
     require(a["eligibleFrom"], "Concedere i permessi sulla destinazione")
@@ -463,6 +484,7 @@ def compile_policy(site, plan):
     for row in STABLE[3:]:
         stable(row)
     change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV.", entries=entries)
+    check_installation(change)
     plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
     plan["confirmations"] = 1
     plan["publicOrigin"] = access.origins(site)["public"]

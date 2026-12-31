@@ -5,6 +5,14 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "references1275": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_PARTIAL",
+    "document": "docs/OUF_3F_1275.md",
+    "fixtures": "tests/fixtures/reference-discovery/hashes.json",
+    "runtimeVerified": false,
+    "open": ["ReferenceQuestionsV1", "ordinaryRelation", "scopedOverride", "PAUSED_EXHAUSTED", "rehearsal"]
+  },
   "installerD245": {
     "dateLocal": "2026-12-30",
     "status": "OFFLINE_ONLY",

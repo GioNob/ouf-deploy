@@ -1841,3 +1841,10 @@ distingue la consegna locale dalla pubblicazione confermata.
 [Guida](INSTALLARE_OUF.md#copia) aggiornata per la copia cifrata su richiesta,
 la scelta esplicita dei timer, gli avvisi SMTP e i tempi dell’API.
 Prove locali con servizi simulati. Nessun intervento sul sito o sulla postazione del custode.
+
+## 31 dicembre 2026 · Collegamenti fra elenchi, task 1275
+
+[Prova generale 3f](OUF_3F_1275.md) estesa ai due ordini di arrivo dei CSV sintetici.
+Aggiunti controlli sul produttore, sui limiti della proposta di permessi e sulle risposte THS.
+Il confronto fra fixture rileva una differenza su ReferenceQuestionsV1. Prova con servizi reali ancora da eseguire.
+Nessuna modifica ai sigilli, alla distinta della prova o all’installazione.

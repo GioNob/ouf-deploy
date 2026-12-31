@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 · [Collegamenti fra elenchi, task 1275](OUF_3F_1275.md).
+Prova offline parziale. Il confronto con Onboarding rileva un campo aggiunto sulle alternative.
+Prima della qualificazione servono anche una relazione ordinaria applicabile, la decisione circoscritta
+su un dubbio e l’allineamento della politica di arresto. Nessun aggiornamento del sito.
+
 30 dicembre 2026 · [Copie e avvisi A5, D-245](INSTALLARE_OUF.md#copia).
 La chiave pubblica abilita le copie su richiesta. I timer richiedono una scelta esplicita.
 Posta facoltativa e registro filtrato dei tempi dell’API verificati con prove locali.

@@ -11,6 +11,358 @@ from unittest.mock import Mock, patch
 
 import prova_generale as lab
 
+ONBOARDING = Path(os.environ.get("OUF_ONBOARDING_SOURCE", lab.REPO.parent/"wt-1273"))
+
+
+class FirstReference(unittest.TestCase):
+    fixtures = lab.REPO / "tests/fixtures/reference-discovery"
+
+    def doc(self, name):
+        return json.loads((self.fixtures / (name+".json")).read_bytes())
+
+    def test_contract(self):
+        import hashlib
+        hashes = self.doc("hashes")
+        self.assertEqual(set(hashes), {f.stem for f in self.fixtures.glob("*.json")} - {"hashes"})
+        for name, digest in hashes.items():
+            raw = json.dumps(self.doc(name), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual("sha256:"+hashlib.sha256(raw).hexdigest(), digest, name)
+        self.assertEqual(self.doc("decision")["previewHash"], self.doc("ReferenceLocalPreviewResultV1")["previewHash"])
+        self.assertEqual(self.doc("install")["binding"], self.doc("ReferenceBindingV1"))
+
+    @unittest.skipUnless(os.getenv("OUF_ONBOARDING_SOURCE"),"Richiede le fixture della distinta")
+    def test_onboarding_contract(self):
+        src = ONBOARDING/"src/test/resources/contracts/reference-discovery"
+        import hashlib
+        for name,expected in self.doc("hashes").items():
+            doc = json.loads((src/(name+".json")).read_bytes())
+            raw = json.dumps(doc,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
+            self.assertEqual("sha256:"+hashlib.sha256(raw).hexdigest(),expected,name)
+
+    def setUp(self):
+        import prova_percorso
+        self.clock = patch.object(prova_percorso.time,"time",return_value=1798643040)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.page = self.doc("ReferenceQuestionsV1")
+        self.item = self.page["items"][0]
+        self.option = self.item["options"][0]
+        self.option["requiresPublication"] = True
+        self.pr = self.page["practiceRef"]
+        self.path = "/trusted-human/onboarding/api/"+self.pr+"/references"
+        self.view = {"csrfHeader":"header", "csrfToken":"token"}
+        self.pilot = Mock(practice=("source",self.pr), rule_command=None, rule_receipt=None, predecessor=None)
+        self.pilot.get.return_value = self.page
+        self.pilot.command_id.side_effect = lambda tag: self.doc("ReferencePrepareV1" if "prepare" in tag else "decision")["commandKey"]
+        self.ready = self.doc("ReferencePreparationV1")
+        self.preview = self.doc("ReferenceLocalPreviewResultV1")
+        self.preview["publication"] = self.doc("publication")
+        self.receipt = dict(ruleId=self.item["ruleId"], decisionRef=self.ready["reviewBatchId"], version=1, state="APPROVED")
+        self.pilot.post.side_effect = [self.ready,self.preview,self.receipt]
+        self.local = self.doc("ReferenceLocalPreviewV1")
+        self.settings = {key:self.local[key] for key in ("profileId","separator","placeholders","visibility","precisionConfirmed")}
+        self.examples = self.preview["examples"]
+
+    def exercise(self, **kw):
+        return lab.first_question(self.pilot,self.view,self.item["ordinal"],self.examples,self.settings,**kw)
+
+    def test_both_orders_without_seed_and_reuse(self):
+        empty = dict(self.page,items=[])
+        for order in ("source","target"):
+            with self.subTest(order=order):
+                self.pilot.rule_command = self.pilot.rule_receipt = None
+                self.pilot.post.reset_mock()
+                self.pilot.post.side_effect = [self.ready,self.preview,self.receipt]
+                target = Mock(practice=("target",self.ready["reviewBatchId"]))
+                target.get.return_value = dict(empty,practiceRef=target.practice[1])
+                self.pilot.get.side_effect = ([empty] if order == "source" else []) + [
+                    dict(self.page,state="WAITING",items=[]),self.page,
+                    dict(self.page,items=[dict(self.item,state="DELIVERED")])]
+                for role in lab.reference_order(order):
+                    if role == "target":
+                        lab.no_questions(target)
+                    elif order == "source":
+                        lab.no_questions(self.pilot)
+                target.get.assert_called_once_with(lab.reference_path(target))
+                target.post.assert_not_called()
+                self.pilot.post.assert_not_called()
+                self.assertEqual(self.exercise(),self.receipt)
+                for actual,suffix,expected in zip(self.pilot.post.call_args_list,("prepare","preview","decide"),
+                                                 ("ReferencePrepareV1","ReferenceLocalPreviewV1","decision"),strict=True):
+                    self.assertEqual(actual.args,(self.path+"/"+suffix,self.view,self.doc(expected)))
+                self.pilot.post.reset_mock()
+                lab.delivered(self.pilot,self.receipt)
+                self.pilot.post.assert_not_called()
+
+    def test_missing_producer_ambiguous_stale_or_already_active(self):
+        for page in [dict(self.page,items=[]),dict(self.page,nextCursor="more"),
+                     dict(self.page,state="NEEDS_REVIEW"),dict(self.page,practiceRef=self.item["ruleId"]),
+                     dict(self.page,items=[dict(self.item,options=[self.option,self.option])]),
+                     dict(self.page,items=[dict(self.item,options=[dict(self.option,requiresPublication=False)])])]:
+            self.pilot.get.return_value = page
+            with self.assertRaises(ValueError):
+                self.exercise()
+            self.pilot.post.assert_not_called()
+
+    def test_no_confirmation_of_wrong_preview_or_publication(self):
+        for change in (dict(examples=[]),dict(publication=None),dict(revision=2),dict(optionId=self.pr),
+                       dict(publication=dict(self.preview["publication"],reviewHash="0"*64))):
+            self.pilot.post.reset_mock()
+            self.pilot.post.side_effect = [self.ready,dict(self.preview,**change)]
+            with self.assertRaises(ValueError):
+                self.exercise()
+            self.assertEqual(self.pilot.post.call_count,2)
+
+    def test_samples_cannot_leave_local_preview(self):
+        from prova_percorso import Sample
+        self.pilot.sample = Sample(single=True)
+        secret = self.pilot.sample.rows[1][4]
+        self.option["label"] = secret
+        with self.assertRaises(ValueError) as error:
+            self.exercise()
+        self.assertNotIn(secret,str(error.exception))
+        self.pilot.post.assert_not_called()
+
+    def test_choose_only_explicit_direction_and_refuse_changed_examples(self):
+        self.item["options"].insert(0,dict(self.option,direction="INBOUND",optionId=self.pr))
+        self.pilot.post.side_effect = [self.ready,dict(self.preview,examples=[dict(self.examples[0],values=[])])]
+        with self.assertRaises(ValueError):
+            self.exercise()
+        self.assertEqual(self.pilot.post.call_args_list[0].args[2]["optionId"],self.option["optionId"])
+        self.assertEqual(self.pilot.post.call_count,2)
+
+    def test_wait_hours_and_revocation(self):
+        self.pilot.get.side_effect = [dict(self.page,state="WAITING",items=[]),self.page]
+        self.pilot.pause.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.exercise()
+        self.pilot.post.assert_not_called()
+        self.clock.stop()
+        with patch("time.time",return_value=1798643040+3*3600):
+            with self.assertRaises(ValueError):
+                self.exercise()
+        self.assertEqual(self.pilot.post.call_count,1)
+        self.pilot.post.reset_mock()
+        self.pilot.get.side_effect = ValueError("REFERENCE_AUTHORITY")
+        with self.assertRaisesRegex(ValueError,"REFERENCE_AUTHORITY"):
+            self.exercise()
+        self.pilot.post.assert_not_called()
+
+    def test_recover_after_lost_reply_without_new_preparation(self):
+        self.pilot.post.side_effect = [self.ready,self.preview,TimeoutError()]
+        with self.assertRaises(TimeoutError):
+            self.exercise()
+        self.pilot.post.reset_mock()
+        self.pilot.get.return_value = dict(self.page,items=[dict(self.item,state="DELIVERED")])
+        lab.delivered(self.pilot,self.doc("decision"))
+        self.pilot.post.assert_not_called()
+
+
+class ReferenceInstallation(unittest.TestCase):
+    def test_order_and_material_key(self):
+        import prova_percorso as csv
+        sample = csv.Sample(single=True)
+        for order in ("source","target"):
+            first,second = lab.reference_order(order)
+            self.assertEqual((first,second),(order,"target" if order=="source" else "source"))
+        target = lab.reference_target(sample,"a"*32)
+        self.assertEqual(target.header[0],csv.LABEL)
+        self.assertEqual({r[0] for r in target.accepted} & {r[1] for r in sample.accepted},
+                         {sample.accepted[1][1]})
+        self.assertEqual(target.identity["fields"][target.header[0]]["target"]["role"], "IDENTITY")
+        self.assertNotEqual(target.digest,sample.digest)
+        self.assertEqual(sample.successor().accepted[0][1],sample.accepted[0][1])
+        self.assertNotEqual(sample.successor().accepted[1][1],target.accepted[1][0])
+
+    def test_companion_sentinels(self):
+        from prova_percorso import Sample, PRIVATE
+        from prova_sentinelle import observe_versions
+        source = Sample(single=True)
+        target = lab.reference_target(source,"b"*32)
+        pilot = Mock(sample=target,base="https://lab.invalid")
+        finder = observe_versions(pilot)
+        self.assertTrue(finder.find(target.rows[1][target.header.index(PRIVATE)]))
+        for value in (target.rows[1][0],target.rows[1][target.header.index(PRIVATE)]):
+            response = Mock(status_code=200,headers={},content=value.encode())
+            with self.assertRaises(ValueError):
+                pilot.ths.observe(pilot.base+"/trusted-human/onboarding/api/ref/references",response)
+
+    def test_access_revoked_while_waiting(self):
+        users = Mock(plan={"roles":{"riferimenti":"reviewer"}},users={"reviewer":"person"})
+        users.people.public = "https://lab.invalid"
+        users.people.send.side_effect = [Mock(),Mock(status_code=200),Mock(),Mock(status_code=403)]
+        with lab.revoke_during_pause(users) as revoke:
+            users.people.revoke_role.assert_not_called()
+            revoke()
+        users.people.revoke_role.assert_called_once_with("person","reviewer")
+        users.people.send.side_effect = [Mock(),Mock(status_code=200),Mock(),Mock(status_code=200)]
+        with self.assertRaises(ValueError):
+            with lab.revoke_during_pause(users) as revoke:
+                revoke()
+
+    def test_bilateral_loss_recomposition_and_visibility(self):
+        from uuid import uuid4
+        a,b,edge = (str(uuid4()) for _ in range(3))
+        pair = [a,"A",b,"B","urn:test:relation"]
+        pilot = Mock()
+        def result(target):
+            hits = [] if target is None else [dict(relationshipId=edge,urbanObjectId=target)]
+            return dict(structuredContent=dict(hits=hits,truncated=False,partial=False))
+        pilot.rpc.side_effect = [result(b),result(a),result(None),result(None),result(b),result(a)]
+        for expected in (True,False,True):
+            lab.related_pair(pilot,pair,expected)
+        self.assertEqual([c.kwargs["arguments"]["direction"] for c in pilot.rpc.call_args_list],
+                         ["OUTBOUND","INBOUND"]*3)
+        pilot.rpc.side_effect = [result(b),result(None)]
+        with self.assertRaises(ValueError):
+            lab.related_pair(pilot,pair,True)
+        users = Mock(users={str(i):str(i) for i in range(9)})
+        users.rpc.return_value = (403,{})
+        lab.reference_matrix(users,pair)
+        self.assertEqual(users.rpc.call_count,18)
+        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(code="INVALID_TOOL_ARGUMENTS")))
+        with self.assertRaises(ValueError):
+            lab.reference_matrix(users,pair)
+        users.rpc.return_value = (200,result(b))
+        with self.assertRaises(ValueError):
+            lab.reference_matrix(users,pair)
+
+    def test_no_seed_no_incident_duplicates_or_budget_restart(self):
+        with self.assertRaises(ValueError):
+            lab.no_seed(lambda module,statement: "f")
+        lab.no_seed(lambda module,statement: "t")
+        old = dict(state="WAITING",attempts=8,incidents=1,remaining=420,active=0)
+        paused = dict(old,state="PAUSED_EXHAUSTED",attempts=128)
+        lab.recovery(old,dict(old,remaining=200,active=2))
+        lab.recovery(paused,paused)
+        lab.recovery(old,dict(old,state="BLOCKED"),revoked=True)
+        for bad in (dict(old,attempts=0),dict(old,incidents=2),dict(old,active=3),
+                    dict(old,attempts=128),dict(old,remaining=0),dict(paused,incidents=0)):
+            with self.assertRaises(ValueError):
+                lab.recovery(old,bad)
+        with self.assertRaises(ValueError):
+            lab.recovery(paused,old)
+        with self.assertRaises(ValueError):
+            lab.recovery(old,dict(old,state="DONE"),revoked=True)
+
+    def test_delivery_matches_the_only_active_semantic_revision(self):
+        binding = FirstReference().doc("ReferenceBindingV1")
+        definition = [binding["spec"][k] for k in ("definitionId","definitionVersion","definitionHash")]
+        with patch.object(lab,"lab_query",return_value=json.dumps([definition])) as query:
+            lab.installed_definition(None,definition)
+            self.assertEqual(query.call_args.args[1],"semantic")
+            for revisions in ([],[definition,definition],[[definition[0],2,definition[2]]]):
+                query.return_value = json.dumps(revisions)
+                with self.assertRaises(ValueError):
+                    lab.installed_definition(None,definition)
+
+    def test_scoped_doubt_denial_and_decision(self):
+        from uuid import uuid4
+        group = dict(groupId=str(uuid4()),version=2,ruleId=str(uuid4()),groupHash="sha256:"+"a"*64,
+                     reason="MULTIPLE", complete=True, rows=2)
+        page = dict(listId=str(uuid4()),page=1,items=[group])
+        command = lab.doubt_command(page,group["ruleId"])
+        self.assertNotIn("original",command)
+        self.assertEqual(command["expectedVersion"],2)
+        self.assertEqual(command["groupHash"],group["groupHash"])
+        receipt = dict(commandKey=command["commandKey"],groupId=group["groupId"],state="DECIDED",
+                       version=3,affected=2,decisionRef=str(uuid4()))
+        lab.doubt_result(command,group,403,{"code":"REFERENCE_AUTHORITY"},authorized=False)
+        lab.doubt_result(command,group,200,receipt,authorized=True)
+        for data in (dict(receipt,affected=3),dict(receipt,groupId=str(uuid4()))):
+            with self.assertRaises(ValueError):
+                lab.doubt_result(command,group,200,data,authorized=True)
+        with self.assertRaises(ValueError):
+            lab.doubt_result(command,group,200,receipt,authorized=False)
+        with self.assertRaises(ValueError):
+            lab.doubt_command(dict(page,items=[dict(group,reason="OPEN")]),group["ruleId"])
+
+    def test_feature_composition(self):
+        from tools.site_profile import first_features as f, endpoints
+        for enabled in (False,True):
+            with patch.dict(f.FEATURES,references=(enabled,*f.FEATURES["references"][1:])):
+                self.assertEqual(enabled,"--references" in f.gateway_options())
+                self.assertEqual(enabled,f.csv_decisions().get(f.REFERENCE_PRODUCER,False))
+                self.assertEqual(enabled,f.csv_decisions().get(f.REFERENCE_INPUT,False))
+                self.assertEqual(enabled,f.mcp_switches().get("OUF_ANALYSIS_REFERENCES_ENABLED",False))
+                archive = io.BytesIO()
+                with lab.zipfile.ZipFile(archive,"w"):
+                    pass
+                if enabled:
+                    with self.assertRaisesRegex(ValueError,"produttore"):
+                        endpoints.inventory("onboarding",archive.getvalue(),{})
+                else:
+                    endpoints.inventory("onboarding",archive.getvalue(),{})
+
+    @unittest.skipUnless(ONBOARDING.is_dir(),"Richiede Onboarding della distinta")
+    def test_permission_limits(self):
+        import re
+        from tools.site_profile import authorization as auth
+        import sys
+        with patch.object(sys,"path",[str(lab.REPO/"tests"),*sys.path]):
+            import test_site_authorization as policy
+        case = policy.Authorization()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        site,plan = case.site,case.plan
+        from tools.site_profile.first_site import first_roles
+        plan["roles"] = first_roles(dict(operatorRole="operatore",adminRole="custode"))
+        auth.compile_policy(site,plan)
+        src = ONBOARDING/"src/main/java"
+        def source(name):
+            path, = src.rglob(name+".java")
+            return path.read_text(encoding="utf-8")
+        self.assertIn("PermissionProposalApi.validateInstallation(arguments)",source("AuthorizationAdminApi"))
+        def limit(name, expression):
+            return int(re.search(expression,source(name)).group(1))
+        def size(doc):
+            return len(json.dumps(doc,ensure_ascii=False,separators=(",",":")).encode())
+        proposal, = plan["proposals"]
+        entries = proposal["arguments"]["entries"]
+        for owner in ("PermissionProposalApi","PermissionProposalService"):
+            self.assertLessEqual(len(entries),limit(owner,r"entries\.size\(\)>(\d+)"))
+        self.assertLessEqual(size({"Arguments":proposal["arguments"]}),
+                             limit("AuthorizationAdminBoundary",r"maximum=(\d+)\*1024\*1024")*1024**2)
+        catalogue = entries[0]["roleCatalogue"]
+        self.assertLessEqual(size(entries[0]),limit("PermissionProposalService",r"UTF_8\).length>(\d+)"))
+        for e in entries[1:]:
+            self.assertLessEqual(size(e),limit("PermissionProposalService",r"encode\(c\).length\(\)>(\d+)"))
+        for key in ("roles","assignments"):
+            self.assertLessEqual(len(catalogue[key]),limit("OufRoleCatalogue",key+r"\(\).size\(\)<=(\d+)"))
+        self.assertLessEqual(sum(len(r["permissions"]) for r in catalogue["roles"]),
+                             limit("OufRoleCatalogue",r"grants.size\(\)<=(\d+)"))
+        for r in catalogue["roles"]:
+            self.assertLessEqual(len(r["permissions"]),limit("OufRoleCatalogue",r"permissions\(\).size\(\)<=(\d+)"))
+        self.assertNotIn("authority.override",{g["capabilityId"] for g in proposal["members"]})
+        auth.check_installation(proposal["arguments"])
+        with self.assertRaises(ValueError):
+            auth.check_installation(dict(proposal["arguments"],entries=entries*4))
+
+    @unittest.skipUnless(ONBOARDING.is_dir(),"Richiede bytecode Onboarding")
+    def test_effective_producer(self):
+        from tools.site_profile import endpoints
+        src = ONBOARDING/"target/classes"
+        if not src.is_dir() and not os.getenv("GITHUB_ACTIONS"):
+            self.skipTest("Bytecode non compilato")
+        classes = {}
+        for name in endpoints.REFERENCE_CLASSES:
+            files = list(src.rglob(name+".class"))
+            self.assertEqual(len(files),1,name)
+            classes[files[0].relative_to(src)] = files[0].read_bytes()
+        for broken in (None,b"ReferenceKeysV1",b"REFERENCE_PREVIEW",b"ReferenceCandidatesV1",b"find",b"verify",b"offer"):
+            archive = io.BytesIO()
+            with lab.zipfile.ZipFile(archive,"w") as jar:
+                for file,data in classes.items():
+                    if broken and file.stem == ("ReferenceReview" if broken in (b"find",b"offer") else "ReferenceDiscovery"):
+                        self.assertIn(broken,data)
+                        data = data.replace(broken,b"x"*len(broken))
+                    jar.writestr("BOOT-INF/classes/"+file.as_posix(),data)
+            if broken:
+                with self.assertRaisesRegex(ValueError,"Riferimenti"):
+                    endpoints.inventory("onboarding",archive.getvalue(),{})
+            else:
+                endpoints.inventory("onboarding",archive.getvalue(),{})
+
 
 class FirstInstall(unittest.TestCase):
     def test_functional_profile_uses_live_bundle_only_when_enabled(self):

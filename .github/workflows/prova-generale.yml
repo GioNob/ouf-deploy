@@ -71,11 +71,33 @@ jobs:
 
   contratti:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    env:
+      PGHOST: 127.0.0.1
+      OUF_UDP_LAKE_REQUIRED: "false"
+      PGUSER: postgres
+      PGPASSWORD: ci-only-password
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Prepara tre basi di prova separate per i collegamenti
+        run: |
+          for database in ouf_semantic ouf_onboarding ouf_udp; do
+            createdb "$database"
+          done
+          psql -d ouf_udp -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS postgis'
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
       - name: Confronta i contratti dei commit della distinta
         run: |
           python3 -B - <<'PY'
@@ -86,9 +108,43 @@ jobs:
           with TemporaryDirectory() as work:
               artifacts.check_contracts(Path(work))
               env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
-                         OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"))
+                         OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"),
+                         OUF_ONBOARDING_SOURCE=str(Path(work)/"onboarding"))
+              from xml.etree import ElementTree
+              # Exercise the producer on an empty DB. Class presence cannot prove discovery.
+              suites = {
+                  "semantic": ("SEM", "ReferenceCandidatesTest,ReferenceCandidatesRuntimeTest,ReferenceDefinitionApiTest"),
+                  "udp": ("UDP", "ReferenceKeysTest,ReferenceKeysPostgresTest,ReferenceIngressTest,LotReferencesServingTest,"
+                                 "LotReferencesProcessTest,LotCsvVersionScaleTest#frozenReferencePagesRecheckVisibility+governedReferencesResumeAndDecideAtomically"),
+                  "onboarding": ("ONB", "ReferenceDiscoveryTest,ReferencePostgresTest,ReferenceDoubtsTest,"
+                                        "ReferenceBindingTest,ReferenceReviewTest,ReferenceThsApiTest"),
+              }
+              for service, (prefix, classes) in suites.items():
+                  cwd = Path(work)/service
+                  db = "OUF_"+prefix+"_DB_"
+                  settings = dict(os.environ)
+                  settings.update({db+"URL":"jdbc:postgresql://127.0.0.1:5432/ouf_"+service,
+                                   db+"USER":env["PGUSER"], db+"PASSWORD":env["PGPASSWORD"]})
+                  for command in (["bash","scripts/install-authorization-sdk.sh"],
+                                  ["mvn","-B","-ntp","-Dtest="+classes,"-Dsurefire.failIfNoSpecifiedTests=true","test"]):
+                      if subprocess.run(command,cwd=cwd,env=settings,timeout=1000,
+                                        stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT).returncode:
+                          raise SystemExit("Prove collegamenti fallite in "+service+" ("+command[0]+")")
+                  for name in classes.split(","):
+                      name = name.split("#")[0]
+                      report, = (cwd/"target/surefire-reports").glob("TEST-*."+name+".xml")
+                      cases = ElementTree.parse(report).findall("testcase")
+                      if not cases or any(c.find("skipped") is not None for c in cases):
+                          raise SystemExit("Prova non eseguita "+name)
+                      print(name,len(cases),"OK",flush=True)
+              subprocess.run(["node","--test","tests/browser/references.test.cjs"],cwd=Path(work)/"onboarding",
+                             check=True,stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
+              subprocess.run([sys.executable,"-B","-m","unittest","test_prova_generale.ReferenceInstallation",
+                              "test_prova_generale.FirstReference"],env=env,check=True)
+
               subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
                               "test_gateway_release.PublishedGateway.test_reference_delivery",
+                              "test_gateway_release.PublishedGateway.test_published_reference_script",
                               "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
                               "test_gateway_release.PublishedGateway.test_internal_review_denials",
                               "test_gateway_release.PublishedGateway.test_selectors",
@@ -102,11 +158,16 @@ jobs:
       fail-fast: false
       matrix:
         prova: [tls, funzionale, estensioni]
+        ordine: [source, target]
+        exclude:
+          - {prova: tls, ordine: target}
+          - {prova: estensioni, ordine: target}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
       STEP: tests/integration/prova_step.sh
       PROVA: ${{ matrix.prova }}
+      OUF_REFERENCE_ORDER: ${{ matrix.ordine }}
     # Each runner owns its engine, receipts, IAM and CA. No live state crosses jobs.
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -213,7 +274,7 @@ jobs:
         if: failure()
         timeout-minutes: 1
         with:
-          name: diagnostica-${{ matrix.prova }}-${{ github.run_attempt }}
+          name: diagnostica-${{ matrix.prova }}-${{ matrix.ordine }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/status.json
           retention-days: 1
           if-no-files-found: warn

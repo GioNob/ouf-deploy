@@ -17,9 +17,12 @@ def observe_versions(pilot):
     # The source card and file picker may show originals to their owner.
     # No private cell is permitted in a destination, a difference, a public
     # representation, an error, a response header or the chatbot.
+    sample = pilot.sample
+    indexes = [sample.header.index(k) for k in (path.KEY,path.PRIVATE) if k in sample.header] + [-1]
     markers = {str(n):value for n,value in enumerate(dict.fromkeys(
-        row[i] for row in pilot.sample.rows for i in (0,4,-1) if row[i]))}
+        row[i] for row in sample.rows for i in indexes if row[i]))}
     private = Finder(markers)
+    citations = Finder({str(i):row[sample.header.index(path.LABEL)] for i,row in enumerate(sample.rows)})
 
     def observe(url, response):
         if not url.startswith(pilot.base+"/"):
@@ -29,6 +32,10 @@ def observe_versions(pilot):
         selection = route == path.REVIEW and any(
             action in ("destinations","rename") for action in parse_qs(page.query).get("view",()))
         require(not private.find(json.dumps(dict(response.headers))), "Intestazione riservata")
+        if "/references" in route or "/reference-doubts/" in route:
+            require(not citations.find(json.dumps(dict(response.headers))), "Intestazione con citazione")
+            if not (route.endswith("/references/preview") and response.status_code == 200):
+                require(not citations.find(response.content), "Citazione fuori anteprima")
         if (selection or response.status_code >= 400 or route == "/mcp" or route.startswith("/opendata/")
                 or "/csv-version/" in route or "/destinations/" in route or "/references" in route
                 or "/reference-doubts/" in route or route == path.OPEN+"/preview"):

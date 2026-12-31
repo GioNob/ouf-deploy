@@ -536,11 +536,17 @@ def controls(site, urls):
     a = site["access"]
     rows = channels.catalogue("$CSV")
     if first_features.enabled("references"):
-        from tools.privileged_executor.gateway_policy import REFERENCE_BASE, REFERENCE_READ, REFERENCE_ROUTES
+        from tools.privileged_executor.gateway_policy import (
+            REFERENCE_BASE, REFERENCE_READ, REFERENCE_ROUTE, REFERENCE_ROUTES, REFERENCE_SCOPES)
         required = {REFERENCE_BASE:"REFERENCES", REFERENCE_BASE+"/preview":"REFERENCE_PREVIEW",
                     REFERENCE_ROUTES[REFERENCE_READ].paths[0]:"REFERENCE_DEFINITION"}
-        require(all(rows.get(path, {}).get("operation") == op for path, op in required.items()),
-                "Riferimenti: operazioni del produttore assenti dal contratto rotte")
+        for path, op in required.items():
+            rid = REFERENCE_READ if op == "REFERENCE_DEFINITION" else REFERENCE_ROUTE + (
+                "-preview" if op == "REFERENCE_PREVIEW" else "")
+            rule = rows.get(path, {})
+            require(rule.get("operation") == op and rule.get("producer") == "ONBOARDING"
+                    and rule.get("scope") == REFERENCE_SCOPES[rid][0],
+                    "Riferimenti: operazioni del produttore assenti dal contratto rotte")
     routes = []
     for path, rule in rows.items():
         if not control_enabled(rule["operation"]):

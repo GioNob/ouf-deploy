@@ -83,6 +83,20 @@ def reference(name, body, ths, owner="ONBOARDING_OWNER_KEY", receipt="UDP_OWNER_
     if name not in p.REFERENCE_SCOPES:
         labels["ouf-capability"] = "reference.doubt." + ("decide" if name.endswith("-decide") else "read")
         return
+    if name in (p.REFERENCE_READ,p.REFERENCE_ROUTE+"-preview"):
+        kind = "Candidates" if name == p.REFERENCE_READ else "Keys"
+        base = Path(__file__).parent/"fixtures/reference-discovery"
+        request = "Reference"+kind+"V1"
+        doc = json.loads((base/(request+".json")).read_bytes())
+        properties = dict.fromkeys(doc,{})
+        properties["contract"] = {"const":request}
+        if "binding" in doc:
+            keys = doc["binding"]
+            properties["binding"] = dict(properties=dict.fromkeys(keys,{}),required=list(keys),additionalProperties=False)
+        variant = dict(properties=properties,required=list(doc),additionalProperties=False)
+        old = dict(properties={"samples":{"maxItems":0}} if kind == "Keys" else {})
+        plugins["request-validation"] = dict(max_req_body_size=1<<20,body_schema=dict(oneOf=[old,variant]))
+        plugins["serverless-pre-function"]["functions"].append(request)
     scopes = p.REFERENCE_SCOPES[name]
     labels["ouf-capability"] = scopes[int(name == "ths-reference-doubts-decide")]
     labels["ouf-caller"] = "onboarding-or-udp" if name == p.REFERENCE_READ else "onboarding"
@@ -92,6 +106,8 @@ def reference(name, body, ths, owner="ONBOARDING_OWNER_KEY", receipt="UDP_OWNER_
         labels.update({"ouf-delegation-key-env":owner, "ouf-owner-key-env":receipt})
     plugins["openid-connect"] = dict(ssl_verify=True, bearer_only=True, required_scopes=scopes)
     plugins["serverless-post-function"] = dict(functions=["guard"])
+    if name in (p.REFERENCE_READ,p.REFERENCE_ROUTE+"-preview"):
+        plugins["serverless-post-function"]["functions"].append("Reference"+kind+"PageV1")
     plugins["proxy-rewrite"] = dict(uri=body["uri"])
 
 

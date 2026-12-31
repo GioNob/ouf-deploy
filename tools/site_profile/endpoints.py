@@ -13,6 +13,10 @@ from .first_features import check_reference_condition, switches
 MVC = "Lorg/springframework/web/bind/annotation/"
 
 
+REFERENCE_CLASSES = ("ReferenceScheduler", "ReferenceDelivery", "ReferenceReview",
+                     "ReferenceDiscovery", "ReferencePreparation", "ReferenceThsApi")
+
+
 def reference_guard(pool, refs, owner, code):
     """Recognize javac's positive Boolean getProperty conjunct and early return."""
     if not {"<init>", "tick"} <= code.keys():
@@ -103,8 +107,8 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
             elif name == "Code" and (producer or feed and method in ("<init>", "tick")):
                 number(4)
                 size = number(4)
-                require(stream.tell()+size <= end and method not in code, "LotReferenceFeed o produttore: metodo ambiguo")
-                code[method] = stream.read(size)
+                require(stream.tell()+size <= end and (producer or method not in code), "LotReferenceFeed o produttore: metodo ambiguo")
+                code[method] = code.get(method, b"") + stream.read(size)
             stream.seek(end)
         return result
 
@@ -150,25 +154,60 @@ def annotations(raw, *, feed=False, adapters=None, producer=None):
         expected = {first_features.REFERENCE_PRODUCER, "ouf.onboarding.row-model.enabled",
                     "ouf.onboarding.row-model.v2-enabled"}
         kind = "Component"
-        if producer == "ReferenceReview":
-            kind = "Service"
+        if producer in ("ReferenceReview", "ReferencePreparation", "ReferenceThsApi"):
+            kind = {"ReferenceReview":"Service", "ReferenceThsApi":"RestController"}.get(producer, kind)
             expected.add("ouf.authorization.ths.enabled")
-        require("Lorg/springframework/stereotype/"+kind+";" in cls and condition.get("havingValue") == "true"
-                and set(condition.get("name", [])) == expected, "Riferimenti: produttore senza condizione conforme")
+        stereotype = MVC if producer == "ReferenceThsApi" else "Lorg/springframework/stereotype/"
+        require(producer == "ReferenceDiscovery" or (stereotype+kind+";" in cls and condition.get("havingValue") == "true"
+                and set(condition.get("name", [])) == expected), "Riferimenti: produttore senza condizione conforme")
         # Require the actual invokevirtual instruction, not a string or an unused class.
         calls = set()
+        by_method = {name:set() for name in code}
         for i, row in refs.items():
-            if row[0] == 10 and any(b"\xb6"+i.to_bytes(2, "big") in body for body in code.values()):
-                calls.add((pool[refs[row[1]][1]].rsplit("/", 1)[-1], pool[refs[row[2]][1]]))
+            if row[0] != 10:
+                continue
+            target = pool[refs[row[1]][1]].rsplit("/", 1)[-1], pool[refs[row[2]][1]]
+            for name, body in code.items():
+                if any(bytes([op])+i.to_bytes(2, "big") in body for op in (0xb6, 0xb7, 0xb8)):
+                    calls.add(target)
+                    by_method[name].add(target)
+
+        def invokes(method, *targets):
+            return set(targets) <= by_method.get(method, set())
+
+        def literal(method, value):
+            return any(row[0] == 8 and pool[row[1]] == value and (
+                (i < 256 and bytes([0x12,i]) in code.get(method,b""))
+                or b"\x13"+i.to_bytes(2,"big") in code.get(method,b"")) for i,row in refs.items())
+
         if producer == "ReferenceScheduler":
-            require(("ReferenceDelivery", "drain") in calls and "tick" in code
+            require({("ReferenceDelivery","drain"), ("ReferenceScheduler","index"),
+                     ("ReferenceDiscovery","register")} <= calls and "tick" in code
                     and any("Lorg/springframework/scheduling/annotation/Scheduled;" in m for m in methods),
                     "Riferimenti: produttore senza esecuzione periodica")
         elif producer == "ReferenceReview":
-            require({"list", "preview", "decide"} <= code.keys()
-                    and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls
+            require(invokes("list", ("ReferenceDiscovery","find"), ("ReferenceOptions","offer"),
+                            ("ReferenceOptions","page"))
+                    and invokes("prepare", ("ReferencePreparation","prepare"))
+                    and invokes("decide", ("ReferencePreparation","publish"))
+                    and "preview" in code and ("ReferenceDiscovery","recheck") in calls
                     and any("insert into ouf_onboarding.csv_reference_delivery(" in text for text in pool.values()),
                     "Riferimenti: produttore senza anteprima o registrazione della regola")
+        elif producer == "ReferenceDiscovery":
+            require(literal("query","ReferenceKeysV1") and literal("candidates","ReferenceCandidatesV1")
+                    and invokes("find", *((producer, op) for op in ("query","pages","match","verify")),
+                                ("ReferenceOptions","validateOption"))
+                    and invokes("verify", (producer,"query"), (producer,"pages"))
+                    and invokes("candidates", (producer,"pages"))
+                    and literal("pages","REFERENCE_PREVIEW") and literal("pages","REFERENCE_DEFINITION")
+                    and invokes("pages", ("RowControlGateway","reference"))
+                    and (producer, "candidates") in calls and ("CsvHumanDelegation","reference") in calls,
+                    "Riferimenti: mancano ricerca, prova HUMAN o verifica delle chiavi UDP")
+        elif producer == "ReferenceThsApi":
+            require(all(invokes(op, ("ReferenceReview",op)) for op in ("list","prepare","preview","decide")),
+                    "Riferimenti: pagina scollegata dal produttore")
+        elif producer == "ReferencePreparation":
+            require({"prepare","publish"} <= code.keys(), "Riferimenti: pubblicazione assente")
         else:
             require("drain" in code and {("RowControlGateway","reference"), ("CsvHumanDelegation","reference")} <= calls,
                     "Riferimenti: produttore senza consegna firmata")
@@ -197,7 +236,7 @@ def inventory(module, content, mains, *, quarantine=False, live=False):
                         "ouf.onboarding.row-model.enabled", "ouf.onboarding.row-model.v2-enabled"},
                     "liveCatalog richiede il produttore di metadati di Onboarding")
         if module == "onboarding" and first_features.enabled("references"):
-            for component in ("ReferenceScheduler", "ReferenceDelivery", "ReferenceReview"):
+            for component in REFERENCE_CLASSES:
                 files = [s for s in jar.namelist() if s.startswith(root) and s.endswith("/"+component+".class")]
                 require(len(files) == 1, "Riferimenti: produttore assente o ambiguo "+component)
                 annotations(jar.read(files[0]), producer=component)
