@@ -2,6 +2,10 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+31 dicembre 2026 - [Task 1356, impostazioni della prima installazione](OUF_IMPOSTAZIONI_1356.md).
+Verifica offline sui sei moduli. Aggiunti tenant dei log protetti, origine THS Semantic e impronta Gateway delle revoche.
+Restano da definire il mittente e lo scope delle revoche di riga, gli ID per la sonda del primo lotto e il fuso delle date Excel. Nessun intervento sul sito.
+
 31 dicembre 2026 - [Task 1329, orologio M8 e banco QEMU](OUF_OROLOGIO_M8_1329.md).
 A5 limita timesyncd attivo a 512 s e conserva l’attesa per sincronizzazione. Il banco sintetico usa una fonte SNTP legata all’host.
 332 prove locali superate e una saltata per permessi POSIX. Da verificare sul server e su VM nuova in Actions e WSL.

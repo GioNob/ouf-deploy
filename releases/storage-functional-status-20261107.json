@@ -5,6 +5,17 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "installerSettings1356": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_IMPOSTAZIONI_1356.md",
+    "offlineTestsPassed": 7,
+    "runtimeChanged": false,
+    "open": [
+      "row-revocation-client-and-scope",
+      "first-lot-source-ids",
+      "excel-source-time-zone"
+    ]
+  },
   "installerClock1329": {
     "dateLocal": "2026-12-31",
     "document": "docs/OUF_OROLOGIO_M8_1329.md",

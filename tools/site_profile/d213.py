@@ -333,6 +333,14 @@ def module_readiness(site, module):
                 attempts=site["attempts"], functionsPath=None, path="/health/ready", acceptStatus=[204])
 
 
+def database_environment(module, host, db):
+    if module == "mcp":
+        return dict(MCP_DATABASE_URL=f"postgresql://{db['role']}@{host}/{db['database']}?sslmode=verify-full")
+    key = "OUF_" + MODULES[module][1] + "_DB_"
+    return {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
+            key+"USER": db["role"]}
+
+
 def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_jar=None, inbox=None):
     row, root = site["modules"][module], site["root"]
     peer = site.get("instanceReceipt")
@@ -411,15 +419,13 @@ def module_profile(site, module, plan, db, folder, staging, ctx=None, inspect_ja
                     binds.append(dict(source=updates, target=updates, mode="dirRo"))
             binding["expectedTail"] = [dict(version=r["version"], checksum=r["checksum"]) for r in rows]
             migration = dict(mode="spring-flyway", rollbackCompatible=False, flyway=binding)
-            db_env = {key+"URL": f"jdbc:postgresql://{host}/{db['database']}?sslmode=verify-full",
-                      key+"USER": db["role"]}
         else:
             rows, target = chatbot(row, facts, folder, staging, inbox)
             binding.update(urlEnv="MCP_DATABASE_URL", version=0)
             migration = dict(mode="dedicated", rollbackCompatible=False, database=binding,
                              command=[command[0], "migrate"], migrations=rows,
                              targetSchemaSha256=target, sqlDirectory=root + "/sql")
-            db_env = dict(MCP_DATABASE_URL=f"postgresql://{db['role']}@{host}/{db['database']}?sslmode=verify-full")
+    db_env = database_environment(module, host, db)
     proposal = peer and bootstrap.proposal(db, peer)
     gen = dict(mode="new", database=db["database"], role=db["role"], observer=site["observer"],
                bootstrapSha256=peer and digest(proposal), environment=db_env, previousWritablePaths=site["origin"].get("paths", []))

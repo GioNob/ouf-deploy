@@ -1951,3 +1951,8 @@ La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e
 Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
 In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
 Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
+
+## 31 dicembre 2026 - [Task 1356, impostazioni della prima installazione](OUF_IMPOSTAZIONI_1356.md).
+Verifica offline sui sei moduli. Aggiunti tenant dei log protetti, origine THS Semantic e impronta Gateway delle revoche.
+Restano da definire il mittente e lo scope delle revoche di riga, gli ID per la sonda del primo lotto e il fuso delle date Excel. Nessun intervento sul sito.
+Sette prove mirate superate. Registro dei vuoti verificato per modulo.
