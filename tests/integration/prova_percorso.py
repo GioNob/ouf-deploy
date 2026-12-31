@@ -1254,6 +1254,21 @@ class Pilot:
         self.mark("conferma")
 
 
+    def reserved(self, nxt, selector, reopen):
+        """No column is open: the chat gives neither data nor count, and says where the person can open them."""
+        message = nxt.get("userMessage") or ""
+        require(nxt["action"] == "BLOCKED" and nxt["reasonCode"] == "CSV_DATA_RESERVED"
+                and self.base+DATA+"?practice="+self.practice[1] in message
+                and all("«"+k+"»" in message for k in self.sample.header[:-1]), "Dati riservati in chat")
+        progress = visible_progress(self, self.get(REVIEW+"api/"+self.challenge))
+        receipt = (selector["sourceId"], selector["publicationRef"], None, 1, None, progress["represented"])
+        require(progress["publicationRef"] == receipt[1] and receipt[-1] == len(self.sample.accepted)
+                and self.receipt in (None,receipt), "Ricevuta del campione riservato")
+        self.receipt = receipt
+        self.next_step = None
+        self.mark("riapertura" if reopen else "visibile")
+        self.remember()
+
     def chat_counts(self, message):
         # MCP can shorten the message. Keep evidence of the counts only.
         for entered,held in re.findall(r"Righe(?: del file)?: (\d+) caricat[ae], (\d+) ferm[ae]\.",message):
@@ -1344,6 +1359,9 @@ class Pilot:
                 self.catalog_progress(nxt)
             if self.sample.terms and self.approved:
                 self.chat_counts(nxt.get("userMessage") or "")
+            if self.sample.restricted and name == SEARCH:
+                self.reserved(nxt, selector, reopen)
+                return
             if nxt["action"] == "BLOCKED" and nxt.get("reasonCode") in (
                     "CSV_RUN_HELD","CSV_INVALID","CSV_BLOCKED","CSV_LOT_STOPPED",
                     "EXECUTION_BLOCKED","HELD","REJECTED","REVOKED","CANCELLED"):

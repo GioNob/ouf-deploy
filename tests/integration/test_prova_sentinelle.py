@@ -208,6 +208,27 @@ class IntegrationTests(unittest.TestCase):
                   SimpleNamespace(status_code=200,headers={},content=json.dumps(response).encode()))
         self.assertIn(("csv","caricamento","ths_scheda","colonna","FUGA"),p.audit.issues)
 
+    def test_restricted_ends_without_data_or_count(self):
+        p = self.pilot()
+        p.sample = check.Sample("csv",restricted=True)
+        practice = "12345678-1234-4234-8234-123456789abc"
+        p.practice, p.receipt, p.challenge = ("fonte",practice), None, "scheda"
+        p.mark, p.remember, p.get = Mock(), Mock(), Mock()
+        progress = dict(publicationRef="lotto",represented=len(p.sample.accepted))
+        message = " ".join("«"+k+"»" for k in p.sample.header[:-1])+" "+p.base+check.path.DATA+"?practice="+practice
+        reply = dict(action="BLOCKED",reasonCode="CSV_DATA_RESERVED",userMessage=message)
+        selector = dict(sourceId="fonte",publicationRef="lotto")
+        with patch.object(check.path,"visible_progress",return_value=progress):
+            p.reserved(reply,selector,False)
+            self.assertEqual((p.receipt[1],p.receipt[-1]),("lotto",len(p.sample.accepted)))
+            p.reserved(reply,selector,True)
+            self.assertEqual([c.args[0] for c in p.mark.call_args_list],["visibile","riapertura"])
+            # A count, a silent stop or a missing page are failures.
+            for wrong in (dict(reply,action="DONE",reasonCode="READ_VERIFIED"),
+                          dict(reply,userMessage="Dati riservati."), dict(reply,userMessage=message.replace("«cap»",""))):
+                with self.assertRaises(ValueError):
+                    p.reserved(wrong,selector,False)
+
     def test_date_in_projection_comes_from_the_fixture(self):
         sample = check.Sample("csv",single=True)
         page = [[r[1],"2025-03-"+r[3][:2] if i else ""] for i,r in enumerate(sample.accepted)]
