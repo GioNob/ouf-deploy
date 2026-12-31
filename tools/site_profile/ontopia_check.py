@@ -31,7 +31,7 @@ with head as (
  select publication_set_id,publication_no from ouf_sem.semantic_publication_set
  where status='PUBLISHED' order by publication_no desc limit 1
 ), live as (
- select l.*,o.catalog_hash,o.state,o.generation,o.event_id,o.destination_hash
+ select l.*,o.catalog_hash,o.state,o.last_error,o.generation,o.event_id,o.destination_hash
  from ouf_sem.row_model_live_catalog l join ouf_sem.row_model_catalog_outbox o
  using(tenant_id,epoch,publication_set_id)
  where l.tenant_id=:'tenant' order by l.epoch desc limit 1
@@ -43,7 +43,9 @@ with head as (
  where b.tenant_id=:'tenant' and b.is_current
 )
 select json_build_object(
- 'frame',(select json_build_array(configuration_digest,generation,state,urgent) from ouf_sem.discovery_frame),
+ 'frame',(select json_build_array(configuration_digest,generation,
+     case when state='DRAINING' and deadline<=clock_timestamp() then 'DRAIN_FAILED' else state end,
+     urgent) from ouf_sem.discovery_frame),
  'external',exists(select from ouf_sem.discovery_attempt where provider_id<>'ONTOPIA_MIRROR'),
  'head',(select publication_set_id from head),
  'preserved',(select h.publication_no>r.publication_no and exists(
@@ -69,8 +71,7 @@ select json_build_object(
  'release',(select json_build_array(manifest_sha256,source_commit,frame_generation,policy_ref,
                                     publication_set_id,namespaces,admission_rules) from release),
  'live',(select row_to_json(live) from live),
- 'maps',(select json_agg(json_build_array(m.semantic_id,v.revision_id,v.definition_json)
-                         order by m.semantic_id collate "C") from head
+ 'maps',(select json_agg(json_build_array(m.semantic_id,v.revision_id,v.definition_json)) from head
    join ouf_sem.semantic_publication_member m using(publication_set_id)
    join ouf_sem.artifact_revision v using(revision_id)
    join ouf_sem.artifact_active_revision ar using(artifact_id,revision_id)
@@ -104,7 +105,7 @@ select coalesce(json_agg(distinct leaf->'codelist'),'[]'::json) from ouf_udp.lot
  join ouf_udp.lot_installation i using(bundle_ref)
  cross join lateral jsonb_array_elements(p.bundle->'include') leaf
  where p.tenant_id=:'tenant' and p.source_id=:'source' and p.bundle_ref=:'bundle'
- and p.enabled and not p.revoked and leaf->'codelist' is not null
+ and p.enabled and not p.revoked and leaf->'codelist' ? 'rule'
 """
 INGESTION = """
 select json_build_object(
@@ -154,21 +155,41 @@ def wait_for(condition, message):
         raise TimeoutError(message)
 
 
+def valid_day(day):
+    if day is None:
+        return True
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        return False
+    try:
+        # LocalDate permits year zero. Validate it in the same Gregorian cycle.
+        date.fromisoformat("0400"+day[4:] if day.startswith("0000") else day)
+        return True
+    except ValueError:
+        return False
+
+
 def samples(rows, today):
     require(rows and len(rows) == len(dict(rows)), "Voci Comuni mancanti o duplicate")
     result = {}
     for iri, intervals in rows:
-        # V3 retains ambiguous and invalid intervals. They cannot witness either case.
-        if len(intervals) != 1:
+        # CodelistV2Contract.Anomalies.period counts empty intervals separately.
+        # One invalid interval invalidates the whole concept, even beside a valid one.
+        usable = []
+        for period in intervals:
+            start, end = period["from"], period["until"]
+            if (not all(valid_day(day) for day in (start, end))
+                    or start is not None and end is not None and start > end):
+                usable.clear()
+                break
+            if start is None or start != end:
+                usable.append(period)
+        if len(usable) != 1:
             continue
-        period, = intervals
-        try:
-            start = date.fromisoformat(period["from"]) if period["from"] else date.min
-            end = date.fromisoformat(period["until"]) if period["until"] else date.max
-        except ValueError:
-            continue
-        if start < end and start <= today and (period["from"] or period["until"]):
-            result.setdefault("historical" if end <= today else "current", dict(iri=iri, interval=period))
+        period, = usable
+        start, end = period["from"], period["until"]
+        if (start is None or start <= today.isoformat()) and (start or end):
+            historical = end is not None and end <= today.isoformat()
+            result.setdefault("historical" if historical else "current", dict(iri=iri, interval=period))
         if len(result) == 2:
             return result
     raise ValueError("Manca un Comune storico o attuale con intervallo verificabile")
@@ -190,12 +211,12 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
     wait_for(row["frame"], "Frame")
     returning = delivery.get("returning", False)
     frame = successor["frameGeneration"] + 1 + int(returning) if successor else (current["frameGeneration"] if current else 0)
+    if row["frame"] in ([delivery["frame"], frame, state, False] for state in ("DRAINING", "DRAINED")):
+        raise TimeoutError("Cambio frame Semantic")
     require(row["frame"] == [delivery["frame"], frame, "ACTIVE", False], "Frame inatteso")
     live = row["live"]
     # Attempts are generation-specific in V58. BLOCKED is retried by
     # Semantic. Only the materialized publication and outbox prove success.
-    if not successor and live:
-        require(live["state"] not in ("BLOCKED", "EXHAUSTED"), "Outbox non consegnabile")
     if successor and not returning and (not row["release"] or row["release"][0] != pin):
         raise PendingRelease("Pubblicazione D-180")
     wait_for(row["release"] and live, "Pubblicazione D-180")
@@ -217,6 +238,10 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
     unchanged = retained and live["state"] == "BASELINE"
     if current and live["state"] == "BASELINE":
         unchanged = current.get("eventState") == "BASELINE" and current["eventId"] == live["event_id"]
+    # RowModelOutbox.claim also resumes legacy EXHAUSTED and ordinary BLOCKED.
+    require(live["state"] in ("BASELINE", "READY", "CLAIMED", "ACKED", "BLOCKED", "EXHAUSTED")
+            and not (live["state"] == "BLOCKED" and (live["last_error"] or "").startswith("HELD_")),
+            "Outbox non consegnabile")
     require(unchanged or live["state"] != "BASELINE", "Prima pubblicazione senza evento Onboarding")
     wait_for(live["publication_set_id"] == row["head"] and (unchanged or live["state"] == "ACKED"), "ACK Onboarding")
     require(live["destination_hash"] == delivery["destinationSha256"], "Destinazione ACK discordante")
@@ -224,7 +249,8 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
             "Revisioni o generazione D-180 non conservate")
     catalog["publicationSetId"] = row["head"]
     # LiveCatalog.derive carries independent local value maps into the new set.
-    for iri, revision, definition in row.get("maps") or []:
+    # Comparator.comparing(Published::iri) uses UTF-16 code units, unlike COLLATE "C".
+    for iri, revision, definition in sorted(row.get("maps") or [], key=lambda m: m[0].encode("utf-16-be")):
         catalog["valueMaps"].append(dict(valueMapRef=iri+"@"+row["head"], revisionId=revision,
             targetVocabulary=definition["targetVocabulary"], definitionSha256=hash_json(definition)[7:],
             definition=definition))
@@ -234,7 +260,9 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
     require(set(row["terms"] or []) == set(policy["terms"]), "Termini del perimetro non attivi")
     wait_for(row["run"], "Avvio indici")
     run, generation, state, third, serving = row["run"]
-    require(state != "BLOCKED" and third and generation == "sha256:"+live["generation"], "Generazione indici")
+    # A current BLOCKED run can be claimed again. Retired runs are excluded by is_current.
+    require(state in ("PENDING", "BUILDING", "PAUSED", "BLOCKED", "DONE")
+            and third is True and generation == "sha256:"+live["generation"], "Generazione indici")
     wait_for(state == "DONE" and serving, "Costruzione indici")
     indices = {}
     for scheme in row["schemes"] or []:

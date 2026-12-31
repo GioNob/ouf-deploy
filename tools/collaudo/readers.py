@@ -267,11 +267,10 @@ ROLLBACK;""")
             if not rows:
                 raise TimeoutError
             expect(len(rows) == 1, "ricevuta ambigua, verificare la pratica e il lotto")
-            return rows[0]
+            return campione.witness(module, rows[0], expect)
 
         visible = observe("onboarding", campione.PRACTICE, practice)
         lot, outcome, publication, sequence = visible
-        expect(all(visible), "pratica visibile incompleta")
         generation = observe("udp", campione.PROMOTED, lot)
         if observe("onboarding", campione.PRACTICE, practice) != visible:
             raise TimeoutError

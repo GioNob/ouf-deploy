@@ -32,6 +32,16 @@ class Operazioni(unittest.TestCase):
         self.assertEqual(sum(r.level for r in rows.values()), 1)
         self.assertIn("5000", rows["TERM_PLAN"].cause)
 
+    def test_csv_discovery_wait(self):
+        # MCP 18b09258 csv_live_delivery.go:369-373,427-440 e operational_awareness.go:100-106.
+        sql = owners.probes("mcp")["CSV_DISCOVERY_WAIT"]
+        for item in ("{pipeline,LiveIncidents}", "incident ? 'ID'", "incident ? 'Since'",
+                     "->>'Since'", "order by revision desc limit 1", "IN_REVIEW", "{Continuation,terminal}",
+                     "phase='DRAFT'", "reason_code=''"):
+            self.assertIn(item, sql)
+        with patch.object(owners, "database", return_value={"CSV_DISCOVERY_WAIT":[1,100]}):
+            self.assertEqual(owners.attention("mcp", {}, 200)["CSV_DISCOVERY_WAIT"].level, 1)
+
     def test_long_outage(self):
         mail = Mock(side_effect=monitor.Uncertain)
         for i in range(101):

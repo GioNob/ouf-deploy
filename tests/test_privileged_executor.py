@@ -178,8 +178,8 @@ class SeparateSemantic(unittest.TestCase):
                     destination={"databaseOid": "1"}, targetFrame="2"*64)
         plan = dict(semanticGeneration=pair, template={"Id": "old"})
         source, target = Mock(), Mock()
-        source.query.return_value = [frame]
-        target.query.return_value = [dict(oid="1", generation=0, digest="2"*64)]
+        source.query.return_value = [dict(frame, state="ACTIVE", quiet=True)]
+        target.query.return_value = [dict(oid="1", generation=0, digest="2"*64, state="ACTIVE", quiet=True)]
         target.snapshot.return_value = []
         with (patch.object(db, "generation_profile", return_value={"semanticFrameSha256": "2"*64}),
               patch.object(db, "generation_queue", return_value=target),
@@ -199,7 +199,7 @@ class SeparateSemantic(unittest.TestCase):
             write.assert_not_called()
             self.assertEqual(origin.call_count, 5)
             frame_copy = dict(frame, digest="3"*64)
-            source.query.return_value = [frame_copy]
+            source.query.return_value = [dict(frame_copy, state="ACTIVE", quiet=True)]
             with self.assertRaisesRegex(mandate.Held, "ORIGIN_CHANGED"):
                 db.verify_generation({}, source, plan)
 
