@@ -20,6 +20,8 @@
     "dateLocal": "2026-12-30",
     "status": "OFFLINE_ONLY",
     "tests": ["tests/test_a5_consegna.py", "tests/test_module_release_generation_install.py"],
+    "siteChanged": false
+  },
   "d213PermissionProposal1282": {
     "dateLocal": "2026-12-31",
     "status": "OFFLINE_ONLY",
