@@ -924,6 +924,38 @@ class PathTest(unittest.TestCase):
         self.assertTrue(pilot.feedback(dict(data=dict(status="CHANGES_REQUESTED", items=[entry]))))
         self.assertTrue(pilot.feedback(dict(reviewFeedback=[entry])))
 
+    def test_a_moved_draft_is_read_again(self):
+        step = dict(action="CALL_TOOL",reasonCode="ANALYSIS_CURSOR_EXPIRED",tool=pilot.READ,
+                    arguments=dict(analysisId="a",view="TABLE_DRAFT"))
+        self.assertTrue(pilot.reopened_draft(pilot.WAIT,step,step))
+        for name, change in ((pilot.READ,{}),(pilot.WAIT,dict(reasonCode="ALTRO")),(pilot.WAIT,dict(tool=pilot.DECIDE)),
+                             (pilot.WAIT,dict(arguments=dict(analysisId="a",view="ROW_MODEL"))),
+                             (pilot.WAIT,dict(arguments=dict(analysisId="a",view="TABLE_DRAFT",cursor="c")))):
+            other = dict(step,**change)
+            self.assertFalse(pilot.reopened_draft(name,other,other))
+
+    def test_the_source_key_is_confirmed(self):
+        # MCP cites the saved plan and offers the better column beside it, without its plan.
+        code = "KEY_UNIQUENESS_OR_MINIMALITY"
+        base = dict(analysisId="a",expectedRevision=71,rowAction="PROPOSE")
+        reference = dict(grain="Piano conservato. Invia questo riferimento senza modificarlo.",key=["csvPlan"],
+                         reason="Riprendi il piano confermato.")
+        same = dict(action="CALL_TOOL",tool=pilot.DECIDE,reasonCode=code,
+                    arguments=dict(base,commandKey="1",csvPlan=reference),
+                    userMessage=pilot.SAME_KEY+" Le altre righe restano in quarantena.")
+        better = dict(action="WAIT_FOR_HUMAN",tool=pilot.DECIDE,reasonCode=code,arguments=dict(base,commandKey="2"),
+                      userMessage="Se la persona sceglie l'altra colonna, scrivi il piano con lei.")
+        also = dict(better,action="CALL_TOOL",arguments=dict(base,commandKey="3",csvPlan=reference))
+        step = dict(action="BLOCKED",reasonCode=code)
+        for options in ([same,better],[better,same],[same,also]):
+            self.assertIs(pilot.choose(dict(step,alternatives=options),pilot.PLAN),same)
+        for options in ([better],[same,same],[dict(same,arguments=dict(base,csvPlan=dict(key=["altra"])))]):
+            with self.assertRaises(ValueError):
+                pilot.choose(dict(step,alternatives=options),pilot.PLAN)
+        self.assertTrue(pilot.cited(same["arguments"]))
+        self.assertFalse(pilot.cited(dict(csvPlan=pilot.PLAN)))
+        self.assertFalse(pilot.cited(base))
+
     def test_resume_exact_arguments(self):
         args = dict(resumeArguments={"commandKey":"opaque"})
         step = dict(tool="ouf.wait", arguments=args, pollAfterSeconds=5)

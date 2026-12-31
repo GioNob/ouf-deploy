@@ -42,6 +42,7 @@ INVALID = "31/02/2025"
 PLAN = dict(fields={KEY:dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))},
             grain="Un indirizzo sintetico per riga", key=[KEY],
             reason="Codice locale assegnato dalla fonte. Le collisioni devono restare fuori.")
+SAME_KEY = "Solo se la persona conferma, presenta di nuovo la stessa proposta."
 LIMIT = 1800
 REFERENCE_LIMIT = 20
 SEPARATOR = "|"
@@ -365,6 +366,17 @@ def feedback(obs, omitted=OMIT):
                and item.get("note") == NOTE for item in entries)
 
 
+def reopened_draft(name, nxt, step):
+    args = step["arguments"]
+    return (name == WAIT and nxt.get("action") == "CALL_TOOL" and nxt.get("reasonCode") == "ANALYSIS_CURSOR_EXPIRED"
+            and step["tool"] == READ and args.get("view") == "TABLE_DRAFT" and set(args) == {"analysisId", "view"})
+
+
+def cited(args):
+    """MCP may cite the saved plan instead of repeating it. The reference travels unchanged."""
+    return (args.get("csvPlan") or {}).get("key") == ["csvPlan"]
+
+
 def choose(step, previous, *, replace=False, identity=None):
     """Only complete offered templates. Never derive an operation from free text."""
     options = step.get("alternatives") or [step]
@@ -408,6 +420,11 @@ def choose(step, previous, *, replace=False, identity=None):
         return dict(o, arguments=dict(a, rowClassChoice=dict(a["rowClassChoice"], reason="Address")))
     plans = [o for o in decisions if o["arguments"].get("rowAction") in
              ("PROPOSE", "PROPOSE_LOCAL", "CONTINUE_REVIEW")]
+    if reason == "KEY_UNIQUENESS_OR_MINIMALITY":
+        # Some rows lack the source key on purpose. The person confirms that key, those rows stay in quarantine.
+        o = one([o for o in plans if "csvPlan" in o["arguments"] and o.get("userMessage", "").startswith(SAME_KEY)])
+        require(cited(o["arguments"]) or o["arguments"]["csvPlan"].get("key") == (identity or PLAN)["key"], "Chiave cambiata")
+        return o
     if plans:
         if identity:
             # Exercise the governed material key through the same analysis decision.
@@ -1262,7 +1279,7 @@ class Pilot:
                 require((not self.saved or self.noted) and self.practice in (None,pair) and self.analysis in (None,args["analysisId"])
                         and self.unit == args["unitProfileRef"], "Preparazione di altra pratica")
                 self.practice, self.analysis = pair, args["analysisId"]
-            if name == DECIDE and "csvPlan" in args:
+            if name == DECIDE and "csvPlan" in args and not cited(args):
                 self.plan = args["csvPlan"]
             if name == SEARCH:
                 require(selector in (None,args), "Selettore cambiato")
@@ -1345,6 +1362,8 @@ class Pilot:
                         "Scelta di un altro piano")
             if result.get("isError") and step["tool"] == DECIDE:
                 require(step["arguments"] != args and nxt.get("alternatives"), "Ripetizione comando rifiutato")
+            elif reopened_draft(name,nxt,step):
+                pass  # The draft moved during the wait. MCP asks to read it again from the start.
             elif result.get("isError"):
                 require(body.get("retryable") and step["tool"] == WAIT, "Rifiuto MCP")
                 if name not in (WAIT, READ, SEARCH):
