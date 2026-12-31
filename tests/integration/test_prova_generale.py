@@ -2032,12 +2032,24 @@ with bench.observe(host,"apertura"):
                     lab.connection_limits(self.root, peer)
 
     def test_read_only_audit_propagates_exit(self):
-        with patch("tools.collaudo.main.run") as run, patch("tools.collaudo.report.display"):
-            for code, error in ((0,None),(2,ValueError),(3,ValueError),(75,TimeoutError)):
-                run.return_value = dict(codice=code)
-                with self.assertRaises(error) if error else contextlib.nullcontext():
+        from tools.collaudo import report
+        cases = ((0,None,report.OK,""),(2,ValueError,report.BAD,"rotta assente"),
+                 (3,ValueError,report.UNKNOWN,report.INCOMPLETE),(75,TimeoutError,report.UNKNOWN,report.WAIT))
+        with patch("tools.collaudo.main.run") as run:
+            for code, error, status, why in cases:
+                rows = report.Report("leggi")
+                rows.compare(1,"ruoli",True,"")
+                rows.limit(8,"accesso umano","non eseguito in sola lettura")
+                rows.add(2,"rotta 7",status,why)
+                run.return_value = rows.result()
+                self.assertEqual(run.return_value["codice"],code)
+                with contextlib.redirect_stdout(io.StringIO()) as out, \
+                     self.assertRaises(error) if error else contextlib.nullcontext():
                     lab.collaudo(self.root)
                 run.assert_called_with(self.root,"leggi",bench=True)
+                # prova_step.sh publishes only these lines, so each fault must name its check and cause.
+                told = [x for x in out.getvalue().splitlines() if x.startswith("Motivo collaudo")]
+                self.assertEqual(told,["Motivo collaudo Rotte rotta 7 "+status+" "+why.replace(",", " ")] if error else [])
 
     def test_independent_lot_binds_practice_and_live_batch(self):
         from tools.collaudo.report import Report

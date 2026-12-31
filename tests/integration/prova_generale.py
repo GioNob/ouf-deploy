@@ -904,8 +904,12 @@ def connection_limits(root, peer):
 
 
 def audit_result(doc):
-    from tools.collaudo.report import display
+    from tools.collaudo.report import OK, display
     display(doc)
+    # The filter in prova_step.sh keeps only "Motivo" lines. Report rows hold constant text, never received values.
+    for row in doc["controlli"]:
+        if row["esito"] != OK and not row.get("limite"):
+            reason(" ".join(("collaudo", row["area"], row["punto"], row["esito"], row["motivo"])))
     if doc["codice"] == 75:
         raise TimeoutError
     require(doc["codice"] == 0, "Configurazione diversa dalla distinta")
