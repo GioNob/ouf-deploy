@@ -121,7 +121,7 @@ Su una nuova banca Onboarding vuota, dopo le migrazioni e prima della prima regi
 OUF_D213_ONBOARDING_PGSERVICE="$ONBOARDING_SERVICE" PYTHONPATH=tests python3 -B -m unittest -v test_site_authorization.Authorization.test_empty_onboarding_postgresql
 ```
 
-Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0, poi usa righe sintetiche con il vettore Java di 772 e verifica i rifiuti per chiave, lingue, stato, generazione del worker, frame, candidato, contenuto e audit. Nessuna scrittura o migrazione.
+Su PostgreSQL 17 separato, con migrazioni Semantic applicate e un servizio libpq di sola lettura con TLS verificato, eseguire dalla radice del repository. Il test controlla la compatibilità delle query con lo schema tramite LIMIT 0. Nessuna scrittura o migrazione. Le righe sintetiche con la forma scritta da Semantic e i rifiuti per chiave, lingue, stato, generazione del worker, frame, candidato, contenuto e audit sono in `test_worker_rows`, che la CI esegue sempre su un PostgreSQL vuoto.
 
 ```sh
 OUF_D213_TEST_PGSERVICE="$SEMANTIC_SERVICE" PYTHONPATH=tests python3 -B -m unittest -v test_d213_pipeline.Pipeline.test_worker_postgresql

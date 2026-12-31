@@ -97,9 +97,15 @@ jobs:
           sudo apt-get install -y python3-yaml python3-jsonschema python3-requests
           command -v go
           /usr/bin/openssl version | grep '^OpenSSL 3[.]0[.]'
+      - name: PostgreSQL vuoto per le prove SQL
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres createuser --superuser "$USER"
+          psql -X -qAt -d postgres -c 'select 1'
       - name: Un processo per suite
         env:
           SUITES: ${{ matrix.suites }}
+          OUF_TEST_SQL: dbname=postgres
         run: |
           status=0
           for suite in $SUITES; do
