@@ -124,11 +124,12 @@ class Operazioni(unittest.TestCase):
             paths = [root+"migration/V"+str(i)+"__ok.sql" for i in range(1,count)]
             paths.append(root+"migration/V"+last+"__ok.sql")
             if role == "onboarding":
-                paths[-6:] = [root+"migration/V138__csv_references.sql", root+"migration/V139__csv_reference_discovery.sql",
+                paths[-7:] = [root+"migration/V138__csv_references.sql", root+"migration/V139__csv_reference_discovery.sql",
                               root+"migration/V140__csv_reference_review_pending.sql",
                               root+"migration/V141__csv_discovery_eligibility.sql",
                               root+"migration/V142__csv_discovery_offers.sql",
-                              root+"migration/V143__csv_discovery_publication.sql"]
+                              root+"migration/V143__csv_discovery_publication.sql",
+                              root+"migration/V144__csv_reference_recovery.sql"]
             if role == "udp":
                 paths[93] = root+"lot/V94__lot_row_quarantine.sql"
                 paths[-2:] = [root+"lot/V98__reference_governance.sql", root+"lot/V99__reference_keys.sql"]
