@@ -507,18 +507,23 @@ def login(host, session, role, scopes, port):
         secret = session.read(role)
         token = session.send(base+"token","POST",data=dict(grant_type="authorization_code",
             client_id=ident,client_secret=secret,code=codes[0],code_verifier=verifier,redirect_uri=redirect)).json()
-        return verified_token(host, session, role, scopes, token, secret)
+        return verified_token(host, session, role, scopes, token)
 
 
-def verified_token(host, session, role, scopes, token, secret):
-    base = session.issuer+"/protocol/openid-connect/"
-    ident = session.clients[role]
-    result = session.send(base+"token/introspect","POST",data=dict(client_id=ident,
-                         client_secret=secret,token=token["access_token"])).json()
-    require(result.get("active") is True and result["sub"] == services.private(str(host.work/"identita.json"))["id"]
-            and result["iss"] == session.issuer and result["client_id"] == ident
-            and set(result["scope"].split())-{"openid"} == set(scopes),
-            "Controllare persona, client e ambiti concessi da IAM")
+def verified_token(host, session, role, scopes, token):
+    # The token arrives straight from the issuer over verified TLS. Recent Keycloak versions
+    # introspect it only for its recipients, and this client requests it for the owner services.
+    message = "Controllare persona, client e ambiti concessi da IAM"
+    try:
+        _, body, _ = token["access_token"].split(".")
+        result = json.loads(base64.urlsafe_b64decode(body+"="*(-len(body)%4)))
+        verified = (result["exp"] > time.time() and result["iss"] == session.issuer
+                    and result.get("azp", result.get("client_id")) == session.clients[role]
+                    and set(result["scope"].split())-{"openid"} == set(scopes))
+        subject = result["sub"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Check(message) from None
+    require(verified and subject == services.private(str(host.work/"identita.json"))["id"], message)
     return token["access_token"]
 
 

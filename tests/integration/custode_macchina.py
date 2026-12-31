@@ -155,7 +155,7 @@ def people(host, plan, initial):
 def login(host, session, role, scopes, port):
     require(role == "ths")
     token = session.authorize(scopes, "amministratore", role, session.public+"/login/oauth2/code/ouf-ths")
-    return ingresso.verified_token(host, session, role, scopes, token, session.read(role))
+    return ingresso.verified_token(host, session, role, scopes, token)
 
 
 def humans(host, initial):

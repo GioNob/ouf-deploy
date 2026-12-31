@@ -1,4 +1,5 @@
 """D-238. Solo file sintetici e doppi, nessun accesso a servizi o motori."""
+import base64
 import hashlib
 import io
 import json
@@ -784,12 +785,14 @@ class Custody(unittest.TestCase):
         ingresso.save(self.work/"identita.json", dict(id=uid, roles=["amministratore"]))
         session = Mock(public="public", issuer="issuer", clients=dict(ths="client"))
         scopes = [ingresso.step.ADMIN]
-        result = dict(active=True, sub=uid, iss=session.issuer, client_id="client", scope=" ".join(scopes))
-        session.authorize.return_value = dict(access_token="issued")
-        session.send.return_value.json.return_value = result
-        self.assertEqual(custode.login(self.host,session,"ths",scopes,None), "issued")
+        result = dict(sub=uid, iss=session.issuer, azp="client", scope=" ".join(scopes), exp=4102444800)
+        def issued(*_):
+            return dict(access_token="h."+base64.urlsafe_b64encode(json.dumps(result).encode()).decode().rstrip("=")+".s")
+        session.authorize.side_effect = issued
+        self.assertEqual(custode.login(self.host,session,"ths",scopes,None), issued()["access_token"])
+        session.send.assert_not_called()
         session.authorize.assert_called_once_with(scopes,"amministratore","ths","public/login/oauth2/code/ouf-ths")
-        for change in (dict(sub=str(uuid.uuid4())),dict(iss="other"),dict(client_id="other"),dict(scope="")):
+        for change in (dict(sub=str(uuid.uuid4())),dict(iss="other"),dict(azp="other"),dict(scope="")):
             with patch.dict(result,change), self.assertRaises(ingresso.Check):
                 custode.login(self.host,session,"ths",scopes,None)
 
