@@ -108,6 +108,7 @@ class ModuleResume(unittest.TestCase):
                      recovery=dict(reserveMiB=1, services={role:dict(name=role, memoryBytes=row["memory"])}))
         put(self.root/"d213.json", batch)
         host = self.host = services.Host.__new__(services.Host)
+        host.local = True
         host.created = host.live = self.root
         host.compile = lambda path: batch
         self.step = "apertura" if role == "mcp" else "moduli"
