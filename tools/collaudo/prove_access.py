@@ -12,6 +12,7 @@ from uuid import uuid4
 from tools.site_profile import access
 from tools.site_profile.authorization import ADMIN
 from . import gateway, samples
+from .prove_network import reach
 from .readers import decode
 from .report import Drift, OK, UNKNOWN, expect
 from .wire import ADMITTED, REFUSED, UNCLEAR, ResumeLater, entitled, outsider, twin
@@ -176,9 +177,12 @@ class Access:
             with self.report.reading(1, "chatbot "+family):
                 for name in present:
                     row, expected = rows[name], census[name]
-                    if row.get("annotations", {}).get("readOnlyHint") is not True:
+                    if not self.reads(row, expected):
                         continue
                     given = samples.instance(row["inputSchema"])
+                    if given and given.get("view") == "NOTICE":
+                        # A courtesy read answers everybody "nothing to say". Only the full one shows the permission.
+                        given = dict(given, view="SUMMARY")
                     if given is None:
                         continue
                     permission = expected["permission"]
@@ -199,6 +203,12 @@ class Access:
                     break
                 else:
                     self.report.add(1, "chatbot "+family, UNKNOWN, "nessuna lettura riuscita con dati sintetici")
+
+    def reads(self, row, expected):
+        """MCP says so, or its permission does: an answer alone never proves that a tool changes nothing."""
+        hint = row.get("annotations", {}).get("readOnlyHint")
+        return hint is True or hint is None and (
+            self.capabilities.get(expected["permission"], {}).get("operation") in READING)
 
     def http(self, cap):
         """Declared routes for the capability, reads first."""
@@ -382,9 +392,8 @@ class Access:
                     expect(token, "scope dichiarati non concessi al client di servizio, verificare IAM")
 
                     def ask(owner):
-                        endpoint = self.src.listener(table, "gateway", owner).named(
-                            route.host or self.src.site["access"]["privateHost"])
-                        return self.patience(endpoint.call, method, path, {"Authorization": "Bearer "+token}).status
+                        call = reach(self.src, self.src.listener(table, "gateway", owner), route.host)
+                        return self.patience(call, method, path, {"Authorization": "Bearer "+token}).status
                     crossed, own = ask(other), ask(caller)
                     # The owner can refuse an empty question, so a refusal here does not blame the certificate.
                     twin(report, 3, f"{point} usato da {other}", outsider(crossed),

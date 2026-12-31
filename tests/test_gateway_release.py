@@ -688,6 +688,16 @@ class PublishedGateway(unittest.TestCase):
             for rid in surfaces.NEW_SCOPES:
                 self.assertEqual(status[rid], int(stage == "APERTO"))
 
+    def test_the_public_name_travels_over_the_private_one(self):
+        from tools.collaudo.prove_network import reach
+        from tools.collaudo.wire import Endpoint
+        src = Mock(site=dict(access=dict(privateHost="private.test", exchangeHost="exchange.test")))
+        with patch.object(Endpoint, "call", autospec=True) as call:
+            for host, tls, sent in ((None, "private.test", None), ("exchange.test", "exchange.test", None),
+                                    ("api.test", "private.test", "api.test")):
+                reach(src, Endpoint("192.0.2.1", 8443, "private.test", None), host)("GET", "/")
+                self.assertEqual((call.call_args.args[0].host, call.call_args.kwargs.get("host")), (tls, sent))
+
     def test_internal_review_denials(self):
         from tools.collaudo import gateway, prove_network
         from tools.collaudo.report import Report, BAD
@@ -698,7 +708,7 @@ class PublishedGateway(unittest.TestCase):
             inside.named.return_value = inside
             inside.call.return_value.status = status
             report = Report("prova")
-            prove_network.review_denials(rows, inside, "gateway.test", report, lambda f,*a:f(*a))
+            prove_network.review_denials(rows, Mock(site=site), inside, report, lambda f,*a:f(*a))
             from tools.site_profile import surfaces
             count = len(surfaces.NEW_SCOPES) + 2
             calls = {(c.args[0], c.args[1]) for c in inside.call.call_args_list}

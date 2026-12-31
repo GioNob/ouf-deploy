@@ -1,5 +1,6 @@
 """Routes, listening ports and TLS. Requests carry no credential unless the check is about it."""
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 import http.client
 import re
@@ -55,7 +56,16 @@ def external(src, report, patience):
                            "I metadati cambiano con intestazioni fornite dal chiamante")
 
 
-def review_denials(rows, inside, private, report, patience):
+def reach(src, inside, host):
+    """The private listener as its real clients reach it. The Gateway has a certificate for its own names only:
+    the public name, whose certificate is at the ingress, travels as Host over the private one."""
+    access = src.site["access"]
+    if host in (None, access["privateHost"], access["exchangeHost"]):
+        return inside.named(host or access["privateHost"]).call
+    return partial(inside.named(access["privateHost"]).call, host=host)
+
+
+def review_denials(rows, src, inside, report, patience):
     from tools.site_profile.surfaces import NEW_SCOPES
     from tools.site_profile.access import QUARANTINE_ROUTES
     indexed = {r.id:r for r in rows}
@@ -74,7 +84,7 @@ def review_denials(rows, inside, private, report, patience):
                 continue
             method, = route.methods
             headers, data = route.message(method)
-            status = patience(inside.named(route.host or private).call, method, path, headers, data).status
+            status = patience(reach(src, inside, route.host), method, path, headers, data).status
             report.compare(2, point+" senza credenziale", status in (401, 403),
                            "diniego IAM non verificato")
 
@@ -116,7 +126,7 @@ def routes(src, report, patience):
     client = table["rows"]["gateway"]["verify"]
     inside = src.listener(table, "gateway", client)
     if "nativeMode" in src.site["access"].get("control", {}):
-        review_denials(rows, inside, src.site["access"]["privateHost"], report, patience)
+        review_denials(rows, src, inside, report, patience)
     for route in rows:
         if not route.internal:
             continue
@@ -128,7 +138,7 @@ def routes(src, report, patience):
                 continue
             host = route.host or src.site["access"]["privateHost"]
             for method in route.methods:
-                positive = present(patience(inside.named(host).call, method, path).status)
+                positive = present(patience(reach(src, inside, host), method, path).status)
                 status = ask(method, path, host)
                 # With strict SNI, Caddy refuses a Host for the private listener before routing.
                 seen = [REFUSED if status == 421 and "caddy" in src.site.get("recovery", {}) else absent(status)]
