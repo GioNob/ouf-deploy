@@ -1,5 +1,6 @@
 """Un solo giornale per installazione. Ogni effetto segue un'intenzione durevole."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -375,6 +376,15 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
     return 75 if result or pending or (request and items[request].get("due")) else 0
 
 
+@contextmanager
+def renewal_locks(root):
+    import fcntl
+    from tools.platform_restart.identity import maintenance_lock
+    with maintenance_lock(), (root/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Gestione dei certificati OUF")
     parser.add_argument("table", type=Path)
@@ -413,13 +423,12 @@ def main(argv=None):
     if args.action == "stato":
         print(expiry.read(root/"scadenze.json").decode())
         return expiry.summary(root/"scadenze.json", time.time(), table["rows"])
-    import fcntl
     root.mkdir(mode=0o700, exist_ok=True)
     if root.resolve() != root or root.stat().st_uid or root.stat().st_mode & 0o077:
         raise ValueError("Custodia del giornale non valida")
-    from tools.platform_restart.identity import maintenance_lock
-    with maintenance_lock(), (root/"lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    from tools.platform_restart.identity import reserve
+    with ExitStack() as stack:
+        reserve(lambda: stack.enter_context(renewal_locks(root)), wait=args.action in ("rinnova", "ritorna"))
         return cycle(table, root, role, args.action == "ritorna", initial=getattr(args, "iniziale", False))
 
 

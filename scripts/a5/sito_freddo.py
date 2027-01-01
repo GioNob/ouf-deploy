@@ -17,12 +17,12 @@ from capture.contract import Held, canonical, digest_file, read_json, require, s
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from scripts.a5 import machine as m, attese, campione, ripresa
 from tools.platform_restart import identity, recovery
+from tools.platform_restart.identity import LOCK_WAIT
 
 UNITS = Path("/etc/systemd/system")
 BOOT = "ouf-platform-start.service"
 BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
-LOCK_WAIT = 120
 VERIFY_WAIT = 300
 JOURNAL = m.RESTORE
 STAGE = Path("/.ouf-ripristino")
@@ -414,10 +414,13 @@ def gateway_rows(name):
     return rows
 
 
-def catalogue(root, *, verify=False, locked=False):
+def catalogue(root, *, verify=False, locked=False, timer=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
     if not locked:
-        with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
+        with ExitStack() as stack:
+            sources = [dict(executorRoot=identity.EXECUTOR)]
+            identity.reserve(lambda: stack.enter_context(identity.release_locks(sources)),
+                             wait=not (timer or verify))
             return catalogue(root, verify=verify, locked=True)
     from tools.module_release import instance
     from tools.site_profile import keycloak, d213
@@ -623,7 +626,7 @@ def transfer(machine, origin):
     return dict(origin=origin,plan=plan)
 
 
-def backup(cfg, folder):
+def backup(cfg, folder, *, timer=False):
     gen = cfg["generation"]
     root = generation(gen)
     private_dir(root)
@@ -656,7 +659,7 @@ def backup(cfg, folder):
     require(Path(store["root"]).is_relative_to(root) and
             any((Path(store["root"])/store["dataDir"]).iterdir()), "MISSING_STORAGE")
     require(not RESUME.exists(), "RESUME_SITE_FIRST")
-    measured = catalogue(root)
+    measured = catalogue(root, timer=timer)
     sample = cfg["sample"]
     if sample is None:
         sample = campione.choose(read_json(root/"servizi/live/d213.json"))
@@ -666,22 +669,9 @@ def backup(cfg, folder):
     # Refuse the outage if even the allocated source blocks would consume the reserve.
     size = int(command("du","-scx","-B1","--",*info["paths"],timeout=1800).splitlines()[-1].split()[0])
     require(shutil.disk_usage(folder.parent).free > size + (cfg["minFreeMiB"] << 20), "CAPTURE_FREE_SPACE")
-    pin = stopped_copy(cfg, folder, info)
+    pin = stopped_copy(cfg, folder, info, timer=timer)
     cold.verify_archives(folder, pin)
     return pin
-
-
-def reserve(stack):
-    """The guardian and MCP timers hold these locks for moments. The site still runs, so waiting is free."""
-    from tools.platform_restart.identity import maintenance_lock
-    limit = time.monotonic()+LOCK_WAIT
-    while True:
-        try:
-            return stack.enter_context(maintenance_lock(site=True))
-        except BlockingIOError:
-            if time.monotonic() >= limit:
-                raise
-            time.sleep(1)
 
 
 def settle(timers):
@@ -707,10 +697,11 @@ def verify_awake(root, info):
             time.sleep(5)
 
 
-def stopped_copy(cfg, folder, info):
+def stopped_copy(cfg, folder, info, *, timer=False):
     try:
         with ExitStack() as stack:
-            locks = reserve(stack)
+            locks = identity.reserve(lambda: stack.enter_context(identity.maintenance_lock(site=True)),
+                                     wait=not timer, timeout=LOCK_WAIT)
             pin = capture_locked(cfg, folder, info, locks)
             # Il rilascio successivo può partire solo dopo la seconda misura.
             verify_awake(generation(info["generation"]), info)

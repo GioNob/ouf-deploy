@@ -2,6 +2,12 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali.
+Prove di accensione e spegnimento, acquisizione di A2, certificati, posta e copia manuale
+attendono fino a 120 secondi per acquisizione. Il comando notturno resta invariato.
+Verificati localmente contesa, scadenza e rifiuti immediati con tempo simulato.
+Restano da osservare su Linux la concorrenza reale con i timer e il rilascio dei descrittori.
+
 1 gennaio 2027 - Task 1426, archivio A2 per la prova TLS.
 La prova riserva /opt/ouf-a2 solo se assente e lo rimuove alla fine. Il piano precede la
 creazione di MCP. Dopo la risposta HTTP 204 la prova registra CID e impronta del container

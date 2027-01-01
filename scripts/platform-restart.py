@@ -12,6 +12,7 @@ if Path(__file__).is_file():  # Repository entry point. A zipapp already contain
 
 from platform_restart.controller import Controller, incident, receipt, stamp
 from platform_restart.docker import Docker
+from platform_restart.identity import reserve
 from module_release import messages
 from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require, sha
 
@@ -70,7 +71,8 @@ def execute(args):
                     from platform_restart import recovery
                     stop = recovery.request_stop(args.receipts, owner)
                 if args.mode != "status":
-                    fcntl.flock(fd, fcntl.LOCK_EX if args.mode == "auto" else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flags = fcntl.LOCK_EX if args.mode == "auto" else fcntl.LOCK_EX | fcntl.LOCK_NB
+                    reserve(lambda: fcntl.flock(fd, flags), wait=args.mode == "plan")
                 if args.mode == "boot":
                     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 custody(args.profile)

@@ -298,7 +298,7 @@ def reason_code(exc):
     return type(exc).__name__
 
 
-def save_site():
+def save_site(*, timer=False):
     path = ROOT/"tentativo.json"
     previous = reconcile()
     start = time.time()
@@ -309,7 +309,7 @@ def save_site():
     pending = dict(state="RUNNING", since=since, boot=host.current_boot(), pid=os.getpid(), failure=previous.get("failure"))
     save(path, pending)
     try:
-        result = capture()
+        result = capture(timer=timer)
     except Exception as exc:
         if read_json(path)["state"] == "PUBLISHING":
             reconcile()
@@ -326,13 +326,13 @@ def save_site():
     return result
 
 
-def capture():
+def capture(*, timer=False):
     cfg = cipher(config(CONFIG))
     partial = discard_partial()
     previous = list_runs()
     size = sum(p.stat().st_size for p in (ROOT/previous[-1]).glob("*.age")) if previous else 0
     require(shutil.disk_usage(ROOT).free > cfg["minFreeMiB"]*MIB + size, "CAPTURE_FREE_SPACE")
-    pin = host.backup(cfg,partial)
+    pin = host.backup(cfg, partial, timer=timer)
     publish(partial,cfg,pin=pin)
     return status()
 
@@ -630,13 +630,14 @@ def fetch(peer, generation, folder, identity, age, *, expected):
 
 
 @contextmanager
-def locked(*, wait=False):
+def locked(*, wait=False, manual_copy=False):
     import fcntl
     require(os.geteuid() == 0, "ROOT_REQUIRED")
     os.umask(0o077)
     fd = os.open("/srv", os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        flags = fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB)
+        host.identity.reserve(lambda: fcntl.flock(fd, flags), wait=manual_copy)
         yield
     finally:
         os.close(fd)
@@ -657,7 +658,8 @@ def restore_inputs(a):
 
 def before_event(requested):
     if requested:
-        result = run(["salva"])
+        # Le unità già installate eseguono direttamente "salva", senza passare da evento.
+        result = run(["salva"], manual_copy=True)
         require(isinstance(result, dict) and {"pin", "folder", "revision"} <= result.keys(), "NO_BACKUP")
         print(json.dumps(result), flush=True)
         return
@@ -674,7 +676,7 @@ def before_event(requested):
     print("Per fare prima una copia aggiungere --con-copia.", file=sys.stderr)
 
 
-def run(argv):
+def run(argv, *, manual_copy=False):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action",required=True)
     event = subs.add_parser("evento", allow_abbrev=False)
@@ -739,7 +741,7 @@ def run(argv):
         with locked():
             private_dir(ROOT)
             return monitor(a.attesa)
-    with locked(wait=a.action == "riaccendi"):
+    with locked(wait=a.action == "riaccendi", manual_copy=manual_copy):
         if a.action == "controlla-destinazione":
             binary = restore_inputs(a)
             require(not os.path.lexists(ROOT), "EXISTING_BACKUP_CONFIG")
@@ -780,7 +782,7 @@ def run(argv):
                 host.resume()
                 if reconcile().get("state") != "INTERRUPTED":
                     return "Ripresa completata, copia rinviata"
-            return save_site()
+            return save_site(timer=not manual_copy)
         if a.action == "ultima":
             return status()
         return serve(a.action)

@@ -10,6 +10,7 @@ import sys
 import time
 
 from tools.platform_restart.profile import canonical
+from tools.platform_restart.identity import reserve
 from . import monitor, owners, site
 
 CONFIG = Path("/etc/ouf/salute/sito.json")
@@ -101,7 +102,8 @@ def execute(mode, args=None):
     os.umask(0o077)
     STATE.parent.mkdir(mode=0o700, exist_ok=True)
     with (STATE.parent/"lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reserve(lambda: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB),
+                wait=mode in ("configura-posta", "prova-posta"))
         if mode == "configura-posta":
             port = args.porta if args.porta is not None else (587 if args.cifratura == "starttls" else 465)
             configure_mail(args.host, port, args.mittente, args.destinatario, encryption=args.cifratura,

@@ -2023,3 +2023,14 @@ La prova confronta il collegamento del pilota e del titolare temporaneo nei due 
 Verificati offline il piano di installazione e 288 invii MCP. Su 449 prove, 441 superate e 8 saltate.
 Restano il banco e il permesso per la decisione sul singolo gruppo del task 1336.
 [Tabella dei controlli e riscontri](OUF_PERMESSI_COLLEGAMENTI_1425.md).
+
+## 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali
+
+Estesa ai sei percorsi l'attesa della copia a freddo. Il limite è di 120 secondi per acquisizione.
+La copia manuale passa da `evento`. L'unità notturna continua a invocare direttamente `salva`.
+L'ordine resta `/srv` per la copia, poi sito, installazione A2 ed esecutore. La prima misura
+libera A2 prima di prenotare il sito. I certificati liberano A2 se il giornale TLS è occupato.
+La posta usa solo il lucchetto della salute. Uno spegnimento in corso ha precedenza sul piano di avvio.
+
+Le sei prove iniziali hanno riprodotto il problema. Superate 272 prove locali, più 10 della
+suite di rinnovo con una saltata su Windows. Tempo e contesa simulati. Nessuna prova sul sito.
