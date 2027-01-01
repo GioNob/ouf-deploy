@@ -1931,7 +1931,12 @@ def index_groups(source, target, postings, relation):
     citations = list(expected(source,False))
     material = list(expected(target,True))
     for offered, wanted in ((False,citations),(True,material)):
-        require(Counter(tuple(sorted(keys)) for keys in sides[offered].values()) == Counter(wanted),
+        seen = Counter(tuple(sorted(keys)) for keys in sides[offered].values())
+        if seen != Counter(wanted):
+            missing, extra = Counter(wanted)-seen, seen-Counter(wanted)
+            print("Motivo indice","offerta" if offered else "citazione","attese",len(wanted),"presenti",seen.total(),
+                  "mancano",[len(k) for k in missing.elements()],"in piu",[len(k) for k in extra.elements()],flush=True)
+        require(seen == Counter(wanted),
                 "Indici della regola incompleti o discordanti")
     offers = defaultdict(list)
     for obj, (fingerprint,) in sides[True].items():
