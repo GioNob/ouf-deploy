@@ -684,6 +684,16 @@ def reserve(stack):
             time.sleep(1)
 
 
+def settle(timers):
+    """A timer job may already be running. Its timer is stopped and the site still runs, so waiting is free."""
+    limit = time.monotonic()+LOCK_WAIT
+    for unit in timers:
+        while command("systemctl","show",unit[:-6]+".service","-p","ActiveState","--value") not in ("inactive", "failed"):
+            if time.monotonic() >= limit:
+                raise TimeoutError
+            time.sleep(1)
+
+
 def verify_awake(root, info):
     """The archive is complete and the site just restarted. A slow first answer must not discard the copy."""
     limit = time.monotonic()+VERIFY_WAIT
@@ -753,10 +763,7 @@ def capture_locked(cfg, folder, info, locks):
         timers = [u for u in enabled if u.endswith(".timer")]
         if timers:
             command("systemctl","stop",*timers)
-            for unit in timers:
-                state = command("systemctl","show",unit[:-6]+".service","-p","ActiveState","--value")
-                if state not in ("inactive", "failed"):
-                    raise TimeoutError
+            settle(timers)
         sockets = [u for u in enabled if u.endswith(".socket")]
         if sockets:
             command("systemctl","stop",*sockets)

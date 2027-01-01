@@ -171,6 +171,17 @@ class Site(unittest.TestCase):
         self.assertIn(("systemctl","start","ouf-guardian.timer"),log)
         self.assertFalse(marker.exists())
 
+    def test_copy_waits_for_the_running_timer_jobs(self):
+        states = ["active", "activating", "deactivating", "inactive", "failed"]
+        command = self.use(patch.object(host,"command",side_effect=states))
+        sleep = self.use(patch.object(host.time,"sleep"))
+        host.settle(["a.timer","b.timer"])
+        self.assertEqual([c.args[2] for c in command.call_args_list], ["a.service"]*4+["b.service"])
+        self.assertEqual(sleep.call_count, 3)
+        with patch.object(host,"command",return_value="active"), patch.object(host,"LOCK_WAIT",0), \
+                self.assertRaises(TimeoutError):
+            host.settle(["a.timer"])
+
     def test_busy_writer_blocks_before_sealing(self):
         self.use(patch.object(host,"RESUME",self.tmp/"resume"))
         self.use(patch.object(host,"resume"))
