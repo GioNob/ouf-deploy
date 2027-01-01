@@ -53,7 +53,7 @@ def healthy(state, result, last, now):
     return state == "active" and result == "success" and last > 0 and 0 <= now-last <= 90
 
 
-def maintenance(report):
+def maintenance(report, clock=time.monotonic, pause=time.sleep):
     from hashlib import sha256
     from pathlib import Path
     meta = json.loads(read(recovery.DEST/"installation.json"))
@@ -72,10 +72,16 @@ def maintenance(report):
         expect(read(path) == body.encode("ascii") and prop(suffix, "FragmentPath") == str(path)
                and prop(suffix, "NeedDaemonReload") == "no" and not prop(suffix, "DropInPaths"),
                "unità di manutenzione MCP diversa dalla generazione")
-    report.compare(5, "manutenzione MCP abilitata e ultimo ciclo riuscito",
-                   prop("timer", "UnitFileState") == "enabled"
-                   and healthy(prop("timer", "ActiveState"), prop("service", "Result"),
-                               int(prop("service", "ExecMainExitTimestampMonotonic"))/1e6, time.monotonic()),
+
+    def cycled():
+        return prop("timer", "UnitFileState") == "enabled" and healthy(
+            prop("timer", "ActiveState"), prop("service", "Result"),
+            int(prop("service", "ExecMainExitTimestampMonotonic"))/1e6, time.monotonic())
+    # After a start the first cycle may still wait for MCP or for the guardian's lock. The next ones come every minute.
+    end = clock()+150
+    while not (well := cycled()) and clock() < end:
+        pause(5)
+    report.compare(5, "manutenzione MCP abilitata e ultimo ciclo riuscito", well,
                    "timer spento, ciclo fallito o troppo vecchio")
 
 

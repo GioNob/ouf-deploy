@@ -262,6 +262,24 @@ class Human(unittest.TestCase):
                 self.assertEqual(c.writes, [3,4] if bench else [])
                 self.assertEqual(c.current,c.original)
 
+    def test_the_first_cycle_after_a_start_is_awaited(self):
+        import time
+        from tools.collaudo import pages
+        for results, status in ((["exit-code", "success"], "conforme"), (["exit-code"]*99, "difforme")):
+            left, now, report = iter(results), [0], Report("leggi")
+            def show(args, **_):
+                key = args[args.index("--property")+1]
+                return {"UnitFileState": "enabled", "ActiveState": "active",
+                        "ExecMainExitTimestampMonotonic": str(int(time.monotonic()*1e6))}.get(key) or next(left)
+            def pause(seconds):
+                now[0] += seconds
+            with patch.object(pages, "read", return_value=b'{"python":"/usr/bin/python3"}'), \
+                 patch.object(pages.recovery, "maintenance_units", return_value={}), \
+                 patch.object(pages, "expect"), patch.object(pages.subprocess, "check_output", side_effect=show):
+                pages.maintenance(report, lambda: now[0], pause)
+            self.assertEqual(report.rows[-1]["esito"], status)
+            self.assertLessEqual(now[0], 150)
+
     def test_maintenance_stale(self):
         from tools.collaudo import pages
         self.assertTrue(pages.healthy("active", "success", 100, 145))
