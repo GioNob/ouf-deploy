@@ -1209,7 +1209,7 @@ def reference_order(first):
 
 
 def reference_target(source, tag):
-    from prova_percorso import Sample, LABEL, PUBLIC, PLAN, LABEL_PROPERTY, SEPARATOR, REFERENCE_LIMIT
+    from prova_percorso import Sample, LABEL, PUBLIC, PLAN, SEPARATOR, REFERENCE_LIMIT
     # The companion has a material key, never the source's local identifier.
     sample = Sample(single=True, tag=tag)
     sample.header = source.header[1:]
@@ -1229,9 +1229,8 @@ def reference_target(source, tag):
     sample.rows[-2][0] = ambiguous + "\x1f"
     require(len({row[0] for row in sample.rows}) == len(sample.rows), "Identità ripetuta")
     sample.held = 0
-    sample.identity = dict(PLAN,key=[LABEL],reason="Identità confermata sull’intera proprietà.",
-                           fields={LABEL:dict(target=dict(node="record",role="IDENTITY",direction="FORWARD",
-                                                          propertyIri=LABEL_PROPERTY))})
+    # MCP binds the published property and derives IDENTITY. Only LOCAL_KEY takes a target.
+    sample.identity = dict(grain=PLAN["grain"],key=[LABEL],reason="Identità confermata sull’intera proprietà.")
     sample.freeze()
     return sample
 
@@ -1386,11 +1385,43 @@ def hits(result):
     return page["hits"]
 
 
+def related_read(pilot, args, *, access=None, token=None):
+    """Keep the caller, direction and cursor across an MCP wait."""
+    from prova_percorso import WAIT, poll_delay, rejected_arguments
+    tool, sent = RELATED, args
+    while True:
+        if access is None:
+            result = pilot.rpc("tools/call",name=tool,arguments=sent)
+        else:
+            status,result = access.rpc(token,"tools/call",name=tool,arguments=sent)
+            if status in (403,404) and tool == RELATED:
+                return None
+            require(status == 200,"Risposta MCP inattesa")
+            rejected_arguments(tool,sent,result)
+        if tool == RELATED and not result.get("isError"):
+            return result
+        body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        nxt = body.get("next") or {}
+        if result.get("isError") and (body.get("retryable") is False or
+                body.get("retryable") is not True and nxt.get("action") != "POLL"):
+            require(access is not None and tool == RELATED, "Consultazione dei collegamenti rifiutata")
+            return result
+        if tool == WAIT and (body.get("observation") or {}).get("hits") is not None:
+            require(not result.get("isError"),"Pagina MCP non verificata")
+            return dict(structuredContent=dict(body["observation"],next=nxt))
+        require(nxt.get("action") in ("POLL","CALL_TOOL") or not nxt and body.get("retryable") is True,
+                "Ripresa MCP non offerta")
+        tool, sent = nxt.get("tool",RELATED), nxt.get("arguments",args)
+        require(tool == RELATED and sent == args or tool == WAIT and sent.get("waitRef")
+                and sent.get("resumeArguments",args) == args, "Ripresa MCP cambiata")
+        pilot.pause(poll_delay(body,nxt) or (5 if result.get("isError") else 0))
+
+
 def related_pair(pilot, pair, expected):
     from prova_percorso import uuid
     edges = set()
     for args, target in searches(pair):
-        rows = hits(pilot.rpc("tools/call",name=RELATED,arguments=args))
+        rows = hits(related_read(pilot,args))
         require([row["urbanObjectId"] for row in rows] == ([target] if expected else []),
                 "Destinazione del collegamento discordante")
         edges.update(uuid(row["relationshipId"]) for row in rows)
@@ -1428,17 +1459,24 @@ def revoke_during_pause(users):
     doubts_page(users,403)
 
 
-def reference_matrix(access, pair):
+def reference_matrix(access, pair, pilot=None):
     from tools.collaudo.prove_access import refusal
     require(len(access.users) == 9, "Matrice utenti incompleta")
     # The nine temporary users do not own either practice.
     for role in access.users:
         token = access.connector_token(role)
         for args,_ in searches(pair):
-            status,result = access.rpc(token,"tools/call",name=RELATED,arguments=args)
-            require(status in (403,404) or status == 200 and (
-                refusal(result)[0] == 403 or not result.get("isError") and not hits(result)),
-                "Relazione riservata accessibile")
+            result = related_read(pilot,args,access=access,token=token)
+            if result is None or refusal(result)[0] == 403:
+                continue
+            if result.get("isError"):
+                # UDP may hide the anchor itself even when MCP admitted the caller.
+                _,body = relation_reply(result)
+                require((body.get("Status"),body.get("Code")) in
+                        ((404,"OWNER_REQUEST_FAILED"),(403,"NOT_AUTHORIZED"))
+                        and not body.get("hits"), "Diniego UDP non verificato")
+            else:
+                require(not hits(result),"Relazione riservata accessibile")
 
 
 def pause_discovery(root,pilot):
@@ -1875,15 +1913,14 @@ def index_groups(source, target, postings, relation):
 
 
 def paged_links(pilot, pairs):
-    from prova_percorso import REFERENCE_LIMIT, uuid
+    from prova_percorso import REFERENCE_LIMIT, uuid, poll_delay
     args,_ = next(searches(pairs[0]))
     args["limit"] = REFERENCE_LIMIT
     expected = {p[2] for p in pairs}
     seen, edges, cursors = set(), set(), set()
     require(len(expected) == len(pairs) > args["limit"], "Campione di paginazione insufficiente")
     while True:
-        result = pilot.rpc("tools/call",name=RELATED,arguments=args)
-        require(not result.get("isError"), "Errore nella pagina MCP")
+        result = related_read(pilot,args)
         page = result.get("structuredContent") or json.loads(result["content"][0]["text"])
         rows = page["hits"]
         require(isinstance(rows,list) and len(rows) <= args["limit"]
@@ -1902,7 +1939,10 @@ def paged_links(pilot, pairs):
                 and cursor not in cursors, "Continuazione MCP assente o ripetuta")
         cursors.add(cursor)
         args = dict(args,continuation=cursor)
-        pilot.pause(0)
+        nxt = page.get("next") or {}
+        require(nxt.get("tool",RELATED) == RELATED and nxt.get("arguments",args) == args,
+                "Continuazione MCP cambiata")
+        pilot.pause(poll_delay(page,nxt))
 
 
 def installed_pair(root, site, pilot):
@@ -1947,14 +1987,14 @@ def installed_pair(root, site, pilot):
     pilot.mark("andata")
     pilot.mark("ritorno")
     with reference_users(root) as users:
-        reference_matrix(users,pair)
+        reference_matrix(users,pair,pilot)
         exercise_doubt(users,pilot,doubt,grant=None)
         role = users.plan["roles"]["titolare"]
         users.people.revoke_role(users.users[role],role)
         token = users.connector_token(role)
         for args,_ in searches(pair):
-            status,result = users.rpc(token,"tools/call",name=RELATED,arguments=args)
-            require(status in (403,404) or status == 200 and refusal(result)[0] == 403,
+            result = related_read(pilot,args,access=users,token=token)
+            require(result is None or refusal(result)[0] == 403,
                     "Consultazione dopo revoca")
         related_pair(pilot,pair,True)
         pilot.mark("revoche")
@@ -2062,7 +2102,7 @@ def exercise_doubt(users,pilot,pairs,*,grant=None):
             related_pair(pilot,pair,True)
         else:
             args,_ = list(searches(pair))[1]
-            require(not hits(pilot.rpc("tools/call",name=RELATED,arguments=args)), "Alternativa ancora collegata")
+            require(not hits(related_read(pilot,args)), "Alternativa ancora collegata")
     pilot.mark("dubbio")
 
 
@@ -2142,17 +2182,21 @@ def first_question(pilot, view, ordinal, examples, settings, *, label=None):
         require(page["configurationHash"] == hash_ref(card["configuration_hash"])
                 and page["expectedVersion"] == card["lockVersion"]
                 and page["revision"] == card["rowModel"]["revision"], changed)
-    # The question describes the first option. Only the chosen option binds the key in order.
-    selected = [(item,option) for item in page["items"] for option in item["options"]
-                if option["direction"] == "OUTBOUND" and option["ordinals"] == [ordinal]
-                and not option["label"].startswith("Questa colonna rimanda a un altro elenco · ")
-                and (label is None or option["label"].startswith(label+" · "))]
-    require(len(selected) == 1, "Prima proposta assente o ambigua")
-    (item,option), = selected
-    rule = uuid(item["ruleId"])
+    if pilot.rule_command:
+        # The recovery option has a different label. Reconcile only the saved confirmation.
+        rule = uuid(pilot.rule_command["ruleId"])
+        require(sum(item["ruleId"] == rule for item in page["items"]) == 1, changed)
+    else:
+        selected = [(item,option) for item in page["items"] for option in item["options"]
+                    if option["direction"] == "OUTBOUND" and option["ordinals"] == [ordinal]
+                    and not option["label"].startswith("Questa colonna rimanda a un altro elenco · ")
+                    and (label is None or option["label"].startswith(label+" · "))]
+        require(len(selected) == 1, "Prima proposta assente o ambigua")
+        (item,option), = selected
+        rule = uuid(item["ruleId"])
     current = dict(expectedVersion=page["expectedVersion"],revision=page["revision"],ruleId=rule)
-    selector = dict(current,optionId=uuid(option["optionId"]))
     if not pilot.rule_command:
+        selector = dict(current,optionId=uuid(option["optionId"]))
         require(item["state"] in ("PROPOSED","PREPARING_DEFINITION","WAITING_APPROVAL","PREVIEWED")
                 and option["requiresPublication"] is True and option["precise"] is False
                 and option["profiles"] == [settings["profileId"]], changed)

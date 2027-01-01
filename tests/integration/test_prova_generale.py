@@ -521,9 +521,111 @@ class FirstReference(unittest.TestCase):
         self.pilot.get.return_value = dict(self.page,items=[dict(self.item,state="DELIVERED")])
         lab.delivered(self.pilot,self.doc("decision"))
         self.pilot.post.assert_not_called()
+        self.option["label"] = "Riprendi la decisione"
+        self.pilot.post.side_effect = [self.receipt]
+        self.assertEqual(self.exercise(label=lab.RELATION_LABEL),self.receipt)
+        self.pilot.post.assert_called_once_with(self.path+"/decide",self.view,self.doc("decision"))
 
 
 class ReferenceInstallation(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("OUF_MCP_SOURCE"), "OUF_MCP_SOURCE")
+    def test_pilot_arguments(self):
+        import prova_percorso as csv
+        import prova_sentinelle as sentinels
+        source = csv.Sample(single=True).references()
+        target = lab.reference_target(source,"b"*32)
+        faults = csv.Sample(terms=True,faults=True)
+        samples = [source,target,source.successor(),target.successor(),csv.Sample(),
+                   csv.Sample(terms=True),faults,faults.corrected(),*csv.sheets("xls"),*csv.sheets("xlsx"),
+                   *(sentinels.Sample(fmt,restricted=private,single=True)
+                     for fmt,private in (("csv",False),("xlsx",False),("csv",True)))]
+        calls = []
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            lab.save(root/"owner","offline")
+            samples.append(csv.discovery_sample(root,lab.load(lab.REPO/"tests/fixtures/catalog-lab.json")))
+            for sample in samples:
+                identity = getattr(sample,"identity",None)
+                base = dict(analysisId="a"*64,expectedRevision=1,commandKey=str(csv.uuid4()))
+                review = dict(base,batchId=str(csv.uuid4()))
+                def answer(reason, **args):
+                    offer = dict(reasonCode=reason,tool=csv.DECIDE,arguments=args)
+                    call = csv.choose(offer,None,identity=identity)
+                    calls.append(call)
+                    return call["arguments"]
+                plan = answer("CSV_PLAN_REQUIRED",**base,rowAction="PROPOSE")["csvPlan"]
+                calls.append(csv.choose(dict(reasonCode="CSV_PLAN_REQUIRED",tool=csv.DECIDE,
+                                              arguments=dict(base,rowAction="PROPOSE")),plan,identity=identity))
+                if identity:
+                    alternatives = [dict(tool=csv.DECIDE,arguments=dict(review,decisions=changes))
+                                    for changes in ([dict(ordinal=i,action="REFORMULATE") for i in (0,1)],
+                                                    [dict(ordinal=0,action="REFORMULATE",intent="identificativo")])]
+                    for reason in ("CSV_KEY_PROPERTY_REQUIRED","CSV_KEY_EXCLUDED"):
+                        calls.append(csv.choose(dict(reasonCode=reason,alternatives=alternatives),
+                                                plan,identity=identity))
+                        self.assertEqual(calls[-1]["arguments"]["decisions"],
+                                         [dict(ordinal=0,action="REFORMULATE",intent="indirizzo completo")])
+                for choice in (dict(action="SELECT",classRef=csv.ADDRESS),dict(action="ABSTAIN")):
+                    answer("TABLE_ROW_CLASS_REQUIRED",**review,rowClassChoice=choice)
+                answer("CSV_OTHER_WORDS",**review,decisions=[
+                    dict(ordinal=i,action="REFORMULATE",intent=f) for i,f in enumerate(sample.header)])
+                answer("CSV_OTHER_WORDS",**base,rowAction="PROPOSE")
+                answer("CSV_REVIEW_COLUMNS",**base,rowAction="CONTINUE_REVIEW")
+                manual = dict(tool=csv.DECIDE,reasonCode="KEY_UNIQUENESS_OR_MINIMALITY",
+                              userMessage="Solo se la persona conferma, aggiungi il csvPlan precedente invariato.",
+                              arguments=dict(base,rowAction="PROPOSE"))
+                calls.append(csv.choose(manual,plan,identity=identity))
+                self.assertEqual(calls[-1]["arguments"],dict(manual["arguments"],csvPlan=plan))
+                with self.assertRaises(ValueError):
+                    csv.choose(manual,None,identity=identity)
+                ref = dict(grain="Piano conservato. Invia questo riferimento senza modificarlo.",
+                           key=["csvPlan"],reason="Riprendi la proposta con le colonne aggiornate.")
+                for offered in (plan,ref,dict(ref,reason="sha256:"+"b"*64)):
+                    step = dict(tool=csv.DECIDE,userMessage=csv.SAME_KEY,
+                                arguments=dict(base,rowAction="PROPOSE",csvPlan=offered))
+                    calls.append(csv.choose(dict(step,reasonCode="KEY_UNIQUENESS_OR_MINIMALITY"),plan,identity=identity))
+                    calls.append(csv.choose(dict(step,reasonCode="CSV_PLAN_REQUIRED"),plan,identity=identity))
+                    self.assertEqual(calls[-1]["arguments"],step["arguments"])
+                if not identity:
+                    answer("CSV_PLAN_REQUIRED",**base,rowAction="PROPOSE_LOCAL",csvPlan=plan)
+                    answer("CSV_PLAN_REQUIRED",**base,rowAction="PROPOSE_LOCAL")
+            uid = str(csv.uuid4())
+            calls.append(dict(tool=csv.UPLOAD,arguments={}))
+            opening = dict(mode="BATCH_V1",assetId=uid,commandKey=uid,tableDiscoveryVersion=1,
+                           unitProfileRef=dict(unitRef="table:0",profileId=uid,profileVersion=1,schemaHash="sha256:"+"a"*64))
+            calls.append(dict(tool="source.analysis.plan",arguments=opening))
+            options = [dict(tool="source.analysis.plan",arguments=dict(opening,csvChoice=str(i)*64),userMessage=label)
+                       for i,label in enumerate(("Crea un elenco distinto","Aggiorna elenco sintetico"))]
+            for replace in (True,False):
+                calls.append(csv.choose(dict(reasonCode="DESTINATION_REQUIRED",alternatives=options),None,replace=replace))
+            for view in ("ROW_MODEL","TABLE_DRAFT"):
+                calls.append(dict(tool=csv.READ,arguments=dict(analysisId="a"*64,view=view)))
+            from tools.site_profile.csv_config import term_settings
+            site = {"access":{"csvTerms":term_settings("api.ouf-lab-prova.test",{})}}
+            tools = {"semantic.propose","semantic.review.prepare","semantic.approval.request"}
+            for proposal in lab.ordinary_relations(site):
+                pilot = Mock(tools=tools,ordinary_reviews={})
+                pilot.command_id.side_effect = lambda _:str(csv.uuid4())
+                pilot.rpc.side_effect = [dict(structuredContent=dict(state=state,revisionId=uid,rowVersion=0,
+                        currentValidationRunId=uid,currentChallenge=dict(challengeId=uid)))
+                        for state in ("DRAFT","VALIDATED","UNDER_REVIEW")]
+                pilot.get.side_effect = StopIteration
+                with self.assertRaises(StopIteration):
+                    lab.publish_relation(pilot,proposal)
+                self.assertEqual({c.kwargs["name"] for c in pilot.rpc.call_args_list},tools)
+                calls.extend(dict(tool=c.kwargs["name"],arguments=c.kwargs["arguments"]) for c in pilot.rpc.call_args_list)
+            for args,_ in lab.searches([uid,csv.ADDRESS,str(csv.uuid4()),csv.ADDRESS,proposal["semanticId"]]):
+                calls.append(dict(tool=lab.RELATED,arguments=args))
+                calls.append(dict(tool=lab.RELATED,arguments=dict(args,limit=csv.REFERENCE_LIMIT,continuation="opaque")))
+            source_dir = Path(os.environ["OUF_MCP_SOURCE"]).resolve()
+            overlay = root/"overlay.json"
+            name = "pilot_schema_test.go"
+            lab.save(overlay,dict(Replace={str(source_dir/"internal/kernel"/name):str(Path(__file__).with_name(name).resolve())}))
+            lab.save(root/"calls.json",calls)
+            subprocess.run(["go","test","-mod=readonly","-overlay",str(overlay),"./internal/kernel",
+                            "-count=1","-v","-run","^TestRehearsalArguments$"], cwd=source_dir,check=True,
+                           env=dict(os.environ,OUF_PILOT_CALLS=str(root/"calls.json")),timeout=600)
+
     def test_both_replacements_and_restart_between_publications(self):
         import prova_percorso as csv
         for first in ("source","target"):
@@ -666,6 +768,16 @@ class ReferenceInstallation(unittest.TestCase):
         first,second = [c.kwargs["arguments"] for c in pilot.rpc.call_args_list]
         self.assertEqual(second,dict(first,continuation="next"))
         self.assertEqual(first["limit"],20)
+        busy = dict(isError=True,structuredContent=dict(retryable=True,retryAfterSeconds=17,
+                    next=dict(action="POLL",pollAfterSeconds=8,tool=lab.RELATED,arguments=second)))
+        pilot.rpc.side_effect = [reply(rows[:20],True),busy,reply(rows[20:])]
+        lab.paged_links(pilot,pairs)
+        pilot.pause.assert_any_call(17)
+        self.assertEqual(*pilot.rpc.call_args_list[-2:])
+        busy["structuredContent"]["retryable"] = False
+        pilot.rpc.side_effect = [reply(rows[:20],True),busy]
+        with self.assertRaises(ValueError):
+            lab.paged_links(pilot,pairs)
         for bad in [reply([]),reply(rows[:1]),reply([dict(rows[-1],relationshipId=rows[0]["relationshipId"])]),
                     reply([],True),dict(structuredContent=dict(hits=rows[20:],partial=True,truncated=False))]:
             pilot.rpc.side_effect = [reply(rows[:20],True),bad]
@@ -709,7 +821,8 @@ class ReferenceInstallation(unittest.TestCase):
         self.assertEqual(target.header[0],csv.LABEL)
         self.assertEqual({r[0] for r in target.accepted} & {r[1] for r in sample.accepted},
                          {sample.accepted[1][1],sample.accepted[3][1]})
-        self.assertEqual(target.identity["fields"][target.header[0]]["target"]["role"], "IDENTITY")
+        self.assertEqual(target.identity["key"],[csv.LABEL])
+        self.assertNotIn("fields",target.identity)
         self.assertNotEqual(target.digest,sample.digest)
         self.assertEqual(sample.successor().accepted[0][1],sample.accepted[0][1])
         self.assertNotEqual(sample.successor().accepted[1][1],target.accepted[1][0])
@@ -766,6 +879,29 @@ class ReferenceInstallation(unittest.TestCase):
         users.rpc.return_value = (200,result(b))
         with self.assertRaises(ValueError):
             lab.reference_matrix(users,pair)
+        # A caller admitted by MCP can still have an invisible UDP anchor.
+        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(Status=404,Code="OWNER_REQUEST_FAILED")))
+        lab.reference_matrix(users,pair)
+        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(Status=409,Code="OWNER_REQUEST_FAILED")))
+        with self.assertRaises(ValueError):
+            lab.reference_matrix(users,pair)
+
+    def test_signed_wait_before_related_search(self):
+        pilot = Mock()
+        args = dict(limit=10)
+        wait = dict(waitRef="opaque",resumeArguments=args)
+        pause = dict(action="POLL",tool="ouf.wait",arguments=wait,pollAfterSeconds=31)
+        resume = dict(action="CALL_TOOL",tool=lab.RELATED,arguments=args)
+        first = dict(isError=True,structuredContent=dict(retryable=True,next=pause))
+        done = dict(structuredContent=dict(hits=[]))
+        pilot.rpc.side_effect = [first,dict(structuredContent=dict(next=resume)),done]
+        self.assertEqual(lab.related_read(pilot,args),done)
+        self.assertEqual([c.kwargs["name"] for c in pilot.rpc.call_args_list],[lab.RELATED,"ouf.wait",lab.RELATED])
+        pilot.pause.assert_any_call(31)
+        wait["resumeArguments"] = dict(limit=11)
+        pilot.rpc.side_effect = [first]
+        with self.assertRaises(ValueError):
+            lab.related_read(pilot,args)
 
     def test_no_seed_no_incident_duplicates_or_budget_restart(self):
         with self.assertRaises(ValueError):
@@ -1644,8 +1780,8 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(job["needs"], "contratti")
         self.assertTrue(any("artifacts.check_contracts(" in step.get("run", "")
                             for step in doc["jobs"]["contratti"]["steps"]))
-        self.assertEqual(job["timeout-minutes"], 327)
-        self.assertEqual(next(s["timeout-minutes"] for s in job["steps"] if s.get("name")=="percorso"),68)
+        self.assertEqual(job["timeout-minutes"], 330)
+        self.assertEqual(next(s["timeout-minutes"] for s in job["steps"] if s.get("name")=="percorso"),71)
         self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
         for branch in ("tls", "funzionale", "estensioni"):
             steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or

@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - [Task 1389, collegamenti fra elenchi](OUF_COLLEGAMENTI_1389.md).
+Corretto il piano della chiave materiale e verificati localmente 272 invii con MCP.
+La suite con i sorgenti locali ha superato 254 prove, una saltata per i permessi Linux.
+Restano da osservare sul banco i due ordini, la ripresa e la ricomposizione dopo gli aggiornamenti.
+
 1 gennaio 2027 - [Task 1387, ritiro della CA del deposito](OUF_RITIRO_DEPOSITO_1387.md).
 Il gestore coordina la ricarica dei truststore condivisi e registra il controllo fallito.
 Il deposito ripristina la doppia fiducia e riprova dopo un ritiro fallito. 799 prove locali superate e 14 saltate.

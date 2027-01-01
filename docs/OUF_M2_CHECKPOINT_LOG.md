@@ -1983,3 +1983,9 @@ Verificati ripristino, nuova verifica di tutti i processi e secondo tentativo a 
 Riprodotti offline risposta USR1 persa, transazione aperta, scrittura interrotta, stato del guardiano
 troncato e uscita anomala senza OOM. Il boot ricontrolla il piano e riprova con pausa limitata.
 873 test superati e 14 saltati. Mancano la prova macchina e il riscontro della causa del singolo evento.
+
+## 1 gennaio 2027 - [Task 1389, collegamenti fra elenchi](OUF_COLLEGAMENTI_1389.md)
+
+Riprodotto il rifiuto di MCP e corretto il piano della destinazione. Verificati 272 invii sul kernel locale.
+Con i sorgenti locali 254 prove superate e una saltata per i permessi Linux.
+Banco e servizi invariati. La verifica funzionale dei due ordini resta aperta.

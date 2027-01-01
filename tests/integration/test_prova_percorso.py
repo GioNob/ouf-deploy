@@ -7,6 +7,40 @@ from tools.site_profile import first_features
 
 
 class PathTest(unittest.TestCase):
+    def test_material_key_keeps_only_the_verified_address(self):
+        import prova_generale as lab
+        sample = lab.reference_target(pilot.Sample(single=True).references(),"a"*32)
+        key = dict(propertyIri=pilot.LABEL_PROPERTY, openable=True, describesRecord=False)
+        columns = [dict(title=f,ordinal=i,use="VALUE" if i else "KEY",options=[
+            dict(optionId=str(i),openable=True,reader="DATE_DMY_V1",vocabulary=pilot.ontopia.CITIES)])
+            for i,f in enumerate(sample.header)]
+        card = dict(meaningReview=dict(columns=columns))
+        def choices():
+            return pilot.selections(card,None,sample.header,sample.public_fields)
+        columns[0]["options"] = [key]
+        # The property is published in Semantic. The material values remain restricted.
+        self.assertEqual(choices()[0],dict(ordinal=0,action="KEEP",open=False,checked=False))
+        for bad in ([],[key,key],[dict(key,propertyIri="urn:other")],[dict(key,openable=False)]):
+            columns[0]["options"] = bad
+            with self.assertRaises(ValueError):
+                choices()
+
+    def test_rejection_reports_only_argument_names(self):
+        import contextlib, io, json
+        p = self.pilot()
+        p.login, p.chat, p.auth = Mock(),Mock(),{}
+        rejection = dict(code="INVALID_TOOL_ARGUMENTS",next=dict(action="BLOCKED",userMessage="private"),
+                         invalidArguments=dict(invalid=["csvPlan","private value"],missing=["commandKey"],
+                                               unexpected=["unknownKey"],extra=["private"]))
+        for result in (dict(structuredContent=rejection),dict(content=[dict(text=json.dumps(rejection))])):
+            p.chat.send.side_effect = lambda *a,**kw: Mock(text=json.dumps(dict(id=kw["json"]["id"],result=result)))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                p.rpc("tools/call",name=pilot.DECIDE,arguments=dict(csvPlan={"secret":"private"},analysisId="private"))
+            for word in (pilot.DECIDE,"analysisId","csvPlan","commandKey","unknownKey"):
+                self.assertIn(word,out.getvalue())
+            for word in ("secret","private","extra"):
+                self.assertNotIn(word,out.getvalue())
+
     def test_destination_handoff_resumes_original_plan(self):
         import html, json
         p = self.pilot()
@@ -192,11 +226,33 @@ class PathTest(unittest.TestCase):
         p.mark.assert_not_called()
         self.assertEqual(p.observed,["locale"])
 
+    def test_installed_links_run_both_versions_without_external_catalogue(self):
+        from pathlib import Path
+        p, lab = self.pilot(), Mock()
+        p.receipt, p.practice, p.batch = ("lot",), ("source","practice"), {}
+        p.resume, p.observed = Mock(), ["proposta","matrice","ricomposizione"]
+        lab.companion.return_value.observed = ["senza_regole"]
+        lab.recompose.return_value.observed = ["riuso_regola"]
+        with patch.object(pilot,"Pilot",return_value=p), patch.object(first_features,"enabled",return_value=True), \
+                patch.object(first_features,"live_catalog",return_value=True), \
+                patch.object(first_features,"discovery_v2",return_value=True), \
+                patch("prova_sentinelle.observe_versions"), patch("prova_sentinelle.version_logs"), \
+                patch.object(pilot,"application_receipt"), patch.object(pilot,"exercise_public"), \
+                patch.object(pilot,"external_review",return_value={"lessico"}) as review:
+            for separate in (True,False):
+                pilot.run(Path("."),{},None,None,lab=lab,links_only=separate)
+                checks = lab.save.call_args.args[1]["checks"]
+                self.assertTrue({"senza_regole","ricomposizione","riuso_regola","matrice"} <= set(checks))
+                self.assertEqual("lessico" in checks,not separate)
+                self.assertEqual(review.call_count,int(not separate))
+        self.assertEqual(lab.installed_pair.call_count,2)
+        self.assertEqual(lab.recompose.call_count,2)
+
     def test_installed_deadline_counts_lists_versions_and_review(self):
         with patch.object(first_features,"live_catalog",return_value=True), \
                 patch.object(first_features,"discovery_v2",return_value=True):
-            for flags,minutes in (([],12),(["csvVersion"],36),(["references"],29),
-                                  (["references","csvVersion"],65)):
+            for flags,minutes in (([],12),(["csvVersion"],36),(["references"],32),
+                                  (["references","csvVersion"],68)):
                 with patch.object(first_features,"enabled",side_effect=flags.__contains__):
                     self.assertEqual(pilot.path_minutes({}),minutes)
 
@@ -283,6 +339,23 @@ class PathTest(unittest.TestCase):
         self.assertEqual(p.post.call_args_list[0].args[2],p.post.call_args_list[1].args[2])
         self.assertEqual(p.renamed,2)
         self.assertEqual(p.rename_command["pairs"],[dict(fromOrdinal=5,toOrdinal=5)])
+
+    def test_wait_before_reconciling_reference(self):
+        import json
+        p = self.pilot()
+        p.ths, p.references, p.pause = Mock(),Mock(),Mock()
+        command = dict(ruleId="r",revision=1,expectedVersion=2,commandKey="k")
+        pending = dict(contract="ReferencePreparationV1",state="RECONCILING",ruleId="r",
+                       optionId="o",reviewBatchId=None,reviewHash=None,expiresAt=None)
+        p.ths.send.side_effect = [Mock(status_code=202,headers={"Retry-After":"45"},
+                                       content=json.dumps(pending).encode()),Mock(status_code=200,content=b'{}')]
+        def read(owner):
+            owner.pause.assert_any_call(45)
+            return dict(command,items=[dict(ruleId="r")])
+        p.references.questions.side_effect = read
+        p.post(pilot.REVIEW+"api/id/references/decide",dict(csrfHeader="X",csrfToken="v"),command)
+        self.assertEqual(*p.ths.send.call_args_list)
+        p.references.questions.assert_called_once_with(p)
 
     def test_version_response_duplicates_and_retry_after(self):
         p = self.pilot()
@@ -479,10 +552,11 @@ class PathTest(unittest.TestCase):
         p.card = Mock(return_value="replacement")
         p.interrupt = Mock()
         p.next_step = dict(tool=pilot.WAIT,arguments=dict(analysisId="a"))
-        p.rpc = Mock(return_value=dict(structuredContent=dict(next=dict(tool=pilot.READ,arguments={}))))
+        p.rpc = Mock(return_value=dict(structuredContent=dict(next=dict(tool=pilot.READ,arguments={},pollAfterSeconds=23))))
         original = dict(card=dict(meaningReview=dict(columns=[
             dict(title=f,options=[] if f in pilot.NEW else [dict(label=f)]) for f in p.sample.header])))
         self.assertEqual(p.terms(ref,original),(new,"replacement"))
+        p.pause.assert_any_call(23)
         p.interrupt.assert_called_once_with()
         # With MCP on duty, the open chat keeps asking. The page alone would wait forever.
         p.rpc.assert_called_once_with("tools/call",name=pilot.WAIT,arguments=dict(analysisId="a"))

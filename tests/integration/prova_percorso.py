@@ -43,6 +43,7 @@ PLAN = dict(fields={KEY:dict(target=dict(node="record", role="LOCAL_KEY", direct
             grain="Un indirizzo sintetico per riga", key=[KEY],
             reason="Codice locale assegnato dalla fonte. Le collisioni devono restare fuori.")
 SAME_KEY = "Solo se la persona conferma, presenta di nuovo la stessa proposta."
+SAME_KEY_MANUAL = "Solo se la persona conferma, aggiungi il csvPlan precedente invariato."
 LIMIT = 1800
 REFERENCE_LIMIT = 20
 SEPARATOR = "|"
@@ -176,7 +177,7 @@ class Sample:
         self.raw = csv_bytes(self)
         self.digest = digest(self.raw)
         self.hidden = [self.header[-1], INVALID, "2025-02-31", *[r[1] for r in self.rows[len(self.rows)-self.held:]],
-                       *(r[i][:128] for r in self.rows for i in (0,4,-1) if r[i])]
+                       *(r[i][:128] for r in self.rows for i in (0,self.header.index(PRIVATE),-1) if r[i])]
         if self.faults:
             self.hidden.append(UNKNOWN)
 
@@ -409,6 +410,39 @@ def offer_shape(name, step):
             *[kind(o) for o in step.get("alternatives") or [step]])
 
 
+def rejected_arguments(name, args, result):
+    """Mirror nextstep.ArgumentProblems. Never interpolate a value or a diagnostic message."""
+    body = result.get("structuredContent")
+    error = result.get("error")
+    if isinstance(error,dict) and error.get("code") == -32602:
+        detail = error.get("data")
+        body = dict(code="INVALID_TOOL_ARGUMENTS",
+                    invalidArguments=detail.get("invalidArguments") if isinstance(detail,dict) else None)
+    if not body and result.get("content"):
+        try:
+            body = json.loads(result["content"][0]["text"])
+        except (ValueError, KeyError, TypeError):
+            return
+    if not isinstance(body,dict):
+        return
+    nxt = body.get("next") if isinstance(body.get("next"),dict) else {}
+    if "INVALID_TOOL_ARGUMENTS" not in (body.get("code"),body.get("Code"),nxt.get("reasonCode")):
+        return
+    def names(values):
+        return sorted({v for v in values if isinstance(v,str) and re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}",v)})[:64]
+    invalid = body.get("invalidArguments")
+    problems = {kind:names(invalid[kind]) for kind in ("missing","invalid","unexpected")
+                if isinstance(invalid,dict) and isinstance(invalid.get(kind),list)}
+    tool = name if name in TOOLS | {"urban.object.related_search","semantic.propose",
+                                    "semantic.review.prepare","semantic.approval.request","codelist.doubt.count"} else "-"
+    print("INVALID_TOOL_ARGUMENTS",json.dumps(dict(tool=tool,fields=names(args),invalidArguments=problems)),flush=True)
+
+
+def poll_delay(*sources):
+    return max((d for source in sources for key in ("pollAfterSeconds","retryAfterSeconds")
+                if type(d := source.get(key)) is int and d > 0),default=0)
+
+
 def choose(step, previous, *, replace=False, identity=None):
     """Only complete offered templates. Never derive an operation from free text."""
     options = step.get("alternatives") or [step]
@@ -454,30 +488,44 @@ def choose(step, previous, *, replace=False, identity=None):
              ("PROPOSE", "PROPOSE_LOCAL", "CONTINUE_REVIEW")]
     if reason == "KEY_UNIQUENESS_OR_MINIMALITY":
         # Some rows lack the source key on purpose. The person confirms that key, those rows stay in quarantine.
-        o = one([o for o in plans if "csvPlan" in o["arguments"] and o.get("userMessage", "").startswith(SAME_KEY)])
+        o = one([o for o in plans if "csvPlan" in o["arguments"] and o.get("userMessage", "").startswith(SAME_KEY)
+                 or "csvPlan" not in o["arguments"] and o.get("userMessage") == SAME_KEY_MANUAL])
+        if "csvPlan" not in o["arguments"]:
+            require(previous, "Piano precedente assente")
+            o = dict(o,arguments=dict(o["arguments"],csvPlan=previous))
         require(cited(o["arguments"]) or o["arguments"]["csvPlan"].get("key") == (identity or PLAN)["key"], "Chiave cambiata")
         return o
+    if identity and reason in ("CSV_KEY_PROPERTY_REQUIRED","CSV_KEY_EXCLUDED"):
+        # A local alternative cannot produce an offer in UDP. Only search the key column.
+        options = [o for o in decisions if any(c.get("ordinal") == 0 and c.get("action") == "REFORMULATE"
+                                               for c in o["arguments"].get("decisions",[]))]
+        # MCP can offer both an open search template and a single suggested search.
+        o = one([opt for opt in options if any(c["ordinal"] == 0 and not c.get("intent")
+                 for c in opt["arguments"]["decisions"])] or options)
+        change = one([c for c in o["arguments"]["decisions"] if c["ordinal"] == 0])
+        return dict(o,arguments=dict(o["arguments"],decisions=[dict(change,intent="indirizzo completo")]))
     if plans:
         if identity:
-            # Exercise the governed material key through the same analysis decision.
-            proposal = one([o for o in plans if o["arguments"]["rowAction"] in ("PROPOSE","CONTINUE_REVIEW")])
-            args = proposal["arguments"]
-            if args["rowAction"] == "CONTINUE_REVIEW":
-                return proposal
-            return dict(proposal,arguments=dict(args,csvPlan=previous or identity))
-        # Keep the source key, including when a row lacks it.
-        local = [o for o in plans if o["arguments"]["rowAction"] == "PROPOSE_LOCAL" or
-                 o["arguments"].get("csvPlan", {}).get("fields", {}).get(KEY, {}).get("target", {}).get("role") == "LOCAL_KEY"]
-        o = plans[0] if reason == "CSV_KEY_NOT_UNIQUE" else one(local or plans)
+            o = one([o for o in plans if o["arguments"]["rowAction"] in ("PROPOSE","CONTINUE_REVIEW")])
+        else:
+            # Keep the source key, including when a row lacks it.
+            local = [o for o in plans if o["arguments"]["rowAction"] == "PROPOSE_LOCAL" or
+                     o["arguments"].get("csvPlan", {}).get("fields", {}).get(KEY, {}).get("target", {}).get("role") == "LOCAL_KEY"]
+            o = plans[0] if reason == "CSV_KEY_NOT_UNIQUE" else one(local or plans)
         a = o["arguments"]
         if a["rowAction"] == "CONTINUE_REVIEW":
             require(reason == "CSV_REVIEW_COLUMNS", "Riesame inatteso")
             return o
+        if cited(a):
+            return o
+        plan = a.get("csvPlan") or previous or identity or PLAN
+        require(plan.get("key") == (identity or PLAN)["key"], "Chiave cambiata")
+        if identity:
+            require(not (plan.get("fields") or {}).get(LABEL,{}).get("target"), "Chiave materiale cambiata")
         if "csvPlan" in a:
-            require(a["csvPlan"].get("key") == [KEY], "Chiave cambiata")
             return o
         require(previous or reason in ("CSV_PLAN_REQUIRED","CSV_OTHER_WORDS"), "Piano non richiesto")
-        return dict(o, arguments=dict(a, csvPlan=previous or PLAN))
+        return dict(o, arguments=dict(a, csvPlan=plan))
     # No new commands on a human handoff. Prefer the full current projection.
     if len(calls) > 1:
         reads = [o for o in calls if o["tool"] == READ and o["arguments"].get("view") == "TABLE_DRAFT"]
@@ -493,6 +541,10 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None, date_
     for i, col in enumerate(columns):
         field = header[i]
         require(col["ordinal"] == i and col["use"] == ("KEY" if not i else "VALUE"), "Ruolo colonna")
+        if not i and field == LABEL:
+            options = col["options"]
+            require(len(options) == 1 and options[0].get("propertyIri") == LABEL_PROPERTY
+                    and options[0].get("openable") is True, "Proprietà della chiave materiale non verificata")
         if saved and field != header[-1]:
             require(col.get("choice") == saved[i], "Scelta persa al riesame")
             result.append(dict(ordinal=i, **saved[i]))
@@ -677,6 +729,8 @@ class Pilot:
                     return
             raw = "".join(s[5:] for s in r.text.splitlines() if s.startswith("data:")) or r.text
             result = json.loads(raw)
+            if method == "tools/call":
+                rejected_arguments(params["name"],params.get("arguments",{}),result.get("result") or result)
             # Even errors and the unstructured half of an MCP reply are chat.
             self.sample.private(raw)
             if not first_features.enabled("tableReview"):
@@ -826,17 +880,18 @@ class Pilot:
                     return progress
             return self.retry(decide)
         if "/references/" in path and path.endswith(("/prepare","/decide")):
+            reconcile = False
             def recover():
-                try:
-                    return send()
-                except TimeoutError:
-                    # Re-read before repeating the same idempotent command. Never create a new command key.
+                nonlocal reconcile
+                if reconcile:
+                    # retry() has now respected Retry-After. Check the same rule before resubmitting.
                     current = self.references.questions(self)
                     require(current["expectedVersion"] == body["expectedVersion"]
                             and current["revision"] == body["revision"]
                             and any(q["ruleId"] == body["ruleId"] for q in current["items"]),
                             "REFERENCE_PREVIEW_CHANGED")
-                    raise
+                reconcile = True
+                return send()
             return self.retry(recover)
         return self.retry(send)
 
@@ -1228,10 +1283,14 @@ class Pilot:
         leaves = {leaf["field"]:leaf for leaf in model["plan"]["leaves"]}
         require([c.get("choice") for c in card["meaningReview"]["columns"]] ==
                 [dict((k,v) for k,v in c.items() if k != "ordinal") for c in columns], "Scelte confermate")
+        key = leaves[self.sample.header[0]]["target"]
+        if hasattr(self.sample,"identity"):
+            require(key["role"] == "IDENTITY" and key["node"] == "record"
+                    and key["propertyIri"] == LABEL_PROPERTY, "Chiave materiale non pubblicata")
+        else:
+            require(key["role"] == "LOCAL_KEY", "Chiave locale cambiata")
         require(card["meaningReview"]["settled"] and model["result"]["status"] == "PASS"
                 and card["configuration_hash"] == reply.get("configurationHash",card["configuration_hash"])
-                and leaves[self.sample.header[0]]["target"]["role"] == (
-                    "IDENTITY" if hasattr(self.sample,"identity") else "LOCAL_KEY")
                 and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
                 and leaves[PRIVATE]["action"] != "EXCLUDE" and leaves[PRIVATE]["dataAccessLabel"] == "RESTRICTED"
                 and {k for k,v in leaves.items() if v["dataAccessLabel"] == "OPEN"} == set(self.sample.public_fields)
@@ -1476,7 +1535,7 @@ class Pilot:
                 if same_handoff(name,body,humans[0],getattr(self,"answered",None)):
                     # The minute is spent, so MCP repeats the link without reading the decision.
                     self.remember()
-                    self.pause(20)
+                    self.pause(max(20,poll_delay(body,nxt,step)))
                     continue
                 self.handoff = humans[0]
                 self.remember()
@@ -1485,7 +1544,7 @@ class Pilot:
                 self.handoff = None
             if not reopen:
                 self.remember()
-            self.pause(step.get("pollAfterSeconds",nxt.get("pollAfterSeconds",0)))
+            self.pause(poll_delay(body,nxt,step))
 
     def denied_chat(self):
         self.rpc("tools/call",reader=Lab(self.ths.root,self.ths.site),name=READ,
@@ -1866,6 +1925,7 @@ class TermPilot(Pilot):
         nxt = body.get("next") or {}
         # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
         self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
+        return poll_delay(body,nxt)
 
     def terms(self, ref, view):
         url = REVIEW+"api/"+ref+"/term-plan"
@@ -1924,9 +1984,8 @@ class TermPilot(Pilot):
                 self.mark("significati")
                 return replacement, self.card(replacement,new_catalog=True)
             if action == "get":
-                if plan.get("awaitingCsv"):
-                    self.keep_chat()
-                self.pause(5)
+                delay = self.keep_chat() if plan.get("awaitingCsv") else 0
+                self.pause(max(5,delay))
                 plan = self.get(url)
                 continue
             if plan.get("reason") == "WAITING":
@@ -2168,18 +2227,21 @@ def replace_list(root, site, pilot, phase, refresh, lab, *, target=False):
 
 
 def path_minutes(site):
-    # Installed practices take up to 12 minutes each. The UDP outage adds up to five.
+    # ReferenceWork.backoff: (5 + 15 + 60 + 300) seconds plus up to 20% jitter.
     references = first_features.enabled("references")
     versions = first_features.enabled("csvVersion")
     lists = 2 if references else 1
     practices = lists * (2 if versions else 1)
     if versions and first_features.discovery_v2(first_features.live_catalog(site)):
         practices += 1
-    return 12 * practices + (5 if references else 0)
+    return 12 * practices + (8 if references else 0)
 
 
-def run(root, site, refresh, phase, *, lab=None):
+def run(root, site, refresh, phase, *, lab=None, links_only=False):
     from prova_sentinelle import observe_versions, version_logs
+    if links_only:
+        require(lab and first_features.live_catalog(site) and first_features.enabled("references")
+                and first_features.enabled("csvVersion"), "Collegamenti non installati")
     since = int(time.time())-1
     pilot = Pilot(root, site, refresh,deadline=time.monotonic()+60*path_minutes(site) if lab else None)
     if lab and first_features.enabled("references"):
@@ -2219,7 +2281,7 @@ def run(root, site, refresh, phase, *, lab=None):
             checked.add("continuita")
         if "pubblicazione" in update.observed:
             checked.add("ripubblicazione")
-        if first_features.discovery_v2(first_features.live_catalog(site)):
+        if not links_only and first_features.discovery_v2(first_features.live_catalog(site)):
             checked.update(external_review(root,site,refresh,lab,pilot.end,update.catalog))
         lab.save(root/"funzioni.json",dict(binding=ontopia.hash_json(pilot.batch),checks=sorted(checked)))
     # The public reopening recorded by the audit belongs to the HUMAN-approved first lot.
