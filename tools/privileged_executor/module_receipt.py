@@ -40,14 +40,20 @@ def attest(binding, directory, *, issue=False):
     public = public_key(selected)
     receipt = trusted(directory / "receipt.json", private=True)
     sigfile = directory / "receipt.ed25519"
-    command = [str(trusted(Path(OPENSSL))), "pkeyutl", "-rawin", "-in", str(receipt)]
-    options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     if issue and not sigfile.exists():
         require(selected == local_binding(binding), "MODULE_RECEIPT_SIGNATURE_REQUIRED")
         private = signing_key(binding)
-        res = subprocess.run([*command, "-sign", "-inkey", str(private)], stdout=subprocess.PIPE, **options)
+        res = subprocess.run([str(trusted(Path(OPENSSL))), "pkeyutl", "-rawin", "-in", str(receipt),
+                              "-sign", "-inkey", str(private)], stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         require(res.returncode == 0 and len(res.stdout) == 64, "MODULE_RECEIPT_SIGN_FAILED")
         save_bytes(sigfile, res.stdout)
+    verify(public, receipt, sigfile)
+
+
+def verify(public, receipt, sigfile):
+    command = [str(trusted(Path(OPENSSL))), "pkeyutl", "-rawin", "-in", str(receipt)]
+    options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     require(sigfile.is_file() and trusted(sigfile, private=True).stat().st_size == 64, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
     res = subprocess.run([*command, "-verify", "-pubin", "-keyform", "DER", "-inkey", str(public),
                           "-sigfile", str(sigfile)], stdout=subprocess.DEVNULL, **options)

@@ -194,6 +194,12 @@ def release_signer(folder, previous, generation=None):
     return anchor, anchor
 
 
+def signature_request(module, ci, active, result):
+    return dict(module=module,algorithm="Ed25519",document="receipt.json",status="READY",
+                publicKey=active["publicKey"],profileSha256=contract.digest(result),
+                ciSha256=contract.digest(ci))
+
+
 def generate(policy,verified,folder,dest):
     module, ci = verified["module"],verified["ci"]
     require(module in MODULES,"verificare modulo")
@@ -205,9 +211,7 @@ def generate(policy,verified,folder,dest):
     previous = policy.get("moduleReleases",{}).get(module)
     signer, active = release_signer(folder,previous,Path(profile["inbox"]).parent.name)
     result = prepare(policy,module,ci,signer)
-    request = dict(module=module,algorithm="Ed25519",document="receipt.json",status="READY",
-                   publicKey=active["publicKey"],profileSha256=contract.digest(result),
-                   ciSha256=contract.digest(ci))
+    request = signature_request(module,ci,active,result)
     for name,obj in (("candidato",dict(module=module,ci=ci)),("richiesta-firma",request),("aggiornamento",result)):
         publish(dest/(name+".json"),encode(obj))
 
@@ -231,16 +235,21 @@ def _distributor(folder, pin, dest):
     params = kit.parameters(folder/kit.PARAM)
     candidate = read(folder/"ingressi/a2Base.json")
     gen = params["generation"]
-    require(params["runner"] and collect.ROOT.resolve() == Path("/opt")/(gen+"-deploy")
+    require(collect.ROOT.resolve() == Path("/opt")/(gen+"-deploy")
             and collect.plan()["deploy"] == candidate["commit"], "DISTRIBUTOR_CHECKOUT")
     media = Path("/opt")/(gen+"-media")
     host = services.Host(services.private(str(media/"servizi.json")))
     if host.waits:
         raise TimeoutError
-    require(not host.errors and not host.local and host.c["generation"] == gen
-            and services.journal_state(host)["done"].keys() == set(services.steps(host)),
+    require(not host.errors and host.local == (not params["runner"]) and host.c["generation"] == gen,
             "DISTRIBUTOR_INSTALLATION")
-    host.archive()
+    done = services.journal_state(host)["done"]
+    require(done.keys() == set(services.steps(host)), "DISTRIBUTOR_INSTALLATION")
+    if host.local:
+        require(done["runner"] == "locale" and host.r["ambiente"] == params["ambiente"] == "produzione"
+                and host.c["custodian"] == host.r["custode"] == params["custode"], "DISTRIBUTOR_INSTALLATION")
+    else:
+        host.archive()
     policy = identity.read(identity.EXECUTOR/"profile.json")
     require("d213Gateway" in policy and set(policy["modules"]) == set(MODULES), "DISTRIBUTOR_INSTALLATION")
     result = realign(policy,host.a2,candidate)

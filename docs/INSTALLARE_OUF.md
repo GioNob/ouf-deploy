@@ -121,7 +121,7 @@ Il kit determina ambito, quota, sonde e limiti. Dopo la copia locale viene il ca
 
 | Campi | Da chi prenderli |
 |---|---|
-| `ambiente`, `runner`, `generation`, `custode`, `runnerAccount` | Per il sito usa `produzione`, un nome nuovo e i due account concordati. Con `runner` a `false` le impronte le deposita il custode sul server: bastano nove depositi e non serve alcun lavoro GitHub. Con `true` ogni fase passa da GitHub Actions. Il custode `laboratorio` vale solo per una prova isolata. Oggi il runner non si può aggiungere a un sito già installato e il rilascio dei singoli moduli lo richiede. `windowHours` è un numero intero positivo. Regola solo la finestra locale. |
+| `ambiente`, `runner`, `generation`, `custode`, `runnerAccount` | Per il sito usa `produzione`, un nome nuovo e i due account concordati. Con `runner` a `false` le impronte le deposita il custode sul server: bastano nove depositi e non serve alcun lavoro GitHub. Con `true` ogni fase passa da GitHub Actions. Il custode `laboratorio` vale solo per una prova isolata. La modalità scelta resta fissa. In produzione con `runner=false` il custode può anche [rilasciare un modulo](#rilascio-locale-senza-runner). `windowHours` è un numero intero positivo. Regola solo la finestra locale. |
 | `zone`, `dnsName`, `address`, `subnet`, `storageSubnet`, `etcdSubnet`, `tls` | Piano di rete e certificati. Con `zone` uguale a `ouf.example` i nomi predefiniti sono `api.ouf.example` e `iam.ouf.example`. |
 | `deploy` | Dall'amministratore GitHub ottieni repository, ramo, ID numerici del repository, dell'ambiente e dei revisori. Sostituisci tutti gli ID di prova. |
 | `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. Scegli due ruoli distinti, diversi da quelli riservati e da `csv`, `esperto`, `lettore` e `scadenza`. |
@@ -662,7 +662,7 @@ python3 -I -B scripts/install-ouf-a2.py apply "$CAMBIO/distributore.json" --plan
   python3 -I -B scripts/install-ouf-a2.py plan "$CAMBIO/distributore.json"
 ```
 
-Attendi `unchanged`. Sulla postazione usa il nuovo clone e la nuova consegna come `KIT`. Ripeti il passo 3, aggiorna anche il segreto delle rotte e sostituisci il digest autorizzato al passo 6. Il runner usa la revisione installata in A2. I media e il giornale iniziali restano invariati. Con 75 ripeti il comando interrotto con gli stessi input. Se il cambio si interrompe controlla checkout e piano prima di riprendere. Mantieni sospesi i lavori fino alla concordanza.
+Attendi `unchanged`. Sulla postazione usa il nuovo clone e la nuova consegna come `KIT`. Mantieni modalità e custode originali. Con `runner=false` passa al pacchetto. Solo con `runner=true` ripeti il passo 3, aggiorna anche il segreto delle rotte e sostituisci il digest autorizzato al passo 6. Il runner usa la revisione installata in A2. I media e il giornale iniziali restano invariati. Con 75 ripeti il comando interrotto con gli stessi input. Se il cambio si interrompe controlla checkout e piano prima di riprendere. Mantieni sospesi i lavori fino alla concordanza.
 
 ### Prepara il pacchetto
 
@@ -697,7 +697,46 @@ python3 -I -B scripts/install-ouf-a2.py apply "$USCITA/aggiornamento.json" --pla
 python3 -I -B scripts/install-ouf-a2.py plan "$USCITA/aggiornamento.json"
 ```
 
-Attendi `unchanged` per tutti i file. Sulla postazione GitHub avvia una volta
+Attendi `unchanged` per tutti i file. Scegli il percorso della macchina installata.
+
+### Rilascio locale senza runner
+
+Per un sito di produzione con `runner=false` servono la consegna originale in `/opt/$GEN-media`, il checkout allineato e A2 aggiornato come sopra. Il comando usa un solo modulo, quello di `candidato.json`. La raccolta del prodotto CI resta sulla postazione. Sul server opera da root in `$CODICE`, senza token GitHub.
+
+1. Confronta `candidato.json` con la ricevuta verificata e controlla la richiesta di firma. La richiesta lega modulo, chiave pubblica, profilo e coordinate CI, compresa l’impronta dello ZIP. Imposta `CHIAVE` alla privata Ed25519 attiva corrispondente alla pubblica indicata, alla prima consegna `CHIAVE="$FIRMA/firma"`. Firma una volta. Questa firma sui materiali è distinta dalla decisione sul piano e dalla firma A2 della ricevuta finale.
+
+```sh
+cd "$CODICE"
+umask 077
+cat "$USCITA/candidato.json" "$USCITA/richiesta-firma.json"
+```
+
+```sh
+TEMP=$(mktemp "$USCITA/.firma.XXXXXXXX") &&
+  openssl pkeyutl -sign -rawin -inkey "${CHIAVE:?}" -in "$USCITA/richiesta-firma.json" -out "$TEMP" &&
+  ln "$TEMP" "$USCITA/richiesta-firma.ed25519" && unlink "$TEMP"
+python3 -I -B scripts/a5/rilascia.py "$USCITA"
+```
+
+2. Attendi la richiesta del custode con uscita 75. Leggi il piano indicato. Confronta modulo, immagini attuale e nuova, migrazione e ritorno. `AVAILABLE` indica che il predecessore è conservato. `IF_DATABASE_UNCHANGED` richiede anche la conferma della banca invariata. Solo se approvi imposta `PIANO_MODULO` all’impronta mostrata per `apply`. È diversa da `PIANO` usata per installare il profilo. Scrivi da root con gruppo root e modo 0600, senza sovrascrivere.
+
+```sh
+(umask 077; set -C; printf '%s\n' "${PIANO_MODULO:?}" > "$USCITA/rilascio-apply.sha256")
+python3 -I -B scripts/a5/rilascia.py "$USCITA"
+```
+
+3. Per MCP (`none`) attendi direttamente `READY`. Solo se A2 si ferma a `GATED`, per esempio per UDP o Onboarding con `spring-flyway`, leggi `migration-plan.json` nel percorso stampato. Il servizio attende con il predecessore fermo. Il rilascio ordinario ammette solo schema invariato, senza SQL pendente e con le impronte prima e dopo uguali. Per una modifica dello schema segui [rilascio di modulo](OUF_MODULE_RELEASE.md). Se approvi questa seconda fase imposta `MIGRAZIONE` alla nuova impronta mostrata per `migrate`.
+
+```sh
+(umask 077; set -C; printf '%s\n' "${MIGRAZIONE:?}" > "$USCITA/rilascio-migrate.sha256")
+python3 -I -B scripts/a5/rilascia.py "$USCITA"
+```
+
+4. Con 0 verifica la ricevuta `READY`, `ouf-rilasci`, `ouf-stato`, `ouf-salute moduli` e una lettura applicativa. Dopo un’interruzione o un’attesa ripeti **solo** `python3 -I -B scripts/a5/rilascia.py "$USCITA"` con gli stessi file. Con 75 deposita l’eventuale decisione richiesta, altrimenti attendi. Con 2 conserva tutti i materiali e leggi il motivo. `ROLLED_BACK` significa che il cambio è fallito e il motore ha ripristinato il predecessore. Verificane la salute. In caso di `HELD` senza ritorno confermato esamina il giornale prima di procedere. Non avviare un altro rilascio durante la ripresa.
+
+### Rilascio con runner GitHub
+
+Con `runner=true` sulla postazione GitHub avvia una volta
 
 ```sh
 gh workflow run onboarding-module-release.yml -R "${REPO:?}"
@@ -707,7 +746,7 @@ Ripeti la registrazione assistita del passo 6 per ciascun lavoro in coda, compre
 
 ### Torna alla versione precedente
 
-Dopo un errore verifica prima se la ricevuta indica già `ROLLED_BACK`. Se lo stato è incerto o `HELD`, conserva giornale e versioni e riconcilia l'esecuzione. Per ritirare un rilascio concluso in `READY`, dalla postazione GitHub usa il digest originale del piano del modulo in `PIANO_MODULO`.
+Dopo un errore verifica prima se la ricevuta indica già `ROLLED_BACK`. Se lo stato è incerto o `HELD`, conserva giornale e versioni e riconcilia l'esecuzione. Il ritiro volontario di un rilascio già in `READY` richiede il runner. Dalla postazione GitHub usa il digest originale del piano del modulo in `PIANO_MODULO`.
 
 ```sh
 gh workflow run onboarding-module-release.yml -R "${REPO:?}" -f return_plan="${PIANO_MODULO:?}"

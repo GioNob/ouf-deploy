@@ -2054,3 +2054,11 @@ Il campione lascia una chiave vuota e una data illeggibile. La prova richiede 25
 visibili e una ferma, con riscontro della ricevuta THS. Per la seconda analisi verifica
 il diniego al lettore e due riletture dopo la revoca. Il promemoria si consulta una volta.
 Scambi simulati in locale. Restano da verificare sul banco il trasporto HUMAN e la revoca.
+
+## 2 gennaio 2027 - Task 1455, rilascio di un modulo senza runner
+
+Il custode firma la richiesta preparata da `aggiorna`, verifica il piano e deposita
+le impronte di apply e, se necessario, migrate. Il comando usa A2 e le ricevute
+del modulo. Le prove isolate con ZIP e firme Ed25519 coprono il cambio UDP e MCP,
+il rifiuto di materiali alterati, interruzioni durante il cambio e il ritorno automatico.
+Nessun servizio reale modificato. [Procedura](INSTALLARE_OUF.md#rilascio-locale-senza-runner).
