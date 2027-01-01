@@ -350,13 +350,19 @@ def docker(*args):
 # One weed server, including its auxiliary RPC listeners, on loopback.
 # Forward only the TLS stream inside this namespace. The A5 Docker archive
 # already supplies the static TCP proxy. No host listener or published port.
+# The certificate renewal compares the whole process tree before and after its
+# checks: once ready, this shell waits on a pipe and never forks a helper.
 BUSYBOX = "/usr/bin/busybox"
 PROXY = "/usr/bin/docker-proxy"
 SUPERVISE = """set -eu
 address=$1
 port=$2
-shift 2
-/usr/local/bin/weed "$@" &
+pipe=$3/ouf-wait
+shift 3
+/busybox rm -f "$pipe"
+/busybox mkfifo "$pipe"
+exec 9<>"$pipe"
+/usr/local/bin/weed "$@" 9>&- &
 backend=$!
 trap 'kill "$backend" 2>/dev/null || :; wait "$backend" || :; exit 0' TERM INT
 hex=$(printf '%04X' "$port")
@@ -365,7 +371,7 @@ until /busybox grep -q "0100007F:$hex 00000000:0000 0A " /proc/net/tcp; do
     /busybox sleep 1
 done
 # fd 3 carries the proxy startup notification, not application data.
-/docker-proxy -proto tcp -host-ip "$address" -host-port "$port" -container-ip 127.0.0.1 -container-port "$port" 3>/dev/null &
+/docker-proxy -proto tcp -host-ip "$address" -host-port "$port" -container-ip 127.0.0.1 -container-port "$port" 3>/dev/null 9>&- &
 frontend=$!
 stop() {
     trap '' TERM INT
@@ -376,7 +382,7 @@ stop() {
 }
 trap 'stop; exit 0' TERM INT
 while kill -0 "$frontend" 2>/dev/null && kill -0 "$backend" 2>/dev/null; do
-    /busybox sleep 1
+    read -t 1 -r _ <&9 || :
 done
 stop
 exit 1
@@ -386,7 +392,7 @@ exit 1
 def command(cfg, server, port):
     target = server["destination"]
     tls = target + "/" + server["tlsDir"]
-    return ["sh", "-c", SUPERVISE, "storage", cfg["ip"], str(port),
+    return ["sh", "-c", SUPERVISE, "storage", cfg["ip"], str(port), cfg["tmpTarget"],
             "-logtostderr=true", "server", "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
             "-dir=" + cfg["dataTarget"], f"-master.port={cfg['master']}",
             f"-master.volumeSizeLimitMB={cfg['volumeMB']}", f"-volume.port={cfg['volume']}",

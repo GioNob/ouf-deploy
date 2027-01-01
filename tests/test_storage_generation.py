@@ -4,7 +4,13 @@ import stat
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 import runpy
+import shutil
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,6 +26,73 @@ def example():
     base = PurePosixPath("/srv/lab")
     old = lab["fixture"](base, "earlier", "192.0.2.10", "image", {}, {})
     return lab["fixture"](base, "later", "192.0.2.11", "image", {}, lab["inventory"](old))
+
+
+class Supervisor(unittest.TestCase):
+    """The real shell text, with two harmless programs in place of weed and proxy."""
+
+    def setUp(self):
+        busybox = shutil.which("busybox")
+        if sys.platform != "linux" or not busybox and not os.environ.get("CI"):
+            self.skipTest("Linux e busybox richiesti")
+        self.assertTrue(busybox, "busybox assente nella CI")
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        listener = self.enterContext(socket.create_server(("127.0.0.1", 0)))
+        for name in ("weed", "docker-proxy"):
+            (home/name).write_text("#!/bin/sh\nexec sleep 1000\n")
+            (home/name).chmod(0o755)
+        script = g.SUPERVISE
+        for path, fake in (("/usr/local/bin/weed", home/"weed"), ("/docker-proxy", home/"docker-proxy"),
+                           ("/busybox", busybox)):
+            self.assertIn(path, script)
+            script = script.replace(path, str(fake))
+        self.shell = subprocess.Popen([busybox, "sh", "-c", script, "storage", "192.0.2.1",
+                                       str(listener.getsockname()[1]), str(home), "server"], start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.close)
+        self.task = Path("/proc")/str(self.shell.pid)
+        end = time.monotonic()+10
+        while [(Path("/proc")/p/"comm").read_text().strip() for p in self.children()[:2]] != ["sleep"]*2:
+            self.assertLess(time.monotonic(), end, "programmi non avviati")
+            time.sleep(.05)
+        time.sleep(1.1)
+
+    def close(self):
+        try:
+            os.killpg(self.shell.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.shell.wait(10)
+
+    def children(self):
+        return (self.task/"task"/str(self.shell.pid)/"children").read_text().split()
+
+    def test_the_process_tree_stays_still_while_the_renewal_checks(self):
+        from tools.cert_autorenew import ack
+        seen = set()
+        for _ in range(50):
+            seen.add(ack.processes(self.task))
+            time.sleep(.05)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen.pop()), 3)
+
+    def test_either_program_ending_stops_both(self):
+        for victim in (0, 1):
+            with self.subTest(victim=victim):
+                pids = self.children()
+                os.kill(int(pids[victim]), signal.SIGKILL)
+                self.assertEqual(self.shell.wait(10), 1)
+                self.assertFalse(any((Path("/proc")/p).exists() for p in pids))
+            if victim == 0:
+                self.doCleanups()
+                self.setUp()
+
+    def test_term_stops_both_at_once(self):
+        pids, since = self.children(), time.monotonic()
+        self.shell.terminate()
+        self.assertEqual(self.shell.wait(10), 0)
+        self.assertLess(time.monotonic()-since, 3)
+        self.assertFalse(any((Path("/proc")/p).exists() for p in pids))
 
 
 class Generation(unittest.TestCase):
