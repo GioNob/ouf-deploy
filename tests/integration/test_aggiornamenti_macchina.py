@@ -422,7 +422,7 @@ class Release(Installed):
             with executor.operation.public_output.scope(p, key_path=op.key_path):
                 return executor.operation.plan(p, self.rt, previous_release=op.previous_release)
         with patch.object(executor, "RESTART_RECEIPTS", root, create=True):
-            self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
+            self.assertEqual(plan()["reason"], "PREDECESSOR_START_UNPROVEN")
             stamp = tip["planSha256"]
             store.save(root/("restart-"+stamp+".json"), dict(cid=NEW, planSha256=stamp,
                                                             startedAt="restarted", pid=71))
@@ -432,7 +432,7 @@ class Release(Installed):
             self.assertEqual(approved["status"], "PLANNED", approved)
             self.assertEqual(approved["plan"]["predecessorPlanSha256"], stamp)
             with patch.dict(live["State"], Pid=72):
-                self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
+                self.assertEqual(plan()["reason"], "PREDECESSOR_START_UNPROVEN")
             store.save(root/"profile.json", self.cfg, replace=True)
             third = "4"*64
             with patch.multiple(native, OLD=NEW, NEW=third):

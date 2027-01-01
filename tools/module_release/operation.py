@@ -65,8 +65,9 @@ def observe(p, rt, previous_release=None):
     released = p.get("sameSchema") and reviewed.OWNER_LABEL in (old["Config"].get("Labels") or {})
     previous = previous_release() if (released or old["Image"] != p["oldImage"]) and previous_release else None
     if previous:
-        require(old["Id"] == previous["successorCid"] and matches_predecessor(p, old, previous),
-                "PREDECESSOR_CHANGED")
+        require(old["Id"] == previous["successorCid"], "PREDECESSOR_CHANGED")
+        change = predecessor_change(p, old, previous)
+        require(not change, change)
     check_persistent_paths(p, old)
     baseline(p, old, predecessor_image=previous["imageId"] if previous else None)
     require(old["Image"] != p["ci"]["imageId"] or "generation" in p or "configDelta" in p or resilience.changes(p, old), "ALREADY_INSTALLED")
@@ -775,17 +776,25 @@ observe = public_output.release_output(observe)
 
 
 def matches_predecessor(profile, doc, previous):
+    return not predecessor_change(profile, doc, previous)
+
+
+def predecessor_change(profile, doc, previous):
+    """None for the released container, or the reason it is not recognized."""
     # The signed predecessor frame belongs to the run that issued its receipt.
     with public_output.scope(dict(profile)):
         public_output.use_plan(previous)
         if snapshot(doc, recorded=True) == previous["successorFrameSha256"]:
-            return True
-        if not profile.get("sameSchema") or previous.get("immutableFrameSha256") != reviewed.frame.immutable(doc):
-            return False
+            return None
         stamp = previous["planSha256"]
-        return (doc["Config"]["Labels"].get(reviewed.OWNER_LABEL) == stamp and
-                previous.get("restart") == dict(cid=doc["Id"], planSha256=stamp,
-                                                startedAt=doc["State"]["StartedAt"], pid=doc["State"]["Pid"]))
+        if (not profile.get("sameSchema") or previous.get("immutableFrameSha256") != reviewed.frame.immutable(doc)
+                or doc["Config"]["Labels"].get(reviewed.OWNER_LABEL) != stamp):
+            return "PREDECESSOR_CHANGED"
+        if previous.get("restart") != dict(cid=doc["Id"], planSha256=stamp,
+                                           startedAt=doc["State"]["StartedAt"], pid=doc["State"]["Pid"]):
+            # The same container, started by someone who left no receipt of this start.
+            return "PREDECESSOR_START_UNPROVEN"
+        return None
 
 
 def bind_plan(p, body, old, rt, request, defaults):

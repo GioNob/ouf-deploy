@@ -69,7 +69,8 @@ def configuration(doc):
 def baseline(p, old, *, predecessor_image=None):
     host = old["HostConfig"]
     require(matches(SHA, old["Id"]) and old["Image"] == (predecessor_image or p["oldImage"])
-            and old["Name"] == "/" + p["container"] and old["State"]["Running"], "PREDECESSOR_CHANGED")
+            and old["Name"] == "/" + p["container"], "PREDECESSOR_CHANGED")
+    require(old["State"]["Running"], "PREDECESSOR_NOT_RUNNING")
     require(old["Config"]["Entrypoint"] in (ENTRY, supervised_gate.ENTRY) and old["Config"]["Cmd"] == p["gate"]["command"]
             and [old["Path"], *old["Args"]] == old["Config"]["Entrypoint"] + p["gate"]["command"], "KNOWN_GATE_REQUIRED")
     require(not host["AutoRemove"] and host["RestartPolicy"]["Name"] == "no"
