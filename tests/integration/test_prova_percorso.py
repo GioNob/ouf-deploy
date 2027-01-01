@@ -433,10 +433,29 @@ class PathTest(unittest.TestCase):
         p.form_token = Mock(return_value="fresh")
         p.card = Mock(return_value="replacement")
         p.interrupt = Mock()
+        p.next_step = dict(tool=pilot.WAIT,arguments=dict(analysisId="a"))
+        p.rpc = Mock(return_value=dict(structuredContent=dict(next=dict(tool=pilot.READ,arguments={}))))
         original = dict(card=dict(meaningReview=dict(columns=[
             dict(title=f,options=[] if f in pilot.NEW else [dict(label=f)]) for f in p.sample.header])))
         self.assertEqual(p.terms(ref,original),(new,"replacement"))
         p.interrupt.assert_called_once_with()
+        # With MCP on duty, the open chat keeps asking. The page alone would wait forever.
+        p.rpc.assert_called_once_with("tools/call",name=pilot.WAIT,arguments=dict(analysisId="a"))
+        p.keep_chat()
+        p.rpc.assert_called_with("tools/call",name=pilot.READ,arguments={})
+        p.rpc.return_value = dict(structuredContent=dict(next=dict(tool=pilot.DECIDE,arguments={})))
+        p.keep_chat()
+        self.assertIsNone(p.open_chat)
+        # The new card of this same practice, never of another one.
+        p.practice, p.analysis, p.unit = ("s","v"), "a", dict(unitRef="table:0")
+        prepare = dict(tool="source.onboarding.review.prepare",arguments=dict(sourceId="s",
+            onboardingVersionId="v",analysisId="a",unitProfileRef=p.unit,commandKey="k"))
+        p.open_chat = prepare
+        p.keep_chat()
+        p.rpc.assert_called_with("tools/call",name=prepare["tool"],arguments=prepare["arguments"])
+        p.open_chat = dict(prepare,arguments=dict(prepare["arguments"],analysisId="b"))
+        with self.assertRaises(ValueError):
+            p.keep_chat()
         calls = [c.args for c in p.post.call_args_list]
         self.assertEqual([b["expectedVersion"] for _,_,b in calls],[0,0,0,0,1,2,7,8,10])
         self.assertEqual(len({b["requestId"] for _,_,b in calls}),len(calls))
@@ -452,7 +471,7 @@ class PathTest(unittest.TestCase):
         p.login, p.pause, p.ths = Mock(), Mock(), Mock()
         token = dict(csrfHeader="X-CSRF",csrfToken="new")
         busy = dict(token,code="THS_REVIEW_STALE_CARD",state="VERIFYING")
-        for status, body in ((200,token),(412,busy)):
+        for status, body in ((200,token),(412,busy),(412,dict(token,code="THS_REVIEW_STALE_CARD"))):
             p.ths.send.return_value = Mock(status_code=status,json=Mock(return_value=body))
             self.assertEqual(p.form_token("ref")["csrfToken"],"new")
         for status, body in ((412,dict(busy,state="STALE")),(412,dict(busy,closed=True)),(200,{})):

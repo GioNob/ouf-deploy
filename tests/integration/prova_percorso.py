@@ -1086,7 +1086,9 @@ class Pilot:
             r = self.ths.send(self.base+REVIEW+"api/"+ref, headers={"Accept":"application/json"}, expected=(200,412))
             body = r.json()
             require(r.status_code == 200 or (body.get("code") or body.get("detail")) == "THS_REVIEW_STALE_CARD"
-                    and body.get("state") == "VERIFYING" and not body.get("closed"), "Scheda chiusa durante la pubblicazione")
+                    # No state: the checks are over and the chat has yet to prepare the new card.
+                    and body.get("state") in (None,"VERIFYING") and not body.get("closed"),
+                    f"Scheda chiusa durante la pubblicazione: {body.get('state')} {body.get('closed')}")
             require(body.get("csrfHeader") and body.get("csrfToken"), "Pagina senza chiave di invio")
             return body
         return self.retry(read)
@@ -1838,6 +1840,24 @@ class TermPilot(Pilot):
             self.catalog = previous.catalog
             self.previous_concepts = previous.concepts
 
+    open_chat = None
+
+    def keep_chat(self):
+        """The open chat waits while the person is on the page. The mandate moves only with a chat that asks."""
+        card = "source.onboarding.review.prepare"
+        steps = (WAIT,READ,"source.onboarding.read",card)
+        step = self.open_chat or self.next_step
+        require(step and step["tool"] in steps, "La chat non aspetta la scheda")
+        if step["tool"] == card:
+            args = step["arguments"]
+            require((args["sourceId"],args["onboardingVersionId"]) == self.practice and args["analysisId"] == self.analysis
+                    and args["unitProfileRef"] == self.unit, "Scheda di altra pratica")
+        result = self.rpc("tools/call", name=step["tool"], arguments=step["arguments"])
+        body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        nxt = body.get("next") or {}
+        # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
+        self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
+
     def terms(self, ref, view):
         url = REVIEW+"api/"+ref+"/term-plan"
         plan = self.get(url)
@@ -1895,6 +1915,8 @@ class TermPilot(Pilot):
                 self.mark("significati")
                 return replacement, self.card(replacement,new_catalog=True)
             if action == "get":
+                if plan.get("awaitingCsv"):
+                    self.keep_chat()
                 self.pause(5)
                 plan = self.get(url)
                 continue
