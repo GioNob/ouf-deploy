@@ -105,7 +105,7 @@ class Richiesta(unittest.TestCase):
     def test_evento(self):
         with patch.object(backup, "run", return_value="Ripresa completata") as save, self.assertRaises(backup.Held):
             backup.before_event(True)
-        save.assert_called_once_with(["salva"])
+        save.assert_called_once_with(["salva"], manual_copy=True)
 
 
 class Night(unittest.TestCase):

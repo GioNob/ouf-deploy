@@ -19,6 +19,7 @@ from .profile import HEX, Held, canonical, custody, require, sha, unique, valida
 RUN = re.compile(r"[1-9][0-9]{0,19}")
 EXECUTOR = Path("/opt/ouf-a2")
 RECEIPTS = Path("/var/lib/ouf-platform/receipts")
+LOCK_WAIT = 120
 RESTORE = history.RESTORE
 MACHINE = history.MACHINE
 TLS_STATE = Path("/var/lib")
@@ -89,6 +90,25 @@ class ReleaseError(Held):
 
 class OpenTransaction(ReleaseError):
     code = "RELEASE_TRANSACTION_OPEN"
+
+
+def reserve(acquire, *, wait, timeout=LOCK_WAIT, clock=None, sleep=None):
+    """Retry only acquisition. Each failed attempt must release its partial locks."""
+    if not wait:
+        return acquire()
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    deadline = clock() + timeout
+    while True:
+        try:
+            return acquire()
+        except (BlockingIOError, OpenTransaction) as error:
+            if isinstance(error, OpenTransaction) and error.residue != "executor-lock":
+                raise
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+            sleep(min(1, remaining))
 
 
 @contextmanager

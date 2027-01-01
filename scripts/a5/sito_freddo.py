@@ -17,12 +17,12 @@ from capture.contract import Held, canonical, digest_file, read_json, require, s
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from scripts.a5 import machine as m, attese, campione, ripresa
 from tools.platform_restart import identity, recovery
+from tools.platform_restart.identity import LOCK_WAIT
 
 UNITS = Path("/etc/systemd/system")
 BOOT = "ouf-platform-start.service"
 BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
-LOCK_WAIT = 120
 VERIFY_WAIT = 300
 JOURNAL = m.RESTORE
 STAGE = Path("/.ouf-ripristino")
@@ -417,7 +417,10 @@ def gateway_rows(name):
 def catalogue(root, *, verify=False, locked=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
     if not locked:
-        with identity.release_locks([dict(executorRoot=identity.EXECUTOR)]):
+        with ExitStack() as stack:
+            sources = [dict(executorRoot=identity.EXECUTOR)]
+            identity.reserve(lambda: stack.enter_context(identity.release_locks(sources)),
+                             wait=not verify)
             return catalogue(root, verify=verify, locked=True)
     from tools.module_release import instance
     from tools.site_profile import keycloak, d213
@@ -671,19 +674,6 @@ def backup(cfg, folder):
     return pin
 
 
-def reserve(stack):
-    """The guardian and MCP timers hold these locks for moments. The site still runs, so waiting is free."""
-    from tools.platform_restart.identity import maintenance_lock
-    limit = time.monotonic()+LOCK_WAIT
-    while True:
-        try:
-            return stack.enter_context(maintenance_lock(site=True))
-        except BlockingIOError:
-            if time.monotonic() >= limit:
-                raise
-            time.sleep(1)
-
-
 def settle(timers):
     """A timer job may already be running. Its timer is stopped and the site still runs, so waiting is free."""
     limit = time.monotonic()+LOCK_WAIT
@@ -710,7 +700,8 @@ def verify_awake(root, info):
 def stopped_copy(cfg, folder, info):
     try:
         with ExitStack() as stack:
-            locks = reserve(stack)
+            locks = identity.reserve(lambda: stack.enter_context(identity.maintenance_lock(site=True)),
+                                     wait=True, timeout=LOCK_WAIT)
             pin = capture_locked(cfg, folder, info, locks)
             # Il rilascio successivo può partire solo dopo la seconda misura.
             verify_awake(generation(info["generation"]), info)

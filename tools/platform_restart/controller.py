@@ -713,17 +713,24 @@ class Controller:
                     if prior:
                         self.allow_start()
                         return prior
-            if action == "start" and mode != "plan":
-                self.allow_start()
             sources = [m["gate"]["identity"] for m in self.members.values() if "identity" in m.get("gate", {})]
+            reconcile = is_boot and "recovery" in self.cfg and "generation" in self.cfg
+            exclusive = reconcile or action == "start" and mode != "plan" and "ontopia" in self.cfg.get("recovery", {})
+
+            def acquire():
+                if mode == "plan" and action == "start" and "recovery" in self.cfg:
+                    # A completed stop still permits --prova. An active stop takes priority.
+                    from .recovery import outstanding
+                    require(not any(outstanding(self.cfg["receipts"])), "STOP_REQUESTED")
+                elif action == "start" and mode != "plan":
+                    self.allow_start()
+                locks.enter_context(identity.release_locks(sources, exclusive=exclusive))
+
             try:
-                reconcile = is_boot and "recovery" in self.cfg and "generation" in self.cfg
-                if reconcile or action == "start" and mode != "plan" and "ontopia" in self.cfg.get("recovery", {}):
-                    locks.enter_context(identity.release_locks(sources, exclusive=True))
-                    if reconcile:
-                        reconcile_publications(sources)
-                else:
-                    locks.enter_context(identity.release_locks(sources))
+                # Site precedes A2 for the guardian, MCP and cold copies alike.
+                identity.reserve(acquire, wait=not is_boot, clock=self.clock, sleep=self.sleep)
+                if reconcile:
+                    reconcile_publications(sources)
             except identity.OpenTransaction as error:
                 report.update(owners=sorted({s.get("module", s["source"]) for s in sources}),
                               residual=error.residue)
