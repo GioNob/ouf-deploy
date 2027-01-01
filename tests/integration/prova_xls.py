@@ -37,8 +37,14 @@ def xls(tables, formats=()):
             offset += len(sheet)
         return result
 
-    shared = b"".join(pack("<HB", len(s), 0) + s.encode("ascii") for s in strings)
-    tail = record(0xFC, pack("<II", count, len(strings)) + shared) + eof
+    # The shared strings go on in CONTINUE records, always between two strings.
+    parts = [pack("<II", count, len(strings))]
+    for s in strings:
+        text = pack("<HB", len(s), 0) + s.encode("ascii")
+        if len(parts[-1]) + len(text) > 8224:
+            parts.append(b"")
+        parts[-1] += text
+    tail = b"".join(record(0x3C if i else 0xFC, part) for i, part in enumerate(parts)) + eof
     start = bof(5) + record(0x42, pack("<H", 1200))
     for code, mask in enumerate(formats, 164):
         start += record(0x41E, pack("<HHB", code, len(mask), 1) + mask.encode("utf-16le"))
