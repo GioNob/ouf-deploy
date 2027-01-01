@@ -814,11 +814,19 @@ class PathTest(unittest.TestCase):
             payload = kwargs["json"]
             self.assertEqual(payload["params"]["arguments"]["analysisId"],p.analysis)
             return Mock(status_code=200,text=pilot.json.dumps(dict(id=payload["id"],
-                        result=dict(isError=True,content=[dict(text=content)]))))
+                        result=dict(isError=True,content=[dict(text=content)],structuredContent=seen))))
         reader.send.side_effect = reply
         with patch.object(pilot,"Lab",return_value=reader):
-            content = "denied"
+            content, seen = "denied", None
             p.denied_chat()
+            refused = dict(analysisId=p.analysis,code="ANALYSIS_NOT_FOUND_OR_SCOPE_CHANGED",next={},retryable=False)
+            seen = refused
+            p.denied_chat()
+            for other in (dict(analysisId="another"),dict(columns=[]),dict(code="ANALYSIS_RUNNING")):
+                seen = refused | other
+                with self.assertRaises(ValueError):
+                    p.denied_chat()
+            seen = refused
             content = p.sample.rows[2][4]
             with self.assertRaises(ValueError):
                 p.denied_chat()

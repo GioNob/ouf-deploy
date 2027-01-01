@@ -668,9 +668,17 @@ class Pilot:
             if not first_features.enabled("tableReview"):
                 require("/trusted-human/table-review/" not in json.dumps(result), "Rinvio MCP a table-review")
             if reader is not None:
-                require(result.get("id") == body["id"] and result.get("result",{}).get("isError") is True
-                        and not result["result"].get("structuredContent",{}).get("analysisId"),
-                        "Il lettore ha aperto l'analisi del titolare")
+                told = result.get("result",{})
+                seen = told.get("structuredContent") or {}
+                # A refusal may repeat the identifier that the reader sent, and nothing else of the analysis.
+                # Only names and codes in the message. Never the text of the reply.
+                require(result.get("id") == body["id"] and told.get("isError") is True
+                        and set(seen) <= {"analysisId","code","next","retryable"}
+                        and seen.get("analysisId") in (None,params["arguments"].get("analysisId"))
+                        and (not seen or seen["code"] == "ANALYSIS_NOT_FOUND_OR_SCOPE_CHANGED"),
+                        "Il lettore ha aperto l'analisi del titolare: "
+                        + json.dumps(dict(isError=told.get("isError"),error=(result.get("error") or {}).get("code"),
+                                          fields=sorted(seen),reasonCode=(seen.get("next") or {}).get("reasonCode"))))
                 return
             if expect_error:
                 require(result.get("id") == body["id"] and
