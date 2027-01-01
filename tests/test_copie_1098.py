@@ -592,6 +592,33 @@ class Guasti(unittest.TestCase):
             with patch.object(host,"VERIFY_WAIT",0), self.assertRaises(TimeoutError):
                 host.stopped_copy({},self.root,info)
 
+    def test_gateway_is_read_in_small_pages_of_one_revision(self):
+        import base64
+        encoded = lambda text: base64.b64encode(text.encode()).decode()
+        names = [f"/apisix/routes/{n:03d}" for n in range(252)]
+        calls = []
+        def etcd(*args, wait):
+            options = dict(a.split("=",1) for a in args if a.startswith("--"))
+            start, end = args[args.index("get")+1:args.index("get")+3]
+            calls.append(options)
+            found = [n for n in names if start <= n < end]
+            page = found[:int(options["--limit"])]
+            # A change during the reading is invisible at the first revision.
+            return json.dumps(dict(header=dict(revision=7+len(calls)),count=len(found),more=len(found)>len(page),
+                                   kvs=[dict(key=encoded(n),value=encoded("v"+n)) for n in page]))
+        with patch.object(host,"command",side_effect=etcd):
+            rows = host.gateway_rows("etcd")
+        self.assertEqual(rows,{encoded(n):encoded("v"+n) for n in names})
+        self.assertTrue(all(int(c["--limit"]) <= 16 for c in calls))
+        self.assertNotIn("--rev",calls[0])
+        self.assertEqual({c["--rev"] for c in calls[1:]},{"8"})
+        row = dict(key=encoded(names[0]),value="")
+        for broken in (dict(count=0), dict(count=2,kvs=[row]), dict(count=2,kvs=[row],more=True)):
+            answer = json.dumps(dict(broken,header=dict(revision=1)))
+            with self.subTest(broken), patch.object(host,"command",return_value=answer), \
+                    self.assertRaisesRegex(host.Held,"GATEWAY_PARTIAL"):
+                host.gateway_rows("etcd")
+
     def test_current_mirror(self):
         from tools.site_profile import ontopia_refresh as refresh
         info = dict(services=dict(semanticService="semantic",runner={}))

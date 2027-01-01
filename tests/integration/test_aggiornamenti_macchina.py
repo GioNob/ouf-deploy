@@ -360,7 +360,7 @@ class Release(Installed):
                 dict(done=dict(docker=cold.sha(cold.canonical({}))))]
         responses = ["fixture\nfailed", cold.ENGINE[1], json.dumps([NEW,"exited","no",{}]),
                      json.dumps([OLD,image,[dict(Type="volume", Name="vol")],True,"no"]), "vol",
-                     json.dumps(dict(kvs=[dict(key="k",value="v")],count=1))]
+                     json.dumps(dict(header=dict(revision=1),kvs=[dict(key="k",value="v")],count=1))]
         real = Path.read_bytes
         executor = root/"executor"
         executor.mkdir(exist_ok=True)

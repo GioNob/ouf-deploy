@@ -1,4 +1,5 @@
 """Dedicated A5. Preserve the installed generation, including PostgreSQL OIDs and Engine IDs."""
+import base64
 from contextlib import ExitStack
 from copy import deepcopy
 import json
@@ -389,6 +390,25 @@ def module_mounts(policy, paths, *, destination=None):
     return records
 
 
+def gateway_rows(name):
+    """Small pages of one revision. etcdctl shares the memory limit of etcd, so one large answer can kill both."""
+    rows, start, options, total = {}, "/apisix/", [], None
+    while True:
+        page = json.loads(command("docker","exec",name,"etcdctl","get",start,"/apisix0","--limit=16",*options,
+                                  "-w","json",wait=True))
+        before = len(rows)
+        rows.update((row["key"],row["value"]) for row in page.get("kvs",[]))
+        if total is None:
+            total, options = int(page.get("count",0)), ["--rev="+str(page["header"]["revision"])]
+        if not page.get("more"):
+            break
+        require(len(rows) > before, "GATEWAY_PARTIAL")
+        # The next page repeats the last key, since an argument cannot carry the byte after it.
+        start = base64.b64decode(page["kvs"][-1]["key"]).decode()
+    require(rows and len(rows) == total, "GATEWAY_PARTIAL")
+    return rows
+
+
 def catalogue(root, *, verify=False, locked=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
     if not locked:
@@ -446,18 +466,14 @@ def catalogue(root, *, verify=False, locked=False):
         databases.add(keycloak.DATABASE)
     for db in databases:
         require(campione.sql(peer, db, "SELECT current_database()", db).decode() == db, "DB_MISSING")
-    etcd = services["etcd"]["name"]
-    data = json.loads(command("docker","exec",etcd,"etcdctl","--command-timeout=120s",
-                              "get","/apisix/","--prefix","-w","json",wait=True))
-    require(data.get("kvs") and not data.get("more") and int(data["count"]) == len(data["kvs"]),
-            "GATEWAY_PARTIAL")
+    gateway = gateway_rows(services["etcd"]["name"])
     versions = {name:m.checked_file(Path(name)) for name in m.BINARIES}
     require(sha(canonical(versions)) == read_json(m.STATE)["done"]["docker"], "RUNTIME_VERSION")
     require(site["access"]["installationId"] == root.name, "A5_GENERATION")
     return dict(generation=generation, policySha256=identity.digest(policy), receiptKeysSha256=identity.digest(keys),
                 images=images, databases=sorted(databases), system=peer["system"],
                 mirror=current_mirror, waitSources=waits,
-                gateway=sha(canonical(sorted([row["key"], row["value"]] for row in data["kvs"]))),
+                gateway=sha(canonical(sorted(gateway.items()))),
                 public=digest_file(root/"public/apisix.yaml"))
 
 

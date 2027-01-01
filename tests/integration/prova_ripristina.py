@@ -184,7 +184,7 @@ class Interruzioni(unittest.TestCase):
                 return json.dumps([doc["Id"],doc["Image"],[dict(Type="bind",Source=str(site/"trust"))],True,"no"])
             parked = [name for name in ("retained","second") if installed.rt.inspect(name,missing=True)]
             return {"ps":"\n".join(["fixture","etcd",*parked]),"info":host.ENGINE[1],"volume":"pg",
-                    "exec":json.dumps(dict(kvs=[dict(key="route",value="v")],count=1))}[args[1]]
+                    "exec":json.dumps(dict(header=dict(revision=1),kvs=[dict(key="route",value="v")],count=1))}[args[1]]
         self.use(patch.object(host,"command",side_effect=command))
 
     def offline_copy(self, site, info, archive):
