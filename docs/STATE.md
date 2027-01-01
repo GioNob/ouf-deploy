@@ -4,7 +4,7 @@ Per preparare una macchina vuota, verificare gli accessi e recuperare un sito se
 
 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali.
 Prove di accensione e spegnimento, acquisizione di A2, certificati, posta e copia manuale
-attendono fino a 120 secondi per acquisizione. Il comando notturno resta invariato.
+attendono fino a 120 secondi per acquisizione. Anche la copia notturna attende A2 e il guardiano.
 Verificati localmente contesa, scadenza e rifiuti immediati con tempo simulato.
 Restano da osservare su Linux la concorrenza reale con i timer e il rilascio dei descrittori.
 

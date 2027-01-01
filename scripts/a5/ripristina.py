@@ -298,7 +298,7 @@ def reason_code(exc):
     return type(exc).__name__
 
 
-def save_site(*, timer=False):
+def save_site():
     path = ROOT/"tentativo.json"
     previous = reconcile()
     start = time.time()
@@ -309,7 +309,7 @@ def save_site(*, timer=False):
     pending = dict(state="RUNNING", since=since, boot=host.current_boot(), pid=os.getpid(), failure=previous.get("failure"))
     save(path, pending)
     try:
-        result = capture(timer=timer)
+        result = capture()
     except Exception as exc:
         if read_json(path)["state"] == "PUBLISHING":
             reconcile()
@@ -326,13 +326,13 @@ def save_site(*, timer=False):
     return result
 
 
-def capture(*, timer=False):
+def capture():
     cfg = cipher(config(CONFIG))
     partial = discard_partial()
     previous = list_runs()
     size = sum(p.stat().st_size for p in (ROOT/previous[-1]).glob("*.age")) if previous else 0
     require(shutil.disk_usage(ROOT).free > cfg["minFreeMiB"]*MIB + size, "CAPTURE_FREE_SPACE")
-    pin = host.backup(cfg, partial, timer=timer)
+    pin = host.backup(cfg,partial)
     publish(partial,cfg,pin=pin)
     return status()
 
@@ -782,7 +782,7 @@ def run(argv, *, manual_copy=False):
                 host.resume()
                 if reconcile().get("state") != "INTERRUPTED":
                     return "Ripresa completata, copia rinviata"
-            return save_site(timer=not manual_copy)
+            return save_site()
         if a.action == "ultima":
             return status()
         return serve(a.action)

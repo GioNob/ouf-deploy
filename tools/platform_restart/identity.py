@@ -154,9 +154,7 @@ def maintenance_lock(*, site=False):
         if site or os.path.lexists(receipts):
             try:
                 locks = stack.enter_context(release_locks([dict(executorRoot=EXECUTOR)], exclusive=True))
-            except OpenTransaction as error:
-                if error.residue != "executor-lock":
-                    raise
+            except Held:
                 raise BlockingIOError("Manutenzione A5 non disponibile") from None
         yield (fd, locks[EXECUTOR]) if site else None
 

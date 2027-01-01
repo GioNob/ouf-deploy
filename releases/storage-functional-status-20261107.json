@@ -11,7 +11,7 @@
     "lockWaitSeconds": 120,
     "pythonPassed": 282,
     "pythonSkipped": 1,
-    "checks": "Sei percorsi manuali, scadenza e contesa simulate, priorità allo spegnimento, timer senza attese aggiunte",
+    "checks": "Sei percorsi manuali, scadenza e contesa simulate, priorità allo spegnimento, secondo giro con 121 prove superate su copia notturna, certificati e percorsi correlati",
     "limits": "Windows, senza flock Linux reale, systemd, rete, Docker o installazione"
   },
   "tlsInstallationArchive1426": {

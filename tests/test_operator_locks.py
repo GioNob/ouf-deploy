@@ -124,7 +124,7 @@ class OperatorLocks(unittest.TestCase):
 
         root = self.root/"ouf-test-tls"
         with patch.object(manager.expiry, "read", return_value=data), patch("time.sleep", pause), \
-                patch.object(manager, "Path", side_effect=[self.root]*6), \
+                patch.object(manager, "Path", return_value=self.root), \
                 patch.object(type(root), "stat", return_value=SimpleNamespace(st_uid=0, st_mode=0o40700)), \
                 patch.object(identity, "maintenance_lock", side_effect=maintenance) as lock, \
                 patch.object(manager, "cycle", return_value=0) as cycle:
@@ -132,16 +132,21 @@ class OperatorLocks(unittest.TestCase):
             self.assertEqual(manager.main(argv+["rinnova", "--riga", "web"]), 0)
             self.assertEqual(lock.call_count, 2)
             self.assertGreater(self.now, 0)
-            self.now = 0
-            lock.side_effect = BlockingIOError
-            with self.assertRaises(BlockingIOError):
-                manager.main(argv+["ritorna", "--riga", "web"])
-            self.assertEqual(self.now, 120)
-            self.now = 0
-            with self.assertRaises(BlockingIOError):
-                manager.main(argv+["controlla"])
-            self.assertEqual(self.now, 0)
             cycle.assert_called_once()
+
+        with patch.object(manager.expiry, "read", return_value=data), patch.object(identity, "RECEIPTS", self.root), \
+                patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("module-lock")) as release, \
+                patch.object(type(root), "stat", return_value=SimpleNamespace(st_uid=0, st_mode=0o40700)), \
+                patch.object(sys, "path", sys.path.copy()):
+            for args, delay in [(["ritorna", "--riga", "web"], 120), (["controlla"], 0)]:
+                self.now = 0
+                with patch.object(sys, "argv", ["manager", *argv, *args]), \
+                        patch("pathlib.Path", side_effect=[Path(manager.__file__), self.root, self.root]), \
+                        self.assertRaises(SystemExit) as result:
+                    runpy.run_path(manager.__file__, run_name="__main__")
+                self.assertEqual((result.exception.code, self.now), (75, delay))
+                release.assert_called()
+                release.reset_mock()
 
     def test_mail_commands_and_timer(self):
         with patch.object(health, "STATE", self.root/"state"), patch.object(health.site, "load", return_value={}), \
@@ -181,15 +186,6 @@ class OperatorLocks(unittest.TestCase):
                 host.catalogue(self.root)
             self.assertEqual(self.now, 0)
 
-    def test_nightly_copy_does_not_queue_at_either_measurement(self):
-        with patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("executor-lock")), \
-                self.assertRaises(identity.OpenTransaction):
-            host.catalogue(self.root, timer=True)
-        with patch.object(identity, "maintenance_lock", side_effect=BlockingIOError), \
-                self.assertRaises(BlockingIOError):
-            host.stopped_copy({}, self.root, {}, timer=True)
-        self.assertEqual(self.now, 0)
-
     def test_manual_copy_and_timers(self):
         with patch.object(os, "open", return_value=7), patch.object(os, "close"), \
                 patch.object(backup, "private_dir"), patch.object(host, "RESUME", self.root/"resume"), \
@@ -198,7 +194,7 @@ class OperatorLocks(unittest.TestCase):
             self.flock.side_effect = [BlockingIOError(), None]
             self.assertEqual(backup.main(["evento", "salva"]), 0)
             self.assertGreater(self.now, 0)
-            save.assert_called_once_with(timer=False)
+            save.assert_called_once_with()
             self.now = 0
             self.flock.side_effect = BlockingIOError
             self.assertEqual(backup.main(["evento", "prima", "--con-copia"]), 75)
@@ -209,5 +205,10 @@ class OperatorLocks(unittest.TestCase):
             self.assertEqual(self.now, 0)
             save.assert_called_once()
             self.flock.side_effect = None
-            self.assertEqual(backup.main(["salva"]), 0)
-            save.assert_called_with(timer=True)
+            with patch.object(identity, "maintenance_lock", side_effect=[BlockingIOError(), nullcontext()]), \
+                    patch.object(host, "capture_locked", return_value=save.return_value) as capture, \
+                    patch.object(host, "generation"), patch.object(host, "verify_awake"):
+                save.side_effect = lambda: host.stopped_copy({}, self.root, dict(generation="test"))
+                self.assertEqual(backup.main(["salva"]), 0)
+                self.assertGreater(self.now, 0)
+                capture.assert_called_once()

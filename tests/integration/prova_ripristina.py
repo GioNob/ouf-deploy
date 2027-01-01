@@ -600,8 +600,7 @@ class Interruzioni(unittest.TestCase):
         self.use(patch.object(identity,"maintenance_lock"))
         self.use(patch.object(host,"wake"))
         command = self.use(patch.object(host,"command"))
-        def seal(cfg,partial,*,timer):
-            self.assertTrue(timer)
+        def seal(cfg,partial):
             partial.mkdir()
             for name in cli.FILES:
                 (partial/name).write_bytes(b"fixture")

@@ -2034,3 +2034,5 @@ La posta usa solo il lucchetto della salute. Uno spegnimento in corso ha precede
 
 Le sei prove iniziali hanno riprodotto il problema. Superate 272 prove locali, più 10 della
 suite di rinnovo con una saltata su Windows. Tempo e contesa simulati. Nessuna prova sul sito.
+Secondo giro, 121 prove superate. La copia notturna attende il guardiano e il timer dei
+certificati esce con 75 durante un rilascio aperto. Solo la copia manuale attende su `/srv`.

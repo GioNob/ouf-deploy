@@ -68,7 +68,7 @@ class Richiesta(unittest.TestCase):
                 patch.object(backup,"save_site",return_value=result) as save, patch("builtins.print") as output:
             marker.exists.return_value = False
             backup.run(["evento", "salva"])
-            save.assert_called_once_with(timer=False)
+            save.assert_called_once_with()
             self.assertEqual(json.loads(output.call_args.args[0]), result)
 
     def test_posta(self):
@@ -223,7 +223,7 @@ class Night(unittest.TestCase):
         self.assertEqual(site.load(backup.ACK), self.ack)
         self.sample(1, "CAPTURE_FREE_SPACE")
         with patch.object(backup, "config"), patch.object(backup, "cipher", return_value=dict(minFreeMiB=0,keep=3)), \
-                patch.object(host, "backup", side_effect=lambda cfg,path,*,timer:self.seal(path)), \
+                patch.object(host, "backup", side_effect=lambda cfg,path:self.seal(path)), \
                 patch.object(backup, "status"), patch.object(backup.time, "time", return_value=self.now):
             backup.save_site()
         self.assertEqual(self.sample(0, "in attesa di prelievo"), {})
