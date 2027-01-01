@@ -616,12 +616,12 @@ class Readers(unittest.TestCase):
             path = Path(work)/"abc-json.log"
             path.write_bytes(row("prima")+b"\0"*40+b'{"log":"mozz\n'+row('dopo "a" <b>'))
             path.with_name(path.name+".1").write_bytes(row("ruotata"))
-            with patch.object(readers.runtime, "docker", return_value=str(path)+"\n") as docker:
+            with patch.object(readers.runtime, "docker", return_value=str(path).encode()+b"\n") as docker:
                 rows = [r.strip() for r in self.src.log("iam")]
             self.assertEqual(rows, [b"ruotata", b"prima", b'{"log":"mozz', b'dopo "a" <b>'])
             self.assertEqual(docker.call_args.args[1:], ("inspect", "-f", "{{.LogPath}}", "prova-iam"))
             path.unlink()
-            with patch.object(readers.runtime, "docker", return_value=str(path)+"\n"), self.assertRaises(Drift):
+            with patch.object(readers.runtime, "docker", return_value=str(path).encode()+b"\n"), self.assertRaises(Drift):
                 list(self.src.log("iam"))
 
 

@@ -591,7 +591,7 @@ ROLLBACK;""")
 
     def container_log(self, name):
         """After a power cut Docker stops at the first damaged line and still reports success. The files have it all."""
-        path = Path(runtime.docker(dict(socket=self.site["dockerSocket"]), "inspect", "-f", "{{.LogPath}}", name).strip())
+        path = Path(runtime.docker(dict(socket=self.site["dockerSocket"]), "inspect", "-f", "{{.LogPath}}", name).decode().strip())
         parts = sorted(path.parent.glob(path.name+"*"), reverse=True)
         expect(path in parts, "registro del servizio assente")
         for part in parts:
