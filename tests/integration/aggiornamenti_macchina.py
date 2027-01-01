@@ -1,4 +1,5 @@
 """Solo nel guest laboratorio. Nessuna credenziale GitHub, nessun pull."""
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -173,8 +174,17 @@ def synthetic_job(cfg, req):
     }.__getitem__
 
 
+@contextmanager
+def reserved(*, exclusive=False):
+    """Like scripts/ouf-a2-executor: a guardian's short control is a wait, never a refusal."""
+    with ExitStack() as stack:
+        identity.reserve(lambda: stack.enter_context(
+            identity.release_locks([dict(executorRoot=A2)], exclusive=exclusive)), wait=True)
+        yield
+
+
 def dispatch(cfg, req, interrupt=None, *, before_pointer=False):
-    with identity.release_locks([dict(executorRoot=A2)], exclusive=True):
+    with reserved(exclusive=True):
         entry = runpy.run_path("/usr/local/sbin/ouf-a2")
         require(cfg == entry["complete_policy"](A2))
         reader = synthetic_job(cfg, req)
@@ -328,7 +338,7 @@ def verify(profile, nonce, boot, registry):
     require(report["profileSha256"] == sha(encode(profile)) == report["plan"]["profileSha256"])
     services = site.guardian(profile, report["profileSha256"], site.time.time())
     require(isinstance(services, dict))
-    with identity.release_locks([dict(executorRoot=A2)]):
+    with reserved():
         current = identity.current_generation(profile)["generation"]
         policy = identity.read(A2/"profile.json")
         for module, item in record["targets"].items():

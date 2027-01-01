@@ -684,6 +684,22 @@ class Machine(unittest.TestCase):
             services["ingestion"]["cid"] = "second"
             self.assertEqual(site.guardian(profile, "profile", 101), services)
 
+    def test_busy_lock_is_a_wait(self):
+        import time
+        busy = identity.OpenTransaction("executor-lock")
+        with patch.object(time, "sleep") as sleep, \
+                patch.object(identity, "release_locks", side_effect=[busy, busy, nullcontext()]) as locks:
+            with lab.reserved(exclusive=True):
+                pass
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual([c.kwargs for c in locks.call_args_list], [dict(exclusive=True)]*3)
+        # An unfinished transaction is not a busy lock: no wait.
+        with patch.object(time, "sleep") as sleep, \
+                patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("gateway-head")), \
+                self.assertRaises(identity.OpenTransaction), lab.reserved():
+            pass
+        sleep.assert_not_called()
+
     def test_one_copy_with_temporary_key(self):
         from scripts.a5 import ripristina as cli
         data = dict(catalogue=dict(images={}))
