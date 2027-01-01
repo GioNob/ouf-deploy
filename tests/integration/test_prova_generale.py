@@ -162,23 +162,89 @@ class ExternalDiscovery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cat.decision(doc["view"],visible,dict(doc["decision"],**{key:None}),doc["requested"])
 
-    def test_search_uses_distinct_simple_published_words_or_explains(self):
+    def test_search_uses_only_simple_words_from_the_card(self):
         import prova_catalogo as cat
         import prova_percorso as csv
         scenarios = lab.load(lab.REPO/"tests/fixtures/catalog-lab.json")
-        header = csv.HEADER + scenarios["headings"]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"owner").write_text(json.dumps("lab"))
+            sample = csv.discovery_sample(root,scenarios)
+        header = sample.header
+        self.assertEqual(len(header),len(sample.rows[0]))
         rows = [dict(title=h,options=[]) for h in header]
         rows[1]["options"] = [dict(propertyIri=csv.LABEL_PROPERTY)]
-        rows[2]["options"] = [dict(label="Numero")]
-        lex = dict(entries=dict(a=["numero"],b=["verde"],c=["due","parole"]),
-                   columns=[dict(ordinal=2,lexiconEntryIds=["a"]),
+        rows[6]["options"] = [dict(label=csv.GENERIC+"nome"),dict(label="Numero")]
+        lex = dict(entries=dict(a=["Address"],b=["Indirizzo"],c=["due","parole"]),
+                   columns=[dict(ordinal=6,lexiconEntryIds=["a"]),
                             dict(ordinal=7,lexiconEntryIds=["c","a","b"])])
         card = dict(meaningReview=dict(columns=rows),personalWarnings={header[-2]:True},discoveryLexicon=lex)
-        self.assertEqual([(i["ordinal"],i["key"]) for i in cat.search_columns(header,card,scenarios)],
-                         [(2,"a"),(7,"b")])
-        lex["columns"][1]["lexiconEntryIds"].remove("b")
-        with self.assertRaisesRegex(ValueError,"due parole semplici distinte"):
-            cat.search_columns(header,card,scenarios)
+        def select():
+            return cat.search_columns(header,card,scenarios)
+        self.assertEqual([(i["ordinal"],i["word"],i["empty"]) for i in select()],
+                         [(6,"address",False),(7,"indirizzo",True)])
+        rows[7]["options"] = [dict(label=csv.GENERIC+"CAP")]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(select()[1]["empty"])
+            self.assertIn("NON PROVATO",out.getvalue())
+        rows[7]["options"].append(dict(label="Proposta specifica"))
+        with self.assertRaises(ValueError):
+            select()
+        rows[7]["options"] = []
+        for term in (["Address"],["lunometro"],["cap"],["verde"],["a","b"]):
+            lex["entries"]["b"] = term
+            with self.assertRaisesRegex(ValueError,"due parole semplici distinte"):
+                select()
+        lex["entries"]["b"] = ["Indirizzo"]
+        card["personalWarnings"][header[7]] = True
+        with self.assertRaises(ValueError):
+            select()
+        self.assertEqual(cat.intent_words('CONTAINS(?searchLabel,"Indirizzo") CONTAINS(?normalizedText, "address")'),
+                         {"indirizzo"})
+
+    def test_exclusion_advances_only_on_the_matching_saved_card(self):
+        import prova_catalogo as cat
+        from uuid import uuid4
+        ref = str(uuid4())
+        p = Mock(discovery=dict(ref=ref,version=8,revision=2,pin="pin"))
+        history = []
+        p.remember.side_effect = lambda: history.append(p.discovery.copy())
+        choice = dict(action="EXCLUDE",open=False,checked=False)
+        command = dict(configurationHash="pin",expectedVersion=8,commandKey=str(uuid4()),
+                       complete=False,columns=[dict(choice,ordinal=9)])
+        card = dict(challenge_id=ref,configuration_hash="pin",rowModel=dict(revision=2),
+                    lockVersion=9,meaningReview=dict(columns=[dict(ordinal=9,choice=choice)]))
+        saved = dict(state="SAVED",version=9)
+        with self.assertRaises(ValueError):
+            cat.begin_exclusion(p,dict(command,expectedVersion=9),9)
+        cat.begin_exclusion(p,command,9)
+        self.assertEqual(history[0]["saving"],command)
+        for bad in (dict(card,lockVersion=10),dict(card,configuration_hash="other"),
+                    dict(card,rowModel=dict(revision=3)),dict(card,challenge_id="other"),
+                    dict(card,meaningReview=dict(columns=[]))):
+            with self.assertRaises(ValueError):
+                cat.saved_exclusion(p,bad,saved)
+        for bad in (dict(saved,version=10),dict(saved,state="VERIFYING")):
+            with self.assertRaises(ValueError):
+                cat.saved_exclusion(p,card,bad)
+        self.assertEqual(len(history),1)
+        cat.saved_exclusion(p,card,saved)
+        self.assertEqual(history[-1],dict(ref=ref,version=9,revision=2,pin="pin"))
+        with self.assertRaises(ValueError):
+            cat.resume_card(p,dict(card,lockVersion=10),Mock())
+        # Lost HTTP response, or a concurrent writer with the very same choice.
+        p.discovery = history[0].copy()
+        with self.assertRaises(ValueError):
+            cat.resume_card(p,card,Mock(return_value="[]"))
+        query = Mock(return_value=json.dumps([saved]))
+        cat.resume_card(p,card,query)
+        self.assertIn(command["commandKey"],query.call_args.args[0])
+        self.assertIn(ref,query.call_args.args[0])
+        self.assertEqual(history[-1],history[1])
+        p.discovery = history[0].copy()
+        cat.resume_card(p,dict(card,lockVersion=8,meaningReview=dict(columns=[])),Mock(return_value="[]"))
+        self.assertNotIn("saving",p.discovery)
+        self.assertEqual(p.discovery["version"],8)
 
     def test_discovery_recovers_committed_commands_and_approval(self):
         import prova_catalogo as cat
@@ -187,13 +253,13 @@ class ExternalDiscovery(unittest.TestCase):
         col, = view["columns"]
         visible = dict(label=col["label"],definition=col["definition"],provider=col["providerName"],
                        request=True,dismiss=True)
-        item = dict(ordinal=cmd["ordinal"],key="word",sent=123,
+        item = dict(ordinal=cmd["ordinal"],key="word",sent="1700000000000000001",
                     meaning=dict(commandKey="key",lexiconVersion="version"),
                     decision=cmd)
         cat.decision_page(view,visible,cmd)
         query = Mock(side_effect=[json.dumps([["key","word","version"]]),json.dumps([[cmd,doc["requested"]]])])
         cat.reconcile_search(item,cmd["challengeId"],query)
-        self.assertEqual(item["confirmed"],123)
+        self.assertEqual(item["confirmed"],item["sent"])
         self.assertTrue(item["decided"])
         with self.assertRaises(ValueError):
             cat.reconcile_search(item,cmd["challengeId"],Mock(return_value="[]"))
@@ -541,6 +607,12 @@ class ReferenceInstallation(unittest.TestCase):
             self.assertIn(lab.DOUBT_PENDING,out.getvalue())
             self.assertNotIn("D245 dubbio THS OK",out.getvalue())
             lab.qualify(checks|{"dubbio"})
+            if "senza_proprieta" in checks:
+                lab.qualify(checks-{"senza_proprieta"}|{"due_generiche","dubbio"})
+                with self.assertRaisesRegex(ValueError,"incompleta"):
+                    lab.qualify(checks-{"senza_proprieta"}|{"dubbio"})
+            with self.assertRaisesRegex(ValueError,"incompleta"):
+                lab.qualify(checks-{"porta_spenta","riavvio_porta"}|{"dubbio"})
             for name in ("ambiguita","diniego_dubbio","pagine","attiva","seconda_sorgente","seconda_destinazione"):
                 with self.assertRaises(ValueError):
                     lab.qualify(checks- {name} | {"dubbio_sospeso"})
@@ -965,12 +1037,38 @@ class FirstInstall(unittest.TestCase):
         self.assertIn("D245 revoche A5 NON_VERIFICATO",log.getvalue())
         self.assertIn("D245 ripresa_catalogo MCP NON_VERIFICATO",log.getvalue())
 
+    def test_catalog_checks_every_destination_before_and_after(self):
+        from tools.ontopia_egress import private_bridge as net
+        config = dict(fence=dict(catalogs=[dict(id="one"),dict(id="two")]))
+        ok = dict(verified=True,destinations=dict(one=True,two=True))
+        replies = [dict(ok,verified=False),dict(ok,destinations={}),dict(ok,destinations=dict(one=True)),
+                   dict(ok,destinations=dict(one=True,two=1)),ok,TimeoutError(),
+                   dict(ok,destinations=dict(one=True,two=False)),ok]
+        with patch.object(lab,"catalog_command",side_effect=replies) as verify, patch.object(lab,"run"), \
+                patch.object(lab.time,"sleep"), patch.object(net,"stop_port"), patch.object(net,"inspect",return_value=False):
+            with lab.port_off(self,config) as resume:
+                self.assertEqual(verify.call_count,5)
+                resume()
+            self.assertEqual(verify.call_count,len(replies))
+
+    def test_catalog_timeout_explains_inactive_destination(self):
+        config = dict(fence=dict(catalogs=[dict(id="one")]))
+        with patch.object(lab,"catalog_command",return_value=dict(verified=True,destinations=dict(one=False))) as verify, \
+                patch.object(lab.time,"monotonic",side_effect=[0,119,120,120]), patch.object(lab.time,"sleep"), \
+                patch.object(lab,"run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(TimeoutError,"destinazioni"):
+                with lab.port_off(self,config):
+                    self.fail("Porta non pronta")
+            run.assert_not_called()
+            self.assertEqual(verify.call_args.kwargs["timeout"],1)
+            self.assertIn("120 secondi",out.getvalue())
+
     def test_catalog_interruption_recovers_after_csv_error(self):
         from tools.ontopia_egress import private_bridge as net
-        with patch.object(lab,"catalog_command",return_value=dict(verified=True)) as verify, \
+        with patch.object(lab,"catalog_command",return_value=dict(verified=True,destinations={"one":True})) as verify, \
                 patch.object(lab,"run") as run, patch.object(net,"stop_port") as stop, \
                 patch.object(net,"inspect",return_value=False), self.assertRaisesRegex(ValueError,"csv"):
-            with lab.port_off(self,{}):
+            with lab.port_off(self,dict(fence=dict(catalogs=[dict(id="one")]))):
                 raise ValueError("csv")
         stop.assert_called_once()
         self.assertEqual(run.call_args.args[1],"start")

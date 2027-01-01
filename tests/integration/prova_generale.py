@@ -1074,29 +1074,43 @@ def check(root, site, label, ca):
         raise TimeoutError
 
 
-def catalog_command(root, config, action="verify"):
+def catalog_command(root, config, action="verify", *, timeout=100):
     from tools.ontopia_egress import live
     require(live.read(live.REQUEST) == config and config["gateway"]["installation"] == root.name,
             "LIVE_CATALOG_CONFIGURATION_INVALID")
     env = dict(os.environ,PYTHONPATH=load(root/"lock.json")["sources"]["gateway"])
     # The ordinary CLI locks against the timer and validates both peers.
-    return json.loads(run(sys.executable,"-B","-m","tools.ontopia_egress.live",action,env=env,timeout=100))
+    return json.loads(run(sys.executable,"-B","-m","tools.ontopia_egress.live",action,env=env,timeout=timeout))
+
+
+def catalog_ready(root, config):
+    expected = {c["id"] for c in config["fence"]["catalogs"]}
+    require(expected, "Nessun catalogo configurato")
+    until = time.monotonic()+120
+    reason = "verifica non riuscita"
+    while (remaining := until-time.monotonic()) > 0:
+        try:
+            result = catalog_command(root,config,timeout=min(100,remaining))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            result = {}
+        active = result.get("destinations")
+        if result.get("verified") is not True:
+            reason = "verifica non riuscita"
+        elif not isinstance(active,dict) or active.keys()!=expected:
+            reason = "elenco delle destinazioni diverso dalla configurazione"
+        elif not all(value is True for value in active.values()):
+            reason = "una o più destinazioni non sono attive"
+        else:
+            return
+        time.sleep(max(0,min(5,until-time.monotonic())))
+    message = "Porta dei cataloghi non pronta dopo 120 secondi, " + reason
+    print("Motivo",message,flush=True)
+    raise TimeoutError(message)
 
 
 @contextmanager
 def port_off(root, config):
     from tools.ontopia_egress import live, private_bridge as net
-    def ready():
-        until = time.monotonic()+120
-        while True:
-            try:
-                require(catalog_command(root,config).get("verified") is True,"LIVE_CATALOG_UNAVAILABLE")
-                return
-            except TimeoutError:
-                if time.monotonic()+5 >= until:
-                    raise
-                time.sleep(5)
-
     restored = False
     def resume():
         nonlocal restored
@@ -1104,9 +1118,9 @@ def port_off(root, config):
             require(not net.inspect(config,net.f.APP),"LIVE_CATALOG_CONFIGURATION_INVALID")
             run("systemctl","start",live.TIMER)
             restored = True
-            ready()
+            catalog_ready(root,config)
 
-    ready()
+    catalog_ready(root,config)
     try:
         run("systemctl","stop",live.TIMER)
         # Wait for the ongoing oneshot to finish before interrupting the port.
@@ -1117,7 +1131,7 @@ def port_off(root, config):
     finally:
         if not restored:
             run("systemctl","start",live.TIMER)
-            ready()
+            catalog_ready(root,config)
 
 
 def stop(root, label):
@@ -2109,7 +2123,8 @@ def qualify(observed):
     }
     if first_features.discovery_v2(True):
         required["THS"] += " alternativa_visibile decisione_esterna due_finestre adozione offerta_verificata pagina_attiva"
-        required["MCP"] += " generica senza_proprieta lessico"
+        # MCP always adds the generic properties of the row class, so a column without any offer may not exist.
+        required["MCP"] += " generica lessico " + ("due_generiche" if "due_generiche" in observed else "senza_proprieta")
         required["A5"] += " recinto_catalogo personale riservata specifica"
     if first_features.enabled("references"):
         required["THS"] += " catalogo_relazioni senza_regole proposta anteprima_regola conferma_regola consegna riuso_regola attiva seconda_sorgente seconda_destinazione ambiguita diniego_dubbio"

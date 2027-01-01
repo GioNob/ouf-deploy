@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - [Task 1377, ricerca dal vivo](OUF_RICERCA_DAL_VIVO_1377.md).
+Il laboratorio controlla le destinazioni, riconcilia EXCLUDE e lega il riavvio alla seconda ricerca.
+Le due parole sono ammesse nella prova Java locale. MCP aggiunge proposte generiche anche dopo una ricerca per titolo vuota.
+D245 resta incompleta se la scheda non presenta una colonna senza proposte. Nessuna prova integrata.
+
 31 dicembre 2026 - [Task 1357, doppia fiducia TLS](OUF_DOPPIA_FIDUCIA_1357.md).
 Con Onboarding attivo il gestore ignorava i tempi scritti accanto alla tabella dalla prova generale.
 Il laboratorio applica i tempi dopo la lettura del profilo iniziale, verifica il giornale e si ferma dopo 60 osservazioni invariate.

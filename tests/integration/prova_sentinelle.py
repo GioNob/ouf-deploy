@@ -24,7 +24,8 @@ def observe_versions(pilot):
     markers = {str(n):value for n,value in enumerate(dict.fromkeys(
         row[i] for row in sample.rows for i in indexes if row[i]))}
     private = Finder(markers)
-    citations = Finder({str(i):row[sample.header.index(path.LABEL)] for i,row in enumerate(sample.rows)})
+    citation = sample.header.index(getattr(sample,"citation",path.LABEL))
+    citations = Finder({str(i):row[citation] for i,row in enumerate(sample.rows)})
 
     def observe(url, response):
         if not url.startswith(pilot.base+"/"):

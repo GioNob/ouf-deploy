@@ -1326,22 +1326,6 @@ class Pilot:
             require(int(long or short) == int(self.sample.faults), "Conteggio dei valori dubbi in chat")
             self.told_pending = True
 
-    def catalog_progress(self, nxt):
-        # Only the pending TABLE_DRAFT can release the simulated outage.
-        # A local-only result or a successful process restart is not a live answer.
-        message = nxt.get("userMessage") or ""
-        if nxt.get("reasonCode") != "CSV_MEANING_LOOKUP" or "catalogo" not in message or "in attesa" not in message:
-            return
-        args = nxt["arguments"]
-        require(nxt["tool"] == READ and args["view"] == "TABLE_DRAFT" and args["analysisId"]
-                and self.analysis in (None,args["analysisId"]) and "proposte locali" in message
-                and "riprendo" in message, "CSV_DRIFT")
-        if "attesa" not in getattr(self,"observed",[]):
-            self.analysis = args["analysisId"]
-            self.mark("attesa")
-            self.mark("porta_spenta")
-            self.resume_catalog()
-
     def follow(self, reopen=False):
         step = (dict(tool=READ, arguments=dict(analysisId=self.analysis, view="ROW_MODEL")) if reopen
                 else dict(tool=UPLOAD, arguments={}))
@@ -1406,8 +1390,6 @@ class Pilot:
                 self.noted = True
                 self.mark("nota")
             nxt = body["next"]
-            if getattr(self,"resume_catalog",None):
-                self.catalog_progress(nxt)
             if self.sample.terms and self.approved:
                 self.chat_counts(nxt.get("userMessage") or "")
             if self.sample.restricted and name == SEARCH:
@@ -2094,17 +2076,24 @@ def extended(root, site, lab):
     print("Percorso estensioni",round(time.monotonic()-start,2),"s",flush=True)
 
 
+def discovery_sample(root, scenarios):
+    sample = Sample(single=True, tag=sample_tag(root,"discovery"))
+    # Both labels of the verified row class must differ from every complete heading.
+    sample.citation = scenarios["citation"]
+    sample.header = [KEY,sample.citation,*HEADER[2:],*scenarios["headings"]]
+    sample.sensitive_columns = [-2]
+    for i, row in enumerate(sample.rows):
+        row.extend(["serie"+str(314000+i),"luna"+str(i),"p"+str(i)+scenarios["emailSuffix"],"cifra"+str(i)])
+    sample.freeze()
+    return sample
+
+
 def external_review(root, site, refresh, lab, deadline, catalog):
     """Reuse the ordinary handoff and stop at the newly verified, unselected offer."""
     import prova_catalogo
     from prova_sentinelle import observe_versions, version_logs
     scenarios = load(lab.REPO/"tests/fixtures/catalog-lab.json")
-    sample = Sample(single=True, tag=sample_tag(root,"discovery"))
-    sample.header = [*sample.header,*scenarios["headings"]]
-    sample.sensitive_columns = [-2]
-    for i, row in enumerate(sample.rows):
-        row.extend(["serie"+str(314000+i),"luna"+str(i),"p"+str(i)+scenarios["emailSuffix"],"cifra"+str(i)])
-    sample.freeze()
+    sample = discovery_sample(root,scenarios)
 
     class Reviewed(Exception):
         pass
@@ -2122,7 +2111,7 @@ def external_review(root, site, refresh, lab, deadline, catalog):
     if pilot.finished:
         return set(pilot.observed)
     since = int(time.time())-1
-    started = time.time_ns()
+    started = prova_catalogo.timestamp()
     markers = observe_versions(pilot)
     pilot.discover()
     try:
@@ -2202,22 +2191,7 @@ def run(root, site, refresh, phase, *, lab=None):
             pilot.references = lab
             pilot.target = lab.companion(root,site,pilot)
         private = observe_versions(pilot)
-    if lab and not {"porta_spenta","riavvio_porta"} <= set(getattr(pilot,"observed",[])):
-        from tools.site_profile.catalogues import configuration
-        with lab.port_off(root,configuration(site)) as resume:
-            # A saved mark can refer to an earlier outage. Restore this one
-            # even if exercise_public returns its receipt immediately.
-            pilot.resume_catalog = resume
-            if "porta_spenta" in getattr(pilot,"observed",[]):
-                resume()
-            first = exercise_public(site,phase,pilot,initial=True)
-            if "porta_spenta" not in getattr(pilot,"observed",[]):
-                resume()
-                pilot.mark("porta_spenta")
-        pilot.mark("riavvio_porta")
-        pilot.remember()
-    else:
-        first = exercise_public(site,phase,pilot,initial=True)
+    first = exercise_public(site,phase,pilot,initial=True)
     if lab and pilot.exercise_references:
         lab.installed_pair(root,site,pilot)
     proof = application_receipt(pilot.batch, pilot.practice[1], first)
@@ -2232,7 +2206,7 @@ def run(root, site, refresh, phase, *, lab=None):
             version_logs(lab,pilot,pilot.target.private_markers,since)
         version_logs(lab,pilot,private,since)
         checked = set(pilot.observed) & {"nuovo","locale","pubblicazione","indirizzo",
-                                          "proposta","anteprima_regola","conferma_regola","porta_spenta","riavvio_porta","attesa"}
+                                          "proposta","anteprima_regola","conferma_regola"}
         checked.update(set(update.observed) & {"aggiorna","rinomina","differenze","inesistente",
                                              "escluso","ritirato","riapertura","riuso_regola"})
         if pilot.exercise_references:

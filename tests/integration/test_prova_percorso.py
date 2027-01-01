@@ -178,26 +178,19 @@ class PathTest(unittest.TestCase):
         with patch.object(pilot.public_objects,"check",side_effect=[1,1,2]), self.assertRaises(ValueError):
             p.unavailable()
 
-    def test_finished_base_still_checks_missing_port_restart_once(self):
-        from contextlib import nullcontext
+    def test_finished_base_cannot_prove_a_port_restart(self):
         p = self.pilot()
         p.finished, p.receipt, p.practice = True, ("lot",), ("source","practice")
         p.resume = Mock()
-        p.remember = Mock()
         p.batch = {}
-        p.observed = ["porta_spenta"]
-        p.mark = p.observed.append
-        lab, restore = Mock(), Mock()
-        lab.port_off.return_value = nullcontext(restore)
+        p.observed = ["locale"]
+        lab = Mock()
         with patch.object(pilot,"Pilot",return_value=p), patch.object(first_features,"enabled",return_value=False), \
-                patch("tools.site_profile.catalogues.configuration"), patch("prova_sentinelle.observe_versions"), \
-                patch.object(pilot,"application_receipt"):
-            for _ in range(2):
-                self.assertEqual(pilot.run(None,{},None,None,lab=lab)[0],p.receipt)
-        lab.port_off.assert_called_once()
-        restore.assert_called_once()
-        p.remember.assert_called_once()
-        self.assertIn("riavvio_porta",p.observed)
+                patch("prova_sentinelle.observe_versions"), patch.object(pilot,"application_receipt"):
+            self.assertEqual(pilot.run(None,{},None,None,lab=lab)[0],p.receipt)
+        lab.port_off.assert_not_called()
+        p.mark.assert_not_called()
+        self.assertEqual(p.observed,["locale"])
 
     def test_installed_deadline_counts_lists_versions_and_review(self):
         with patch.object(first_features,"live_catalog",return_value=True), \
@@ -207,20 +200,72 @@ class PathTest(unittest.TestCase):
                 with patch.object(first_features,"enabled",side_effect=flags.__contains__):
                     self.assertEqual(pilot.path_minutes({}),minutes)
 
-    def test_wait_is_bound_to_the_same_analysis(self):
-        p = self.pilot()
-        p.resume_catalog = Mock()
-        p.mark = Mock(side_effect=lambda stage:p.observed.append(stage))
-        p.observed = []
-        message = dict(reasonCode="CSV_MEANING_LOOKUP",tool=pilot.READ,
-                       userMessage="Un catalogo in attesa. Conservo le proposte locali e riprendo la ricerca.",
-                       arguments=dict(analysisId="analysis",view="TABLE_DRAFT"))
-        p.catalog_progress(message)
-        p.resume_catalog.assert_called_once()
-        p.catalog_progress(message)
-        p.resume_catalog.assert_called_once()
-        with self.assertRaises(ValueError):
-            p.catalog_progress(dict(message,arguments=dict(analysisId="other",view="TABLE_DRAFT")))
+    def test_wait_and_restart_must_belong_to_one_operation(self):
+        import contextlib, io
+        from prova_catalogo import search_proof
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for item in ({},dict(operation="first"),dict(operation="first",restarted="other",decided=True),
+                         dict(operation="first",restarted="first")):
+                self.assertEqual(search_proof(dict(item,empty=False)),{"due_generiche"})
+            self.assertIn("NON PROVATO",out.getvalue())
+        self.assertEqual(search_proof(dict(operation="first",restarted="first",empty=True,decided=True)),
+                         {"porta_spenta","riavvio_porta","senza_proprieta"})
+
+    def test_discovery_checkpoint_round_trip(self):
+        import tempfile, json
+        from pathlib import Path
+        import prova_catalogo as cat
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"owner").write_text(json.dumps("lab"))
+            scenarios = pilot.load(Path(__file__).resolve().parents[1]/"fixtures/catalog-lab.json")
+            def resume():
+                p = self.pilot()
+                p.batch = dict(test=True)
+                p.sample = pilot.discovery_sample(root,scenarios)
+                p.resume(root,"discovery")
+                return p
+            p = resume()
+            ref = str(pilot.uuid4())
+            since = 1798761600123456789
+            def stamp_ns(value):
+                with patch.object(cat.time,"time_ns",return_value=value):
+                    return cat.timestamp()
+            p.discovery = dict(ref=ref,version=8,revision=2,pin="pin",since=stamp_ns(since),searches=[],
+                               plan=dict(originalChallenge=ref,planId="plan",hash="hash",itemCount=1))
+            p.handoff = dict(reviewUrl="review")
+            p.observed = ["profilo"]
+            p.next_step = dict(tool=pilot.READ,arguments=dict(analysisId=p.analysis))
+            records, requests = [], []
+            for n, word in enumerate(("address","indirizzo"),6):
+                stamp = stamp_ns(since+n)
+                operation = str(pilot.uuid4())
+                item = dict(ordinal=n,text=word.capitalize(),word=word,key="key",empty=n==7,
+                            sent=stamp,confirmed=stamp,operation=operation,decided=True,
+                            meaning=dict(commandKey="a",lexiconVersion="version"),
+                            decision=dict(commandKey="b",action="DISMISS" if n==6 else "REQUEST_OFFER"))
+                if n==6:
+                    item.update(competing=dict(commandKey="c"),denied=True)
+                else:
+                    item["restarted"] = operation
+                p.discovery["searches"].append(item)
+                records.append(dict(word=word,term="p"+str(n),confirmed=item["confirmed"]))
+                requests.extend([[stamp,'SELECT IF(CONTAINS(?searchLabel,"'+word+'"),1,0)'],
+                                 [stamp,"CONSTRUCT <https://v.example/p"+str(n)+">"]])
+            p.remember()
+            restored = resume()
+            self.assertEqual(restored.discovery,p.discovery)
+            self.assertEqual(restored.practice,p.practice)
+            self.assertEqual(restored.next_step,p.next_step)
+            self.assertEqual(restored.handoff,p.handoff)
+            self.assertEqual(restored.observed,p.observed)
+            def traffic():
+                (root/"catalog-requests").write_text("".join(json.dumps(r)+"\n" for r in requests))
+                cat.traffic(root,restored.sample,records,restored.discovery["since"])
+            traffic()
+            requests[0][0] = str(since+5)
+            with self.assertRaisesRegex(ValueError,"fuori lessico"):
+                traffic()
 
     def test_rename_replay_keeps_one_body(self):
         p = self.pilot()

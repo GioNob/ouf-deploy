@@ -1960,3 +1960,9 @@ Il laboratorio applica i tempi dopo la lettura del profilo iniziale, verifica il
 Verifica offline sui sei moduli. Aggiunti tenant dei log protetti, origine THS Semantic e impronta Gateway delle revoche.
 Restano da definire il mittente e lo scope delle revoche di riga, gli ID per la sonda del primo lotto e il fuso delle date Excel. Nessun intervento sul sito.
 Sette prove mirate superate. Registro dei vuoti verificato per modulo.
+
+## 1 gennaio 2027 - [Task 1377, ricerca dal vivo](OUF_RICERCA_DAL_VIVO_1377.md)
+
+Verificati offline il lessico delle due colonne sintetiche e la compatibilità delle proposte generiche.
+Corretti il controllo della porta, la versione della scheda e la ripresa del pilota. 241 test superati e uno saltato per i permessi Linux.
+La colonna senza proposte e il riavvio durante una ricerca restano da provare nel laboratorio.
