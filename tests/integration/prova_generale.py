@@ -2481,8 +2481,16 @@ def main():
                 seed = load(root/"seme.json")
                 require(re.fullmatch("[0-9a-f]{32}",seed), "Seme non valido")
                 print("Seme",seed,flush=True)
+            def port(when):
+                # The live catalogue has its own gateway: it must accept tokens before and after the key change.
+                if first_features.live_catalog(site):
+                    from tools.site_profile.catalogues import configuration
+                    catalog_ready(root,configuration(site))
+                    print("Porta dei cataloghi pronta",when,flush=True)
+            port("prima del cambio di chiavi")
             src = Installed(root, bench=True)
             with rotation(src, Lab(root, site), Patience()):
+                port("dopo il cambio di chiavi")
                 lot, receipt = prova_percorso.run(root, site, refresh, phase,
                             lab=sys.modules[__name__] if first_features.live_catalog(site) else None)
                 audit.human(report, lot)
