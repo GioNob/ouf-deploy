@@ -370,7 +370,7 @@ def feedback(obs, omitted=OMIT):
 def reopened_draft(name, nxt, step):
     args = step["arguments"]
     return (name in (WAIT, READ) and nxt.get("action") == "CALL_TOOL" and nxt.get("reasonCode") == "ANALYSIS_CURSOR_EXPIRED"
-            and step["tool"] == READ and args.get("view") == "TABLE_DRAFT" and set(args) == {"analysisId", "view"})
+            and step["tool"] == READ and args.get("view") in ("TABLE_DRAFT", "ROW_MODEL") and set(args) == {"analysisId", "view"})
 
 
 def same_handoff(name, body, human, answered):

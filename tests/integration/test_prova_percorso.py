@@ -935,9 +935,11 @@ class PathTest(unittest.TestCase):
         step = dict(action="CALL_TOOL",reasonCode="ANALYSIS_CURSOR_EXPIRED",tool=pilot.READ,
                     arguments=dict(analysisId="a",view="TABLE_DRAFT"))
         for name in (pilot.WAIT,pilot.READ):
-            self.assertTrue(pilot.reopened_draft(name,step,step))
+            for view in ("TABLE_DRAFT","ROW_MODEL"):
+                again = dict(step,arguments=dict(analysisId="a",view=view))
+                self.assertTrue(pilot.reopened_draft(name,again,again))
         for name, change in ((pilot.DECIDE,{}),(pilot.WAIT,dict(reasonCode="ALTRO")),(pilot.WAIT,dict(tool=pilot.DECIDE)),
-                             (pilot.WAIT,dict(arguments=dict(analysisId="a",view="ROW_MODEL"))),
+                             (pilot.WAIT,dict(arguments=dict(analysisId="a",view="SEARCH"))),
                              (pilot.WAIT,dict(arguments=dict(analysisId="a",view="TABLE_DRAFT",cursor="c")))):
             other = dict(step,**change)
             self.assertFalse(pilot.reopened_draft(name,other,other))
