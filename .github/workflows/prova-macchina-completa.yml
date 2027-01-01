@@ -170,8 +170,17 @@ jobs:
         run: '"$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"'
       - name: Collaudo in lettura dopo l'avvio
         if: matrix.percorso == 'installazione'
-        timeout-minutes: 7
-        run: '"$PY" -I -B "$PROVA" collaudo'
+        timeout-minutes: 32
+        run: &lettura |
+          set -euo pipefail
+          for n in 1 2 3 4 5; do
+            rc=0
+            esito=$("$PY" -I -B "$PROVA" collaudo) || rc=$?
+            jq . <<< "$esito"
+            if (( rc != 75 || n == 5 )); then exit "$rc"; fi
+            jq -e '[.collaudo[] | objects | .difformi] | length == 9 and all(. == 0)' <<< "$esito" >/dev/null
+            sleep 30
+          done
       - name: Due riavvii ordinati e stacco durante le scritture
         if: matrix.percorso == 'installazione'
         timeout-minutes: 78
@@ -186,8 +195,8 @@ jobs:
             and .stato == "verificata" and (.secondiDalBoot | length == 4)'
       - name: Collaudo in lettura dopo lo stacco
         if: matrix.percorso == 'installazione'
-        timeout-minutes: 7
-        run: '"$PY" -I -B "$PROVA" collaudo'
+        timeout-minutes: 32
+        run: *lettura
       # Per ultimo, perché crea utenti temporanei e aspetta la scadenza vera di un token.
       # Un limite dichiarato non ferma il passo. Attese e letture incomplete sì.
       - name: Collaudo con prove di rifiuto
@@ -217,7 +226,7 @@ jobs:
         timeout-minutes: 12
         run: |
           set -euo pipefail
-          "$PY" -I -B "$PROVA" ritorno | jq -e '.aggiornamenti == "ritorno"'
+          "$PY" -I -B "$PROVA" ritorno | jq -e '. , (.aggiornamenti == "ritorno")'
       - name: Copia, secondo UDP e taglio dopo il puntatore
         if: matrix.percorso == 'aggiornamenti'
         timeout-minutes: 55

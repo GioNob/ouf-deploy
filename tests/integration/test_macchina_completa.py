@@ -667,12 +667,17 @@ class Lab(unittest.TestCase):
                 app.apisix(True,PIN)
 
     def test_guest_selects_installation(self):
-        result = dict(versione="ouf.collaudo.v1", codice=0, aree={}, attese=0, incomplete=0, controlli=[])
+        from contextlib import redirect_stdout
+        row = dict(area="Token", punto="rinnovo esempio", esito="non verificabile", motivo="attesa")
+        result = dict(versione="ouf.collaudo.v1", codice=75, aree={}, attese=1, incomplete=0,
+                      controlli=[row, dict(row, esito="conforme")])
         with patch.object(guest, "BOOT") as boot, patch.object(guest, "read", return_value=dict(access=dict(codeRoot="."))), \
-                patch.object(guest.sp, "run", return_value=Mock(stdout=json.dumps(result),returncode=0)) as run:
+                patch.object(guest.sp, "run", return_value=Mock(stdout=json.dumps(result),returncode=75)) as run:
             boot.read_text.return_value = "boot"
             for phase, mode in (("-", "leggi"), ("prova","installazione")):
-                guest.main("collaudo","completa","boot",phase,str(self.work),"-","-")
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(guest.main("collaudo","completa","boot",phase,str(self.work),"-","-"), 75)
+                self.assertEqual(json.loads(out.getvalue())["righe"], [list(row.values())])
                 self.assertEqual(run.call_args.args[0][-3], mode)
 
     def test_collector_after_boot(self):
@@ -723,6 +728,13 @@ class Lab(unittest.TestCase):
         self.assertLessEqual(job["timeout-minutes"],360)
         self.assertEqual(next(s["timeout-minutes"] for s in job["steps"]
                               if s.get("name")=="Collaudo con prove di rifiuto"),122)
+        first, after_cut = [step["run"] for step in job["steps"] if step.get("name", "").startswith("Collaudo in lettura")]
+        self.assertEqual(first, after_cut)
+        self.assertIn("for n in 1 2 3 4 5", first)
+        self.assertIn("rc != 75 || n == 5", first)
+        self.assertIn(".difformi", first)
+        self.assertIn("all(. == 0)", first)
+        self.assertIn("sleep 30", first)
         cases = job["strategy"]["matrix"]["include"]
         self.assertEqual([case["percorso"] for case in cases], ["installazione", "aggiornamenti"])
         for case in cases:

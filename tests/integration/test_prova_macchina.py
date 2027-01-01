@@ -213,11 +213,11 @@ class Scenario(unittest.TestCase):
         self.cli("collaudo", rc=2)
         self.cli("verifica")
         for code, row in ((0, [1,0,0]), (75, [0,0,1]), (2, [0,1,0])):
-            with patch.object(self.vm, "ssh", return_value=(code, json.dumps([row]*9))):
+            with patch.object(self.vm, "ssh", return_value=(code, json.dumps(dict(conteggi=[row]*9, righe=[])))):
                 result = self.cli("collaudo", rc=code)
                 self.assertEqual(list(result["collaudo"]["Rotte"].values()), row)
                 self.assertEqual(result["stato"], "verificata")
-        with patch.object(self.vm, "ssh", return_value=(0, json.dumps([["NEVER_RENDER",0,0]]*9))):
+        with patch.object(self.vm, "ssh", return_value=(0, json.dumps(dict(conteggi=[["NEVER_RENDER",0,0]]*9)))):
             self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", rc=2)))
         row = ["Rotte", "rotta x", "difforme", "motivo"]
         doc = dict(conteggi=[[1,1,0]]*9, attese=0, incomplete=2, righe=[row])
@@ -229,9 +229,41 @@ class Scenario(unittest.TestCase):
             state = self.work/"stato.json"
             state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(synthetic=True)))
             self.assertEqual(self.cli("collaudo", "prova", rc=2)["collaudo"]["righe"], [" · ".join(row)])
+            self.assertEqual(self.cli("collaudo", rc=2)["collaudo"]["righe"], [" · ".join(row)])
             row[1] = "NEVER_RENDER\n"
             ssh.return_value = (2, json.dumps(doc))
             self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", "prova", rc=2)))
+
+    def test_action_failure_survives_diagnosis_without_stderr(self):
+        self.ready()
+        state = self.work/"stato.json"
+        initial = dict(json.loads(state.read_bytes()), state="verificata", mode="completa", synthetic=True, recovered=False)
+        point = "Posizione module_operation.py 605 Held"
+        for cmd, updates in (("aggiorna", ""), ("ritorno", "riavvio"), ("copia", "ritorno"), ("stacca", "")):
+            with self.subTest(cmd=cmd):
+                state.write_text(json.dumps(dict(initial, updates=updates, reboots=2 if cmd == "stacca" else 0)))
+                with patch.object(self.vm, "ssh", return_value=(2, point+" Codice FINGERPRINT_CONTEXT_REQUIRED")):
+                    for command, rc in ((cmd, 2), ("diagnosi", 0)):
+                        summary = self.cli(command, rc=rc)
+                        self.assertEqual(summary["posizione"], point)
+                        self.assertEqual(summary["motivo"], "FINGERPRINT_CONTEXT_REQUIRED")
+                        self.assertEqual(summary["esito"], "errore")
+        for value in (point+" Codice NEVER_RENDER", "Posizione /private/NEVER_RENDER.py 1 Held"):
+            state.write_text(json.dumps(dict(initial, updates="riavvio")))
+            with patch.object(self.vm, "ssh", return_value=(2, value)):
+                self.assertNotIn("NEVER_RENDER", str(self.cli("ritorno", rc=2))+state.read_text())
+
+    def test_stdin_position_matches_guest_source(self):
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["-", "scrivi", "minima", "wrong", "-", "-", "-", "-"]), \
+                patch.object(Path, "read_text", return_value="boot"), redirect_stdout(out), self.assertRaises(SystemExit) as stopped:
+            exec(compile(motors.GUEST, "<stdin>", "exec"), {"__name__":"__main__"})
+        self.assertEqual(stopped.exception.code, 2)
+        where = out.getvalue().strip()
+        self.assertRegex(where, r"^Posizione macchina_guest\.py [0-9]+ ValueError$")
+        line = int(where.split()[2])
+        self.assertEqual(Path(guest.__file__).read_text(encoding="utf-8").splitlines()[line-1].strip(),
+                         "require(boot == current)")
 
     def test_diagnostics_positive_list(self):
         self.ready()

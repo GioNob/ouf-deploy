@@ -568,6 +568,7 @@ POSITION = "Posizione [a-z0-9_]{1,40}[.]py [0-9]{1,5} [A-Za-z]{1,40}"
 # Stable reason of the privileged executor, already free of values and paths.
 # From diagnostics.stop: names and lines of the distributed code, never values.
 if __name__ != "__main__":
+    SOURCE_OFFSET = 0
     from scripts.a5.diagnostics import POINT as SOURCE_POINT, MESSAGES, UNIT, STOP_LINE
     from scripts.a5.local_a2 import CODE, CONTEXT as SOURCE_CONTEXT
 # Eseguito via stdin, il guest riceve queste costanti dal motore prima del codice.
@@ -575,6 +576,33 @@ CONTEXT = "Contesto "+SOURCE_CONTEXT
 POINT = "Punto "+SOURCE_POINT
 STOP_CAUSES = ("OutOfMemoryError", "Permission denied", "Connection refused", "SSLHandshakeException",
                "FlywayException", "PSQLException", "BeanCreationException", "FATAL", "ERROR", "corrupt")
+
+
+def failure(exc):
+    """Una sola riga sul canale di controllo. Lo stderr resta privato."""
+    diag = sys.modules.get("scripts.a5.diagnostics")
+    point = ""
+    tb = exc.__traceback__
+    while tb:
+        code = tb.tb_frame.f_code
+        path, line = Path(code.co_filename), tb.tb_lineno
+        if code.co_filename == "<stdin>":
+            path, line = Path("macchina_guest.py"), line - SOURCE_OFFSET
+        elif not (path.is_relative_to("/opt/ouf-a2/lib") or diag and path.is_relative_to(diag.ROOT)):
+            tb = tb.tb_next
+            continue
+        location = f"Posizione {path.name} {line} {type(exc).__name__}"
+        if code.co_name not in ("require", "need") and re.fullmatch(POSITION, location):
+            point = location
+        tb = tb.tb_next
+    if diag and point:
+        reason = diag.code(getattr(exc, "code", None))
+        if (type(exc).__name__ == "Held" or isinstance(exc, diag.ChildStop)) and exc.args:
+            # A2 può aggiungere dati sul contenitore dopo il primo codice.
+            reason = diag.code(str(exc.args[0]).partition(" ")[0])
+        if reason:
+            point += " Codice "+reason
+    return point
 
 
 def diagnostics(lines):
@@ -711,7 +739,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-")
         doc = json.loads(result.stdout)
         require(doc["versione"] == "ouf.collaudo.v1" and doc["codice"] == result.returncode)
         counts = [[row[k] for k in ("conforme", "difforme", "non verificabile")] for row in doc["aree"].values()]
-        print(json.dumps(counts if kind == "leggi" else dict(
+        print(json.dumps(dict(
             conteggi=counts, attese=doc["attese"], incomplete=doc["incomplete"],
             righe=[[r[k] for k in ("area", "punto", "esito", "motivo")]
                    for r in doc["controlli"] if r["esito"] != "conforme"])))
@@ -731,4 +759,10 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["dns"]:
         serve_dns()
     else:
-        sys.exit(main(*sys.argv[1:]))
+        try:
+            sys.exit(main(*sys.argv[1:]))
+        except Exception as exc:
+            if sys.argv[1] not in ("aggiorna", "ritorno", "copia", "scrivi"):
+                raise
+            print(failure(exc), flush=True)
+            sys.exit(2)

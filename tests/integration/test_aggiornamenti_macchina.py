@@ -28,7 +28,7 @@ from tools.platform_restart import controller, identity, register
 class Installed(unittest.TestCase):
     def setUp(self):
         module = self.module
-        p, rt, rows, db = self.enterContext(java.fixture("udp" if module == "semantic" else module))
+        p, rt, rows, db = self.enterContext(java.fixture("udp" if module in ("semantic", "onboarding") else module))
         p["module"] = module
         if module == "ingestion":
             # The legacy fixture starts with a disabled migrator. D-213 uses
@@ -64,7 +64,8 @@ class Installed(unittest.TestCase):
         self.enterContext(patch.object(lab.runpy, "run_path", return_value=entry))
         p.update(schema="ouf.module-install.v1", install={"binds":[]}, generation={},
                  resilience=dict(restart=True, memory=None))
-        p["readiness"].update(path="/actuator/health/readiness", functionsPath=None)
+        p["readiness"].update(path="/actuator/health/readiness",
+                              functionsPath="/actuator/health/functions" if module == "onboarding" else None)
         for k in ("oldImage","retainedName","failedName"):
             p.pop(k, None)
         p["migration"]["rollbackCompatible"] = False
@@ -111,6 +112,14 @@ class Installed(unittest.TestCase):
                           "signal": dict(cid=OLD, generation="f"*64)}.items():
             store.save(tx/(key+".json"), data)
 
+    def private_csv_frame(self, name):
+        self.rt.docs[OLD]["Config"]["Env"].append(name+"=/storage/example")
+        key = self.state.parent/"fingerprint"
+        key.write_bytes(b"k"*32)
+        key.chmod(0o600)
+        self.cfg["fingerprintKeyFile"] = str(key)
+        store.save(self.state.parent/"profile.json", self.cfg, replace=True)
+
 
 class Semantic(Installed):
     module = "semantic"
@@ -138,6 +147,33 @@ class Semantic(Installed):
             (tx/"receipt.ed25519").touch()
             self.assertEqual(refresh.semantic_source(root, self.cfg), (active, pin))
             verify.assert_called_once()
+
+
+class Onboarding(Installed):
+    module = "onboarding"
+
+    def test_return_with_private_csv_frame(self):
+        self.private_csv_frame("OUF_ONBOARDING_STAGING_ACCESS_KEY_FILE")
+        defaults = {}
+        contract.package(self.rt.p, image_defaults=defaults)
+        self.enterContext(patch.object(self.rt, "image_defaults", return_value=defaults))
+        self.rt.fault = "readiness"
+        installed = store.read(self.state/"module-onboarding.installed")
+
+        def registry(*args):
+            row = register.module_record(self.cfg, self.state, self.module, self.cfg["modules"][self.module])
+            self.assertFalse(row["daGuardare"])
+            return json.dumps(dict(moduli=[row]))
+
+        with patch.object(sys, "path", sys.path.copy()), patch.object(lab.subprocess, "check_output", registry):
+            lab.rollback(ROOT)
+        self.assertIn("MANAGEMENT_ENDPOINTS_WEB_BASEPATH=/banco-1121", self.rt.docs[NEW]["Config"]["Env"])
+        self.assertEqual(self.rt.events.count("signal:2"), 1)
+        self.assertEqual(self.rt.events.count("signal:1"), 1)
+        self.assertEqual(store.read(self.state/"module-onboarding.installed"), installed)
+        self.assertFalse((self.state/"module-onboarding.ready").exists())
+        self.assertEqual(identity.current_generation(self.platform)["generation"],
+                         dict(active={"fixture":OLD}, retained={"failed":NEW}))
 
 
 class Ingestion(Installed):
@@ -247,6 +283,17 @@ class Release(Installed):
         self.assertEqual(self.rt.events.count("create"), 1)
         self.assertEqual(self.rt.events.count("signal:2"), 1)
         self.assertEqual(store.read(self.state/tip["run"]/"approvals"), ["apply","migrate"])
+
+    def test_closed_reason_from_held_only(self):
+        from macchina_guest import failure
+        for reason, expected in (("GATE_CHANGED", " Codice GATE_CHANGED"), ("NEVER_RENDER", "")):
+            with patch.object(lab, "dispatch", return_value=dict(status="HELD", reason=reason)):
+                try:
+                    lab.release(self.cfg, "udp")
+                except mandate.Held as exc:
+                    self.assertRegex(failure(exc), r"^Posizione aggiornamenti_macchina\.py \d+ Held"+expected+"$")
+                else:
+                    self.fail("Rifiuto ignorato")
 
     def test_automatic_retry_requires_matching_plan(self):
         # tools/privileged_executor/module_operation.py:678-681, plan.retry
@@ -359,6 +406,7 @@ class Release(Installed):
         self.assertEqual(self.rt.events.count("signal:2"), 1)
 
     def test_signed_predecessor_after_copy(self):
+        self.private_csv_frame("AWS_SHARED_CREDENTIALS_FILE")
         tip = lab.release(self.cfg, "udp")
         root = self.state.parent
         live = self.rt.docs[NEW]
@@ -371,7 +419,8 @@ class Release(Installed):
         req = dict(module="udp", phase="plan", run="321")
         op = executor.ModuleRelease(self.cfg, self.state, req)
         def plan():
-            return executor.operation.plan(p, self.rt, previous_release=op.previous_release)
+            with executor.operation.public_output.scope(p, key_path=op.key_path):
+                return executor.operation.plan(p, self.rt, previous_release=op.previous_release)
         with patch.object(executor, "RESTART_RECEIPTS", root, create=True):
             self.assertEqual(plan()["reason"], "PREDECESSOR_CHANGED")
             stamp = tip["planSha256"]
@@ -564,6 +613,23 @@ class Machine(unittest.TestCase):
             self.assertEqual(site.guardian(profile, "profile", 101).level, 2)
             services["ingestion"]["cid"] = "second"
             self.assertEqual(site.guardian(profile, "profile", 101), services)
+
+    def test_one_copy_with_temporary_key(self):
+        from scripts.a5 import ripristina as cli
+        data = dict(catalogue=dict(images={}))
+        with patch.object(lab.tempfile, "TemporaryDirectory", return_value=nullcontext("work")), \
+                patch.object(lab.subprocess, "run"), patch.object(lab.subprocess, "check_output", return_value="public"), \
+                patch.object(cli, "CONFIG", Mock(exists=lambda: False)), patch.object(cli, "install_profile") as install, \
+                patch.object(cli, "run", return_value=dict(folder="copy", pin="pin")) as run, \
+                patch.object(cli.cold, "opened", return_value=nullcontext((data, None))) as opened, \
+                patch.object(cli.host, "inventory") as inventory, patch.object(lab, "verify_backup") as verify, \
+                patch.object(identity, "read", side_effect=[{}, dict(targets={})]):
+            lab.backup(Path("site"))
+        install.assert_called_once_with("site", "public", nightly=False)
+        run.assert_called_once_with(["salva"])
+        opened.assert_called_once_with(cli.ROOT/"copy", "pin", Path("work/age"))
+        inventory.assert_called_once_with(data)
+        verify.assert_called_once_with({}, {}, {})
 
     def test_cold_copy_rejects_mixed_versions_and_failed_candidate(self):
         names = (*lab.TARGETS, lab.BROKEN)

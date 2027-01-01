@@ -19,9 +19,9 @@ from tools.analysis_mandate_deploy import clock
 
 HERE = Path(__file__).resolve().parent
 A5 = HERE.parents[1]/"scripts/a5"
-GUEST = (f"CODE = {CODE!r}\nSOURCE_CONTEXT = {CONTEXT!r}\nSOURCE_POINT = {POINT!r}\nSTOP_LINE = {STOP_LINE!r}\n"
-         f"UNIT = {UNIT!r}\nMESSAGES = {sorted(MESSAGES)!r}\n".encode()
-         + (HERE/"macchina_guest.py").read_bytes())
+PREFIX = (f"CODE = {CODE!r}\nSOURCE_CONTEXT = {CONTEXT!r}\nSOURCE_POINT = {POINT!r}\nSTOP_LINE = {STOP_LINE!r}\n"
+          f"UNIT = {UNIT!r}\nMESSAGES = {sorted(MESSAGES)!r}\n".encode())
+GUEST = PREFIX + f"SOURCE_OFFSET = {len(PREFIX.splitlines()) + 1}\n".encode() + (HERE/"macchina_guest.py").read_bytes()
 IMAGE = "debian-13-generic-amd64.qcow2"
 
 
@@ -80,7 +80,7 @@ class Engine:
                               "si" if s["reboots"] or s.get("event") == "aggiorna" else "no", s["id"] if s.get("synthetic") else "-",
                               s.get("mediaPin", "-")])
         # The minimal guest holds only invented data, its messages explain a stop.
-        errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica") else sp.DEVNULL
+        errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica", "scrivi") else sp.DEVNULL
         with sp.Popen([*self.client(), command], stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors) as p:
             # SSH resta aperto durante il taglio. EOF prima del segnale non è una prova.
             timer = threading.Timer(timeout, p.kill)

@@ -276,6 +276,15 @@ class Bench:
                 return 75 if code == 38 else 2
             time.sleep(3)
 
+    def action(self, command, **options):
+        rc, value = self.vm.ssh(command, **options)
+        if rc:
+            point, _, reason = value.partition(" Codice ")
+            if re.fullmatch(guest.POSITION, point):
+                self.save(position=point, reason=diagnostics.code(reason))
+            raise ValueError()
+        return value
+
     def execute(self, args):
         s, cmd = self.s, args.command
         state = s["state"]
@@ -310,7 +319,7 @@ class Bench:
                 return 75
             require(code in (0, 2, 3, 75))
             doc = json.loads(value)
-            counts = doc["conteggi"] if probing else doc
+            counts = doc["conteggi"]
             require(type(counts) is list and len(counts) == 9 and all(
                 type(row) is list and len(row) == 3 and all(type(n) is int and 0 <= n < 1000000 for n in row)
                 for row in counts))
@@ -328,11 +337,13 @@ class Bench:
                 left = {k: doc[k] for k in ("attese", "incomplete")}
                 require(all(type(n) is int and 0 <= n < 1000000 for n in left.values()))
                 self.audit.update(left)
-                # Constant messages and declared names, readable only for the invented site.
-                if s.get("synthetic"):
-                    require(all(row[0] in areas and row[2] in ("difforme", "non verificabile") and all(
-                        type(t) is str and len(t) <= 300 and t.isprintable() for t in row) for row in doc["righe"]))
-                    self.audit["righe"] = [" · ".join(row) for row in doc["righe"]]
+            # Constant messages and declared names, readable only for the invented site.
+            if s.get("synthetic"):
+                require(all(type(row) is list and len(row) == 4 and row[0] in areas
+                            and row[2] in ("difforme", "non verificabile")
+                            and all(type(t) is str and len(t) <= 300 and t.isprintable() for t in row)
+                            for row in doc["righe"]))
+                self.audit["righe"] = [" · ".join(row) for row in doc["righe"]]
             if code == 2:
                 self.save(result="errore")
             return code
@@ -341,18 +352,17 @@ class Bench:
             if cmd == "aggiorna":
                 require(not s["reboots"] and "nonce" not in s)
                 self.save(nonce=uuid.uuid4().hex)
-                self.vm.ssh(cmd, cut=self.cut, timeout=1140)
+                self.action(cmd, cut=self.cut, timeout=1140)
                 require(s["state"] == "spenta")
                 self.recover()
             else:
                 require(s.get("updates") == ("riavvio" if cmd == "ritorno" else "ritorno"))
                 if cmd == "copia":
-                    self.vm.ssh(cmd, cut=self.cut, timeout=1980)
+                    self.action(cmd, cut=self.cut, timeout=1980)
                     require(s["state"] == "spenta")
                     self.recover()
                 else:
-                    rc, value = self.vm.ssh(cmd, timeout=660)
-                    require(rc == 0 and value == "OK")
+                    require(self.action(cmd, timeout=660) == "OK")
                     self.save(updates=cmd)
         elif cmd == "riavvia":
             require(state == "verificata" and s["reboots"] < 2)
@@ -363,7 +373,7 @@ class Bench:
             require(state == "verificata" and s["reboots"] == 2 and not s["recovered"])
             self.save(nonce=uuid.uuid4().hex)
             try:
-                self.vm.ssh("scrivi", cut=self.cut)
+                self.action("scrivi", cut=self.cut)
             finally:
                 if s["state"] == "verificata":
                     s.pop("nonce")
@@ -373,6 +383,12 @@ class Bench:
         else:
             raise ValueError()
         return 0
+
+
+def action_diagnosis(bench, summary):
+    point = bench.s.get("position", "")
+    if re.fullmatch(guest.POSITION, point):
+        summary.update(posizione=point, motivo=diagnostics.code(bench.s.get("reason")) or "Errore nella macchina ospite")
 
 
 def installation_diagnosis(bench, summary):
@@ -404,9 +420,10 @@ def main(argv=None, engines=MOTORS):
                             summary["motivo"] = "Verifica fallita o oltre il limite, controllo " + summary["esito"]
                     except Exception:
                         summary["motivo"] = "Diagnosi guest non disponibile via SSH"
+                action_diagnosis(bench, summary)
                 print(json.dumps(summary))
                 return 0
-            bench.save(command=args.command, result="in-corso")
+            bench.save(command=args.command, result="in-corso", position="", reason="")
             try:
                 code = bench.execute(args)
                 if code != 75 or bench.s["result"] != ERRORS[38]:
@@ -428,6 +445,7 @@ def main(argv=None, engines=MOTORS):
         summary["motivo"] = diagnostics.reason(exc)
         if bench is not None:
             installation_diagnosis(bench, summary)
+            action_diagnosis(bench, summary)
         print(json.dumps(summary))
         return 2
 

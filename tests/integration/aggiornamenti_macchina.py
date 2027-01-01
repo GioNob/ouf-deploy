@@ -12,6 +12,7 @@ import uuid
 import zipfile
 from urllib.parse import quote
 
+from scripts.a5 import diagnostics
 from tools.module_release import aggiorna, contract
 from tools.platform_restart import identity
 from tools.platform_restart.profile import save
@@ -136,11 +137,16 @@ def prepare(root, code, nonce, modules, revision):
     target = work/f"a2-{revision}.json"
     save(target, policy)
     cmd = [sys.executable, "-I", "-B", code/"scripts/install-ouf-a2.py"]
-    plan = json.loads(subprocess.check_output([*cmd, "plan", target]))
+
+    def install(*args):
+        result = subprocess.run([*cmd, *args], capture_output=True)
+        diagnostics.check_child(result, a2=True)
+        return result.stdout
+
+    plan = json.loads(install("plan", target))
     changes = {path: row["action"] for path, row in plan["files"].items() if row["action"] != "unchanged"}
     require(changes == {str(A2/"profile.json"): "replace"})
-    subprocess.run([*cmd, "apply", target, "--plan-sha256", plan["planSha256"]],
-                   stdout=subprocess.DEVNULL, check=True)
+    install("apply", target, "--plan-sha256", plan["planSha256"])
     require(identity.read(A2/"profile.json") == policy)
     return policy
 
@@ -204,6 +210,9 @@ def release_step(cfg, req, *args, **kwargs):
     import time
     while True:
         reply = dispatch(cfg, req, *args, **kwargs)
+        if reply["status"] == "HELD":
+            import mandate
+            raise mandate.Held(diagnostics.code(reply.get("reason")))
         if reply["status"] != "RETRY":
             return reply
         if reply.get("automatic") is not True or reply.get("digest") != req["digest"]:
@@ -234,18 +243,22 @@ def release(cfg, module, interrupt=None, *, before_pointer=False, predecessor=No
     try:
         result = release_step(cfg, dict(req, phase="migrate", digest=stage["digest"]), interrupt, before_pointer=before_pointer)
     except mandate.Held:
-        if module != BROKEN:
+        if module != BROKEN or not (STATE/run/"migrate.result").is_file():
             raise
         result = read(STATE/run/"migrate.result")
-        require(result == read(tx/"receipt.json") and result["status"] == "HELD"
-                and result["reason"] == "FLYWAY_OUTCOME_UNCONFIRMED"
-                and result["rollback"] == "ROLLED_BACK" and result["successorCid"] == candidate
+        if (result.get("status") != "HELD" or result.get("reason") != "FLYWAY_OUTCOME_UNCONFIRMED"
+                or result.get("rollback") != "ROLLED_BACK"):
+            raise
+        require(result == read(tx/"receipt.json") and result["successorCid"] == candidate
                 and result["predecessorReadyHttp"] == 200 and result["predecessorReadiness"] == "UP")
         rt = operation.Docker(p)
         restored, parked = rt.inspect(p["container"]), rt.inspect(candidate)
         require(restored["Id"] == result["restoredCid"] == result["predecessorCid"]
-                and restored["Image"] == p["ci"]["imageId"] and operation.ready(rt, restored, p["readiness"])
-                and parked["Name"] == "/"+spec["failedName"] and not parked["State"]["Running"]
+                and restored["Image"] == p["ci"]["imageId"])
+        # Il dispatch ha già chiuso il contesto A2. Anche la sonda confronta due frame privati CSV.
+        with operation.public_output.scope(p, run, key_path=cfg.get("fingerprintKeyFile")):
+            require(operation.ready(rt, restored, p["readiness"]))
+        require(parked["Name"] == "/"+spec["failedName"] and not parked["State"]["Running"]
                 and not parked["NetworkSettings"]["Networks"])
         return target
     require(module != BROKEN and result["status"] == "READY" and result["digest"] == stamp
@@ -331,6 +344,7 @@ def rollback(code):
     target = release(policy, BROKEN)
     registry = json.loads(subprocess.check_output([sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"]))
     row, = [r for r in registry["moduli"] if r["modulo"] == BROKEN]
+    require(not row["daGuardare"] and not row["avvisi"])
     require(row["inUso"]["versione"] == policy["modules"][BROKEN]["ci"]["imageId"][:19]
             and any(a["stato"] == "tornato indietro" and a["run"] == target["run"]
                     and a["piano"] == target["planSha256"][:12] and a["motivo"] for a in row["tentativi"]))
@@ -343,7 +357,8 @@ def backup(root):
         subprocess.run(["age-keygen", "-o", key], capture_output=True, check=True)
         recipient = subprocess.check_output(["age-keygen", "-y", key], text=True).strip()
         require(not cli.CONFIG.exists())
-        cli.schedule(cli.automatic(root.name, recipient))
+        # La chiave temporanea serve solo alla verifica di questa copia.
+        cli.install_profile(root.name, recipient, nightly=False)
         result = cli.run(["salva"])
         folder = cli.ROOT/result["folder"]
         with cli.cold.opened(folder, result["pin"], key) as (data, _):
