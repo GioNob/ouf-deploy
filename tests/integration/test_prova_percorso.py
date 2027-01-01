@@ -918,6 +918,10 @@ class PathTest(unittest.TestCase):
         text = "Con le tue autorizzazioni puoi leggere 24 oggetti; 2 righe sono in attesa di correzione."
         p.chat_counts(text)
         self.assertTrue(p.told_rows)
+        # Without an opening, the same sentence starts the message.
+        p.told_rows = False
+        p.chat_counts("Puoi leggere 24 oggetti; 2 righe sono in attesa di correzione. Riservate: «cap».")
+        self.assertTrue(p.told_rows)
         for before,after in (("24","25"),("2 righe","3 righe")):
             with self.assertRaises(ValueError):
                 p.chat_counts(text.replace(before,after))

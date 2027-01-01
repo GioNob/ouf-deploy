@@ -269,7 +269,8 @@ def proposals(sample, col):
                   for field,unit in UNITS.items()]
     return [*quantities,
             dict(ordinal=n, kind="ENUM", label=LABELS[ENUM], vocabularyLabel="Fasce lunarie sintetiche",
-                 entries=[dict(sourceIndex=i,label=name,notation=name) for i,name in enumerate(ENTRIES)])]
+                 # The code is optional and starts empty. With a code, one different letter is another code.
+                 entries=[dict(sourceIndex=i,label=name) for i,name in enumerate(ENTRIES)])]
 
 
 def term_action(plan, decided):
@@ -1295,7 +1296,7 @@ class Pilot:
             require((int(entered),int(held)) == (len(self.sample.accepted),self.sample.held),
                     "Conteggio delle righe in chat diverso dal campione")
             self.told_rows = True
-        for entered,held in re.findall(r"puoi leggere (\d+) oggett[oi]; (\d+) rig(?:a è|he sono) in attesa di correzione\.",message):
+        for entered,held in re.findall(r"[Pp]uoi leggere (\d+) oggett[oi]; (\d+) rig(?:a è|he sono) in attesa di correzione\.",message):
             require((int(entered),int(held)) == (len(self.sample.accepted),self.sample.held),
                     "Conteggio delle righe in chat diverso dal campione")
             self.told_rows = True
