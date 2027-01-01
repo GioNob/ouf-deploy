@@ -1989,3 +1989,9 @@ troncato e uscita anomala senza OOM. Il boot ricontrolla il piano e riprova con 
 Riprodotto il rifiuto di MCP e corretto il piano della destinazione. Verificati 272 invii sul kernel locale.
 Con i sorgenti locali 254 prove superate e una saltata per i permessi Linux.
 Banco e servizi invariati. La verifica funzionale dei due ordini resta aperta.
+
+## 1 gennaio 2027 - Task 1419, rinnovo dei certificati e versioni dei moduli
+
+Riprodotti in locale il rifiuto dei file TLS ruotati e quello del nuovo contenitore UDP.
+Le prove verificano anche il ritorno automatico, la ripresa dopo un timeout e il rifiuto
+di una firma alterata. Nessun accesso alla macchina. Resta da provare il ciclo completo sul banco.

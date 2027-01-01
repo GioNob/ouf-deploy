@@ -65,6 +65,117 @@ class Authority(unittest.TestCase):
         self.end = 100*ca.DAY
         (self.home/"ca.pem").write_bytes(b"old")
 
+    def test_rotated_install_mounts(self):
+        from tools.cert_autorenew import trust
+        from tools.module_release import frame_spec, install_operation, public_output
+        from tools.platform_restart import identity
+        from tools.site_profile import d213
+        from scripts.a5 import sito_freddo as cold
+        root = self.home
+        binds = []
+        pins = {"ca.pem":self.pin, "truststore":self.pin}
+        (root/"truststore").write_bytes(b"old")
+        site = dict(root=str(root), files=pins, iamHost="iam", iamPort=443, realm="site",
+                    domain="lab", gatewayPort=443, audience="app")
+        d213.application(site, "semantic", dict(port=8443), root, binds)
+        for b in binds:
+            Path(b["source"]).touch(exist_ok=True)
+        section = dict(binds=binds, bindRoots=[str(root)], user="1000", failedName="failed")
+        profile = dict(module="semantic", generation={}, install=section, journal=str(root), networks={})
+        key = root/"fingerprint"
+        key.touch(mode=0o600)
+        key.write_bytes(b"k"*32)
+        policy = dict(modules=dict(semantic=profile), fingerprintKeyFile=str(key))
+        # Substitute only the Linux descriptor walk. Hash and check the actual files.
+        from unittest.mock import Mock
+        fs = Mock(O_DIRECTORY=0, O_NOFOLLOW=0, O_RDONLY=os.O_RDONLY, O_NONBLOCK=0,
+                  fstat=os.fstat, read=os.read, close=os.close)
+        fs.open.side_effect = lambda name, *a, **k: os.open(root/name if name != "/" else key, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        if os.name != "posix":
+            def unix(info):
+                return Mock(wraps=info, **{"st_"+k:getattr(info,"st_"+k) for k in ("dev","ino","uid","gid","ctime_ns","nlink")},
+                            st_mode=info.st_mode & ~0o022)
+            fs.fstat = lambda fd: unix(os.fstat(fd))
+            original = Path.lstat
+            self.enterContext(patch.object(Path, "lstat", lambda p: unix(original(p))))
+        self.enterContext(patch.object(frame_spec, "os", fs))
+        self.enterContext(patch.object(frame_spec, "path", lambda name: Path("/"+Path(name).name)))
+        self.enterContext(patch.object(frame_spec, "bind_shape", return_value={"ReadOnly":True}))
+        self.enterContext(patch.object(frame_spec, "bind_owners", return_value={root.stat().st_uid}))
+        self.enterContext(patch.object(identity, "EXECUTOR", root))
+        self.enterContext(patch.object(identity, "custody"))
+        self.enterContext(patch.object(identity, "TLS_STATE", root, create=True))
+        with public_output.scope(profile, key_path=key):
+            public_output.begin(profile, {}, {})
+            facts = [install_operation.public_pin(b, frame_spec.bind_facts(b, [], profile=profile)[1]) for b in binds]
+            plan = dict(operation="module-install", module="semantic", **public_output.run_fields(),
+                        profileSha256=public_output.binding("profile", profile),
+                        preconditions=dict(bindCustody=facts, networks={}))
+        stamp = identity.digest(plan)
+        (root/stamp).mkdir()
+        adapters.save(root/stamp/"plan.json", plan)
+        (root/"state").mkdir()
+        adapters.save(root/"state/module-semantic.installed", dict(planSha256=stamp))
+        mounts = [dict(Source=b["source"], Destination=b["target"], Type="bind", RW=False) for b in binds]
+        def boot():
+            identity.history.install_materials(profile, plan, stamp, "cid", mounts, {}, physical=identity.installed_mounts)
+        boot()
+        cold.module_mounts(policy, [root])
+        self.table["inventory"]["generation"] = "test"
+        adapters.save(root/"machine.json", dict(generation="test", files=pins, root=str(root)))
+        adapters.save(root/"tls.json", self.table)
+        (root/"journal").mkdir()
+        adapters.save(root/"journal/servizi.json", dict(done=dict(certificati=ca.digest((root/"tls.json").read_bytes()))))
+        self.simulate()
+        create = ca.custody.side_effect
+        new = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+        def issue(folder, tx, action):
+            create(folder, tx, action)
+            if action == "create":
+                (folder/"successor.pem").write_bytes(new)
+        ca.custody.side_effect = issue
+        self.enterContext(patch.object(trust, "update_store", lambda store, *a: trust.replace(store, b"updated")))
+        if os.name != "posix":
+            self.enterContext(patch.object(os, "fchmod", create=True))
+        def deploy(folder, role, mode):
+            if role == "root" and mode in ("dual", "new"):
+                trust.deploy(self.table, folder, self.state(), dict(role=role, mode=mode))
+        self.trust.side_effect = deploy
+        self.cycle()
+        self.assertEqual(self.cycle(self.state()["until"]), 0)
+        entries = self.enterContext(patch.object(trust, "store_entries", return_value={ca.digest(b"a")}))
+        journal = root/"ouf-test-tls/giornale.json"
+        journal.parent.mkdir()
+        with self.assertRaises((identity.history.Held, identity.Held)):
+            boot()
+        (root/"giornale.json").replace(journal)
+        with self.subTest("boot"):
+            boot()
+        with self.subTest("copy"):
+            cold.module_mounts(policy, [root])
+        with self.subTest("restore"):
+            machine = root/"machine-id"
+            machine.write_bytes(b"destination")
+            binding = ["a"*64, ca.digest(machine.read_bytes()), []]
+            records = cold.module_mounts(policy, [root], destination=binding)
+            self.enterContext(patch.object(identity, "MACHINE", machine))
+            self.enterContext(patch.object(identity, "RESTORE", root/"restore.json"))
+            adapters.save(identity.RESTORE, dict(binding=binding, mounts=records, done=["mounts"]))
+            boot()
+            cold.module_mounts(policy, [root])
+        log = identity.read(journal)
+        adapters.save(journal, dict(log, caSha256=self.pin))
+        with self.assertRaises(identity.Held):
+            boot()
+        adapters.save(journal, log)
+        entries.return_value.add("extra")
+        with self.assertRaises((identity.history.Held, identity.Held)):
+            boot()
+        entries.return_value.remove("extra")
+        (root/"semantic.properties").write_bytes(b"other")
+        with self.assertRaises((identity.history.Held, identity.Held)):
+            boot()
+
     def test_peer_already_switched_can_renew_while_other_ack_is_missing(self):
         self.simulate()
         self.target.verify.side_effect = [ca.flow.MissingAck(), None]

@@ -28,6 +28,7 @@ from tools.platform_restart import controller, identity, register
 class Installed(unittest.TestCase):
     def setUp(self):
         module = self.module
+        self.runner = identity.subprocess.run
         p, rt, rows, db = self.enterContext(java.fixture("udp" if module in ("semantic", "onboarding") else module))
         p["module"] = module
         if module == "ingestion":
@@ -196,6 +197,68 @@ class Ingestion(Installed):
 
 class Release(Installed):
     module = "udp"
+
+    def tls_module(self):
+        from tools.cert_autorenew import runtime
+        from tools.module_release import supervised_gate
+        from tools.platform_restart import docker
+        self.enterContext(patch.object(identity, "EXECUTOR", self.state.parent))
+        p = self.cfg["modules"]["udp"]
+        app = dict(name=p["container"], imageId=p["ci"]["imageId"], journal=p["journal"], command=p["gate"]["command"])
+        inv = dict(docker=dict(udp=app), socket=p["dockerSocket"])
+        original = store.read(self.state/"module-udp.installed")["planSha256"]
+        def inspect(_, op, *args):
+            if op != "inspect":
+                return b""
+            fmt, cid = args[-2:]
+            image = self.rt.docs[cid]["Image"]
+            if fmt == docker.GATE_INSPECT:
+                return json.dumps([cid, "/fixture", "running", next(epochs), 73, image, supervised_gate.ENTRY, app["command"]])
+            if fmt.startswith("["):
+                return json.dumps([original, self.rt.docs[cid]["Config"]["Labels"].get("ouf.release.plan"), image])
+            return original.encode()
+        epochs = iter(["before", "after"])
+        self.enterContext(patch.object(runtime, "docker", side_effect=inspect))
+        self.enterContext(patch.object(docker, "pid1_state", side_effect=["application", "armed"]))
+        return runtime, inv, app
+
+    def test_tls_after_release(self):
+        from test_platform_restart import signing_fixture, sign
+        root = self.state.parent
+        with patch.object(identity.subprocess, "run", self.runner):
+            signer = signing_fixture(root)
+        self.cfg["moduleReleases"]["udp"]["receiptSigning"]["publicKey"] = signer["publicKey"]
+        store.save(root/"profile.json", self.cfg, replace=True)
+        runtime, inv, app = self.tls_module()
+        runtime.installed(inv, app, OLD)
+        tip = lab.release(self.cfg, "udp")
+        receipt = root/tip["planSha256"]/"receipt.json"
+        with self.assertRaises(runtime.flow.Pending):
+            runtime.installed(inv, app, NEW)
+        with patch.object(identity.subprocess, "run", self.runner):
+            sign(receipt, signer, root/"fixture-key")
+        def verify(args, **kw):
+            self.assertEqual(Path(args[0]), Path("/usr/bin/openssl"))
+            return self.runner([signer["openssl"]["path"], *args[1:]], **kw)
+        with patch.object(identity.subprocess, "run", side_effect=TimeoutError), self.assertRaises(runtime.flow.Pending):
+            runtime.installed(inv, app, NEW)
+        with patch.object(identity.subprocess, "run", side_effect=verify):
+            runtime.restart_module(inv, app, NEW)
+            with self.assertRaises(runtime.flow.Pending):
+                runtime.installed(inv, app, OLD)
+            receipt.with_suffix(".ed25519").write_bytes(bytes(64))
+            with patch.object(runtime, "inspect", return_value=(NEW, 73, None, {})), self.assertRaisesRegex(
+                    runtime.flow.Blocked, "RECEIPT"):
+                runtime.sample(dict(inventory=inv, rows={}), "udp")
+
+    def test_tls_after_return(self):
+        self.rt.fault = "readiness"
+        with patch.object(lab, "BROKEN", "udp"):
+            lab.release(self.cfg, "udp")
+        runtime, inv, app = self.tls_module()
+        runtime.restart_module(inv, app, OLD)
+        with self.assertRaises(runtime.flow.Pending):
+            runtime.installed(inv, app, NEW)
 
     def test_signed_publication_cut(self):
         class PowerLost(BaseException):

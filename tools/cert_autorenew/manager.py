@@ -11,7 +11,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.cert_autorenew import model, flow
-from tools.cert_autorenew import settings, authority
+from tools.cert_autorenew import authority
 from tools.cert_autorenew.adapters import Internal, Delegate, save
 from tools.cert_autorenew.identity import validate
 from tools.site_profile import expiry
@@ -135,6 +135,7 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
         print("Ora corretta, attese ricalcolate", flush=True)
     clock.unlink(missing_ok=True)
     rows, inv = table["rows"], table["inventory"]
+    from tools.cert_autorenew import settings
     source = inv.get("certificateSettings")
     status = None
     local = Path(inv["root"])/"certificate-settings.json"
