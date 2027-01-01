@@ -1481,37 +1481,171 @@ class PathTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.reopen(ref)
 
-    @patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:]))
-    def test_approval_is_bound_to_preview(self):
+    def test_excel_local_keys_do_not_trigger_udp_iban(self):
+        from pathlib import Path
+        import re
+
+        # OpenDataSignals.iban accepts 15..34 characters for an unknown
+        # country. Exercise a real checksum collision, not just the prefix.
+        def detected(key):
+            candidate = re.search(r"(?<![a-z0-9])[a-z]{2}[0-9]{2}[a-z0-9]{11,30}$", key)
+            if not candidate:
+                return False
+            text = candidate[0]
+            return int("".join(str(int(c,36)) for c in text[4:]+text[:4])) % 97 == 1
+
+        with patch.object(pilot,"load",return_value="50"):
+            sheets = [s for fmt in ("xlsx","xls")
+                      for s in pilot.sheets(fmt,lambda kind: pilot.sample_tag(Path("."),kind))]
+        self.assertEqual([[i for i in range(25) if detected("k"+s.name+str(i))] for s in sheets],
+                         [[],[],[],[16]])
+        for sample in sheets:
+            keys = [row[0] for row in sample.accepted]
+            self.assertEqual(len(set(keys)),25)
+            self.assertFalse(any(map(detected,keys)))
+            self.assertEqual(sample.rows[-1][0],"")
+
+    def open_exchange(self, sample=None):
         p = self.pilot()
-        p.receipt = ("synthetic","bundle","lot",1,"hash",24)
+        p.sample = sample or pilot.sheets("xls")[1]
+        count = len(p.sample.accepted)
+        p.receipt = ("synthetic","bundle","lot",1,"hash",count)
         form = dict(person=False,organization=False,themes={"REGI":"test"},frequencies={"IRREG":"test"},
                     offices={"data":"test"},columns=[
             dict(node="record",iri=f,field=f,open=True,personal=False,warning=False,location=True)
             for f in pilot.PUBLIC])
         state = dict(bundleRef="bundle", number=0,stateHash="hash")
         page = dict(state=state,form=form,draftVersion="v",visibilityHash="vh")
-        draft = dict(rows=24,notIncluded=2,toDecide=0,draftHash="dh")
-        live = dict(status="ACTIVE",published=dict(rows=24,notIncluded=2,url=p.base+"/opendata/"+p.sample.name))
+        draft = dict(status="READY",signals=[],rows=count,notIncluded=p.sample.held,toDecide=0,draftHash="dh")
+        card = dict(page,cardHash="ch",ready=True,state=dict(state,draft=draft))
+        preview = dict(header=["id",*pilot.PUBLIC,pilot.CITY+"_uri"],draftHash="dh",nextCursor=None,
+                       items=[dict(id=str(n),values=[r[1],r[2],r[3] if n else "","urn:test"])
+                              for n,r in enumerate(p.sample.accepted)])
+        live = dict(status="ACTIVE",published=dict(rows=count,notIncluded=p.sample.held,url=p.base+"/opendata/"+p.sample.name))
         def get(path):
             if p.post.call_count == 0:
                 return page
             if p.post.call_count == 1:
-                return dict(page,input=p.post.call_args.args[2]["input"],cardHash="ch",
-                            ready=True,state=dict(state,draft=draft))
+                return {"input":p.post.call_args.args[2]["input"],**card}
             return dict(page,state=dict(state,**live))
         def post(path, view, request):
             if path.endswith("/preview"):
-                return dict(header=["id",*pilot.PUBLIC,pilot.CITY+"_uri"],draftHash="dh",nextCursor=None,
-                            items=[dict(id=str(n),values=[r[1],r[2],r[3] if n else "","urn:test"])
-                                   for n,r in enumerate(p.sample.rows[:-2])])
+                return preview
             return dict(commandId=request["commandId"])
         p.get = Mock(side_effect=get)
         p.post = Mock(side_effect=post)
-        p.publish()
-        self.assertEqual(p.post.call_args.args[2]["cardHash"],"ch")
-        self.assertEqual(p.post.call_args.args[2]["decision"],"APPROVE")
-        self.assertEqual([c["header"] for c in p.post.call_args_list[0].args[2]["input"]["columns"]],pilot.PUBLIC)
+        p.pause = Mock(side_effect=AssertionError("Unexpected poll"))
+        return p,page,card,preview,live
+
+    def assert_open_failure(self,p,expected):
+        from contextlib import redirect_stdout
+        with redirect_stdout(pilot.io.StringIO()) as log, self.assertRaises(ValueError):
+            p.publish()
+        self.assertEqual(log.getvalue(),"Motivo Dati aperti "+expected+"\n")
+        self.assertFalse(any(c.args[0].endswith("/decide") for c in p.post.call_args_list))
+
+    def test_draft_rejects_each_mismatch_before_preview(self):
+        for page_change,counts,expected in (
+                (dict(ready=False),{},"ready"),
+                (dict(input={"title":"secret.xls"}),{},"input"),
+                ({},dict(rows=24),"rows=24/25"),
+                ({},dict(notIncluded=2),"notIncluded=2/1"),
+                ({},dict(toDecide=1),"toDecide=1/0"),
+                ({},dict(rows=24,notIncluded=2,toDecide=1),"rows=24/25 notIncluded=2/1 toDecide=1/0"),
+                (dict(ready=False),dict(rows=0,notIncluded=26,toDecide=25),
+                 "ready rows=0/25 notIncluded=26/1 toDecide=25/0"),
+                (dict(ready="secret"),dict(rows="secret",notIncluded=True,toDecide=False),
+                 "ready rows=INVALID/25 notIncluded=INVALID/1 toDecide=INVALID/0")):
+            with self.subTest(expected=expected):
+                p,_,card,_,_ = self.open_exchange()
+                card.update(page_change)
+                card["state"]["draft"].update(counts)
+                self.assert_open_failure(p,"draft "+expected)
+                p.post.assert_called_once()
+
+    def test_resumed_approval_rechecks_counts(self):
+        p,_,card,_,_ = self.open_exchange()
+        p.publication = dict(approvedHash="ch",input={"title":"private"})
+        card["state"]["draft"]["toDecide"] = 1
+        p.get.side_effect = [dict(card,input=p.publication["input"])]
+        self.assert_open_failure(p,"draft toDecide=1/0")
+        p.post.assert_not_called()
+
+    def test_exclusion_waits_for_previous_card_only(self):
+        from contextlib import redirect_stdout
+        p,page,card,_,_ = self.open_exchange()
+        # Capture the original answers without approving the first card.
+        p.get.side_effect = [page,dict(card,result="REFUSED")]
+        with self.assertRaisesRegex(ValueError,"Bozza rifiutata"):
+            p.publish()
+        old = dict(card,input=p.publication["input"])
+        p.exclusion = dict(id="private",valueHash="private",publish=False)
+        p.publication = dict(p.publication,input=dict(old["input"],rows=[p.exclusion]),
+                             commandId=p.command_id("exclude"))
+        wrong = dict(old,cardHash="new",state=dict(old["state"],draft=dict(
+            old["state"]["draft"],rows=24,notIncluded=2)))
+        p.get.side_effect = [old,old,wrong]
+        p.pause = Mock()
+        with redirect_stdout(pilot.io.StringIO()) as log, self.assertRaises(ValueError):
+            p.publish()
+        p.pause.assert_called_once_with(5)
+        self.assertEqual(log.getvalue().splitlines()[-1],"Motivo Dati aperti draft input")
+        self.assertEqual([c.args[0] for c in p.post.call_args_list],[pilot.OPEN+"/prepare"]*2)
+
+    def test_publication_conditions_are_closed(self):
+        p,page,_,_,_ = self.open_exchange()
+        page["state"]["published"] = dict(url="private")
+        page["cardHash"] = "private"
+        page["form"].update(person=True,organization=True)
+        self.assert_open_failure(p,"publication published cardHash person organization")
+        p,page,_,_,_ = self.open_exchange()
+        page["form"]["columns"][0].update(open=False,personal=True)
+        self.assert_open_failure(p,"column open personal")
+        p,page,_,_,_ = self.open_exchange()
+        page["form"].update(themes={},frequencies={},offices={"one":"private","two":"private"})
+        self.assert_open_failure(p,"catalog theme frequency offices=2/1")
+        p,_,_,_,_ = self.open_exchange()
+        p.publication = dict(input={"private":"secret"},draftVersion="private")
+        self.assert_open_failure(p,"CSV_DRIFT input draftVersion")
+        p,_,_,preview,_ = self.open_exchange()
+        preview.update(nextCursor="private",draftHash="private")
+        self.assert_open_failure(p,"preview nextCursor draftHash")
+        p,_,_,preview,_ = self.open_exchange()
+        preview["header"] = ["private.xls"]
+        self.assert_open_failure(p,"header label date cityUri")
+        p,_,_,_,live = self.open_exchange()
+        live.update(status="private",published=dict(rows=24,notIncluded=2,url="private"))
+        p.publication = dict(approvedHash="ch")
+        p.get.side_effect = [dict(form={"present":True},state=dict(live,bundleRef="bundle"))]*2
+        self.assert_open_failure(p,"live status rows=24/25 notIncluded=2/1 url")
+
+    def test_open_waits_only_while_unsettled_and_refreshes_once(self):
+        p,_,card,_,_ = self.open_exchange()
+        p.pause = Mock()
+        p.get.side_effect = [dict(card,**{flag:True}) for flag in ("pending","waiting","verifying","stopping")] + [card]
+        self.assertIs(p.state(lambda page: page.get("cardHash")),card)
+        self.assertEqual([c.args[0] for c in p.pause.call_args_list],[5]*4)
+        self.assertEqual(["refresh=true" in c.args[0] for c in p.get.call_args_list],[True]+[False]*4)
+
+    def test_open_wait_has_deadline_and_refusal_is_final(self):
+        p,_,card,_,_ = self.open_exchange()
+        del p.pause
+        p.end = pilot.time.monotonic()
+        p.get.side_effect = [dict(card,verifying=True),dict(card,result="REFUSED")]
+        with self.assertRaises(TimeoutError):
+            p.publish()
+        with self.assertRaisesRegex(ValueError,"Bozza rifiutata"):
+            p.publish()
+        p.post.assert_not_called()
+
+    @patch.dict(first_features.FEATURES, csvPublicLinks=(False, *first_features.FEATURES["csvPublicLinks"][1:]))
+    def test_approval_is_bound_to_preview(self):
+        for sample in (pilot.Sample(),pilot.sheets("xls")[1]):
+            p,_,_,_,_ = self.open_exchange(sample)
+            p.publish()
+            self.assertEqual(p.post.call_args.args[2]["cardHash"],"ch")
+            self.assertEqual(p.post.call_args.args[2]["decision"],"APPROVE")
+            self.assertEqual([c["header"] for c in p.post.call_args_list[0].args[2]["input"]["columns"]],pilot.PUBLIC)
 
 
 class OfferShape(unittest.TestCase):

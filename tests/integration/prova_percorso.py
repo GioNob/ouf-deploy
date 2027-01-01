@@ -121,10 +121,15 @@ class Sample:
         if single or terms or tag:
             self.held = 1
         cities = "001272 015146 032006 058091 037006 048017".split()
+        # UDP scans LOCAL_KEY too. After a separator, two letters and two digits
+        # can start an IBAN whose checksum is completed by the row number.
+        key_prefix = "k"+self.name
+        if re.match(r"[a-f]{2}[0-9]{2}", self.name[6:]):
+            key_prefix = key_prefix.replace("-", "", 1)
         self.rows = []
         for i in range(26):
             tag = self.name[6:]+f"{i:02}"
-            self.rows.append(["k"+self.name+str(min(i,24)), "via"+tag, cities[i%6],
+            self.rows.append([key_prefix+str(min(i,24)), "via"+tag, cities[i%6],
                               INVALID if not i else f"{i:02}/03/2025", "cap"+tag, "extra"+tag])
             if terms:
                 self.rows[-1][5:5] = [str(140+i), str(72-i), ENTRIES[i%2]]
@@ -1604,7 +1609,7 @@ class Pilot:
             page = self.get(OPEN+"?practice="+self.practice[1]+refresh)
             refresh = ""
             require(page.get("result") != "REFUSED", "Bozza rifiutata")
-            if not page.get("pending") and not page.get("waiting") and page.get("form"):
+            if page.get("form") and not any(page.get(k) for k in ("pending","waiting","verifying","stopping")):
                 require(page["state"]["bundleRef"] == self.receipt[1], "Bundle internet")
                 if expected(page):
                     return page
@@ -1650,6 +1655,33 @@ class Pilot:
             require(reply == baseline, "OPEN_DATA_DRAFT_CHANGED")
             self.mark(stage)
 
+    @staticmethod
+    def _check_open(stage, **conditions):
+        # Only literal labels, booleans and (actual, expected) counts. The CI
+        # exception handler suppresses free text, so emit the diagnosis here.
+        failed = []
+        for name, check in conditions.items():
+            if isinstance(check, tuple):
+                actual, expected = check
+                if type(actual) is not int or not 0 <= actual < 2**63:
+                    failed.append(f"{name}=INVALID/{expected}")
+                elif actual != expected:
+                    failed.append(f"{name}={actual}/{expected}")
+            elif check is not True:
+                failed.append(name)
+        if failed:
+            print("Motivo Dati aperti", stage, *failed, flush=True)
+            require(False, stage)
+
+    def _check_draft(self, page, answers):
+        # A card already names a sealed edition. HELD rows need a decision,
+        # not another read of the same draft.
+        draft = page["state"].get("draft") or {}
+        self._check_open("draft", ready=page.get("ready") is True, input=page.get("input") == answers,
+                         rows=(draft.get("rows"),len(self.included)),
+                         notIncluded=(draft.get("notIncluded"),self.outside), toDecide=(draft.get("toDecide"),0))
+        return draft
+
     def publish(self):
         practice = self.practice[1]
         page = self.state(lambda p: True)
@@ -1659,16 +1691,18 @@ class Pilot:
         if self.publication and self.publication.get("approvedHash"):
             if not published or published == previous and page.get("cardHash"):
                 require(page.get("cardHash") == self.publication["approvedHash"], "Bozza cambiata alla ripresa")
+                self._check_draft(page, self.publication["input"])
                 self.approve_open(page)
             return self.verify_live()
-        require((not published or published == previous) and (self.publication or not page.get("cardHash"))
-                and not form["person"] and not form["organization"], "Pubblicazione inattesa")
+        self._check_open("publication", published=not published or published == previous,
+                         cardHash=bool(self.publication) or not page.get("cardHash"),
+                         person=not form["person"], organization=not form["organization"])
         columns, accepted = [], []
         for c in form["columns"]:
             if c["field"] not in self.sample.public_fields:
                 require(not c["open"], "Apertura inattesa")
                 continue
-            require(c["open"] and not c["personal"], "Colonna non pubblicabile")
+            self._check_open("column", open=c["open"] is True, personal=not c["personal"])
             key = dict(node=c["node"], iri=c["iri"])
             columns.append(dict(key, header=c["field"]))
             # Only the generated, non-personal address fields can be cleared.
@@ -1676,8 +1710,8 @@ class Pilot:
                 if c[flag]:
                     accepted.append(dict(key, signal=signal))
         require([c["header"] for c in columns] == self.sample.public_fields, "Colonne internet")
-        require("REGI" in form["themes"] and "IRREG" in form["frequencies"]
-                and len(form["offices"]) == 1, "Metadati catalogo")
+        self._check_open("catalog", theme="REGI" in form["themes"], frequency="IRREG" in form["frequencies"],
+                         offices=(len(form["offices"]),1))
         answers = dict(title=self.public_name, name=self.public_name, description="Indirizzi artificiali di prova",
                        office=next(iter(form["offices"])), frequency="IRREG", theme="REGI",
                        territorial="YES", hvd="NO", category="", answer="THINGS",
@@ -1690,26 +1724,25 @@ class Pilot:
         if self.exclusion:
             answers["rows"] = [self.exclusion]
         # A lost response to the second preparation may leave either draft visible.
-        if not page.get("cardHash") or (self.exclusion and page["input"] != answers):
-            require(self.publication["input"] == answers and page["draftVersion"] == self.publication["draftVersion"],
-                    "CSV_DRIFT")
+        old_card = page.get("cardHash") if self.exclusion and page.get("input") != answers else None
+        if not page.get("cardHash") or old_card:
+            self._check_open("CSV_DRIFT", input=self.publication["input"] == answers,
+                             draftVersion=page["draftVersion"] == self.publication["draftVersion"])
             prepared = self.post(OPEN+"/prepare",page,self.publication)
             require(prepared["commandId"] == self.publication["commandId"], "Ricevuta bozza")
-        page = self.state(lambda p: p.get("cardHash") and (not self.exclusion or p["input"] == answers))
+        page = self.state(lambda p: p.get("cardHash") and p["cardHash"] != old_card)
         if self.sample.terms:
             check_rule(page["rule"],self.published_terms)
-        draft = page["state"]["draft"]
-        require(page["ready"] and page["input"] == answers and draft["rows"] == len(self.included)
-                and draft["notIncluded"] == self.outside and draft["toDecide"] == 0, "Bozza internet")
+        draft = self._check_draft(page, answers)
         preview = self.post(OPEN+"/preview", page, dict(practice=practice, cardHash=page["cardHash"],
                             draftHash=draft["draftHash"], part="FILE", cursor=None))
-        require(not preview["nextCursor"] and preview["draftHash"] == draft["draftHash"], "Anteprima")
+        self._check_open("preview", nextCursor=not preview["nextCursor"], draftHash=preview["draftHash"] == draft["draftHash"])
+        header = preview["header"]
+        self._check_open("header", label=LABEL in header, date=DATE in header, cityUri=CITY+"_uri" in header)
         if first_features.enabled("csvPublicLinks"):
             self.preview = public_objects.preview(self.base+"/opendata/"+self.public_name, preview)
         else:
             self.preview = [preview["header"], *[[i["id"],*i["values"]] for i in preview["items"]]]
-        require(LABEL in preview["header"] and DATE in preview["header"] and CITY+"_uri" in preview["header"],
-                "Colonne anteprima")
         for row in self.preview[1:]:
             require(row[preview["header"].index(CITY+"_uri")], "Comune non riconosciuto")
             if row[preview["header"].index(LABEL)] == self.sample.rows[0][1]:
@@ -1752,9 +1785,10 @@ class Pilot:
         previous = self.predecessor and self.base+"/opendata/"+self.predecessor.public_name
         live = self.state(lambda p: p["state"].get("published")
                           and p["state"]["published"]["url"] != previous)["state"]
-        require(live["status"] == "ACTIVE" and live["published"]["rows"] == len(self.included)
-                and live["published"]["notIncluded"] == self.outside
-                and live["published"]["url"] == self.base+"/opendata/"+self.public_name, "Stato internet")
+        published = live["published"]
+        self._check_open("live", status=live["status"] == "ACTIVE", rows=(published.get("rows"),len(self.included)),
+                         notIncluded=(published.get("notIncluded"),self.outside),
+                         url=published["url"] == self.base+"/opendata/"+self.public_name)
         self.live = live
         self.mark("pubblicazione")
 
