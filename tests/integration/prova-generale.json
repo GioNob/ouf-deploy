@@ -1,15 +1,15 @@
 {
   "runs": {
-    "gateway": ["ouf-api-gateway", "c1d2ab07115cf3f1a500206c7e29c17e5884fafe", 53090659938, "gateway-authority-image"],
+    "gateway": ["ouf-api-gateway", "da7f5d64473ec0d51f5fac9ad863f4d81ac63ec3", 53120706264, "gateway-authority-image"],
     "udp": ["ouf-udp-object-resolution", "ca3cccfe05feda0890a71c042826a57e6a1e0b49", 53064567061, "udp-governed-image"],
     "ingestion": ["ouf-ingestion-runtime", "7afff4b9c59d6af18bc2d49a042646b206972af5", 52760718079, "ingestion-governed-image"],
-    "mcp": ["ouf-mcp-server", "eee08ce684899c6a751ae1c457673f46d98b327d", 53090504362, "acquisition-mcp-image", "mcp-release-evidence"],
-    "onboarding": ["ouf-source-onboarding", "d4629e4d07fba5a49cfd5611df0c44ffd6db6829", 53087901114, "source-onboarding-governed-image"],
+    "mcp": ["ouf-mcp-server", "1b0a8f19db24d4df7850fb4e4bf72b1c323200fc", 53119543781, "acquisition-mcp-image", "mcp-release-evidence"],
+    "onboarding": ["ouf-source-onboarding", "dc930dd1bae6f908522d0d280163c85716324234", 53120467239, "source-onboarding-governed-image"],
     "semantic": ["ouf-semantic-registry", "aae85f53d64114195c660b92f763cc69ec566181", 53071256182, "semantic-registry-governed-image"]
   },
   "sha256": {
-    "gateway": null, "m8": "913f627238f864cf25cee5d9b5d0a6e64e7c91725d2c2262cf7f12e054e46999", "udp": "781851785fbe0eefe8caf3c253098deaa8ba0ceb7ed0331ba0bba007f4605264", "ingestion": "6d0c411e0a26857d35152f66fbb2e552d5bed13417050ab694e7f2659af485eb", "mcp": "62b6074e0962bd2a97d6608831509474baa1c5e2c272f04659e6074b0ece9a93",
-    "evidence": "455cd664505be449fc0db1a110950afafd4199889f04d3fd2d44957e47fff6bf", "onboarding": "aabb2324b178ae300f039afd74e5b9bb51c6b52c268367f474273c5a7a6a8bdd", "semantic": "19975c64a8f5be8f05bdb246034345d71a7dff998f4ad5a855b4303907c3fdca", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+    "gateway": null, "m8": "dd84a519ddad6320ff97ad217f3e34aa4b388e25331d631d5f218a73e07c9f4b", "udp": "781851785fbe0eefe8caf3c253098deaa8ba0ceb7ed0331ba0bba007f4605264", "ingestion": "6d0c411e0a26857d35152f66fbb2e552d5bed13417050ab694e7f2659af485eb", "mcp": "010e3ba503c14627ceb17c11bf39c66a395743e911ee598a50ac95a26350fe70",
+    "evidence": "2eb1e4d03023bc6d36d2d6641d83b72d2e2f7d0c451500a64b22407e69e0a3b9", "onboarding": "ed3d6b4ff83c291a14dbe04ec4ab3162f2ad0f83f8603a56a8a0ba2950b99ed7", "semantic": "19975c64a8f5be8f05bdb246034345d71a7dff998f4ad5a855b4303907c3fdca", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
   },
   "images": {
     "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
