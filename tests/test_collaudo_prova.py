@@ -686,6 +686,15 @@ class Common(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "HTTP 503"):
             Patience(3, sleep=lambda _: None)(Mock(side_effect=TimeoutError("HTTP 503")))
 
+    def test_the_census_outlives_one_token(self):
+        from tools.collaudo import prove_access
+        proof, tokens = Mock(src=Mock(site={})), iter(["a", "b", "c"])
+        proof.connector_token.side_effect = lambda role: next(tokens)
+        proof.list_tools.return_value = [dict(name=n, inputSchema={"type": "object"},
+                                              annotations={"readOnlyHint": True}) for n in ("one", "two")]
+        proof.patience.side_effect = lambda work, token, name, given: (403, {"requiredCapability": token+name})
+        self.assertEqual(list(prove_access.Access.tool_map(proof)), ["bone", "ctwo"])
+
     def test_samples_follow_the_declaration(self):
         for pattern in (r"^/a/[0-9a-fA-F-]{36}/x$", r"^sha256:[0-9a-f]{64}$", r"^(?:one|two)-[A-Z]{2}\d+$"):
             self.assertRegex(samples.example(pattern), pattern)
