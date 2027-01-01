@@ -14,6 +14,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
@@ -163,9 +164,11 @@ public class DiscoveryDigest {
       ConfigurableEnvironment environment, org.springframework.context.ApplicationContext context,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy policy,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
+      @Value("${ouf.semantic.discovery-worker.v32-provider-id:}") String v32,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publication) throws ReflectiveOperationException, java.io.IOException {
     boolean mixed = "MIRROR_THEN_LIVE".equals(policy.name());
+    var packaged = providers;
     if (REGISTRY) {
       // Bind the packaged registry itself, including its validation and OAuth identity.
       var type = Class.forName(PACKAGE + "LiveCatalogRegistry$Settings");
@@ -222,6 +225,19 @@ public class DiscoveryDigest {
         throw new IllegalStateException();
       }
     }
+    // The service includes its meaning authority in the frame. Use its own constructor, so that
+    // whatever it adds is also here. A constructor that takes more fails instead of giving another frame.
+    if (publish && DiscoveryDigest.class.getResource("GatewayMeaningAuthority.class") != null) {
+      var inventory = Class.forName(PACKAGE + "LiveCatalogRegistry$Inventory");
+      return DiscoveryService.class.getConstructor(
+          org.springframework.jdbc.core.simple.JdbcClient.class, List.class,
+          it.comune.trieste.ouf.semantic.domain.SafeRdfParser.class, ObjectMapper.class,
+          org.springframework.transaction.support.TransactionTemplate.class, BuildProperties.class,
+          ProviderCapacityProfile.class, inventory, DiscoverySourcePolicy.class, DiscoveryRecoveryPolicy.class,
+          String.class, String.class, boolean.class, String.class, Optional.class)
+          .newInstance(null, packaged, null, json, null, build, capacity, context.getBean(inventory), policy, recovery,
+              frameId, v32, true, publication, authority(environment, json)).configurationDigest();
+    }
     // Deliberately NOT a Spring bean. SmartInitializingSingleton would write to the DB.
     // Keep compilation against the predecessor possible. Never fall back to its
     // publication-disabled constructor when the target requests D-180.
@@ -237,6 +253,25 @@ public class DiscoveryDigest {
     }
     return new DiscoveryService(null, providers, null, json, null, build, capacity, policy,
         recovery, frameId).configurationDigest();
+  }
+
+  /** The same conditions as the service. The client only names its configuration: no request, no secret read. */
+  private static Optional<?> authority(ConfigurableEnvironment environment, ObjectMapper json)
+      throws ReflectiveOperationException {
+    if (!"true".equalsIgnoreCase(environment.getProperty("ouf.semantic.csv-external-discovery-v2-enabled"))) return Optional.empty();
+    Optional<Object> gateway = Optional.empty();
+    if (List.of("ouf.semantic.row-model.enabled", "ouf.semantic.row-model.remote-enabled", "ouf.iam.enabled").stream()
+        .allMatch(name -> "true".equalsIgnoreCase(environment.getProperty(name)))) {
+      var remote = Class.forName("it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties");
+      var settings = org.springframework.boot.context.properties.bind.Binder.get(environment)
+          .bindOrCreate("ouf.semantic.row-model.remote", remote);
+      gateway = Optional.of(Class.forName(PACKAGE + "RowModelGatewayClient")
+          .getConstructor(remote, ObjectMapper.class, boolean.class)
+          .newInstance(settings, json, environment.getProperty("ouf.semantic.row-model.v2-enabled", Boolean.class, false)));
+    }
+    var owner = Class.forName(PACKAGE + "GatewayMeaningAuthority").getDeclaredConstructor(Optional.class);
+    owner.setAccessible(true);
+    return Optional.of(owner.newInstance(gateway));
   }
 
   public static void main(String[] args) throws Exception {
