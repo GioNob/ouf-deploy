@@ -337,6 +337,13 @@ class Lab(unittest.TestCase):
         ident = uuid.uuid4()
         args = [ident.hex, str(ident), ident.hex, c["dnsName"], c, cfg]
         custode.guard(*args)
+        params = dict(runner=False, ambiente="laboratorio", custode="laboratorio")
+        custode.guard(*args, variant="laboratorio", params=params)
+        with self.assertRaises(ValueError):
+            custode.guard(*args, variant="produzione-locale", params=params)
+        for change in (dict(runner=True), dict(ambiente="produzione"), dict(custode="mario_rossi")):
+            with self.assertRaises(ValueError):
+                custode.guard(*args, params=params | change)
         for index, value in enumerate([uuid.uuid4().hex, str(uuid.uuid4()), "other", "other",
                                        dict(c, domain="api.invalid"), dict(runner=dict(mode="github"))]):
             copy = args.copy()

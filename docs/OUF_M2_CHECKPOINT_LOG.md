@@ -2061,3 +2061,11 @@ Il [confronto dei percorsi](OUF_PROVA_MACCHINA_1456.md) distingue la consegna di
 senza runner dalle autorizzazioni del custode sintetico. Verificati offline modello, composizione
 con dati sintetici, certificato con due nomi e rifiuto della custodia automatica. Restano la prova
 su QEMU con custodia manuale e la verifica delle copie, escluse dall'installazione in modo locale.
+
+## 2 gennaio 2027 - Task 1459, custode sintetico su produzione locale
+
+Il [banco QEMU](OUF_PROVA_MACCHINA_1456.md) accetta la coppia sintetica di produzione solo con
+selezione esplicita e controlli di macchina, supporto e sito. Verificati offline anche il rifiuto
+delle incoerenze, la persona amministratrice, gli ingressi Caddy e il ciclo con motore simulato.
+Rettifica sulle copie del task 1456. Senza runner, salute installa il profilo con destinatario age.
+Restano da provare nel guest installazione, accesso THS, riavvii, stacco e collaudo.

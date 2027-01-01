@@ -170,6 +170,11 @@ def serve_time():
                 sock.sendto(reply, peer)
 
 
+def require_qemu():
+    require(Path("/sys/class/dmi/id/sys_vendor").read_text().strip() == "QEMU"
+            and run("systemd-detect-virt", "--vm") in ("kvm", "qemu"))
+
+
 def machine_session(identity, pin):
     cfg = read(MEDIA/"macchina.json")
     params = read(MEDIA/"ingressi/parametri.json")
@@ -192,7 +197,12 @@ def production_site(cfg, params, services):
     require(params["runner"] is False and runner["mode"] == "locale"
             and params["ambiente"] == runner["ambiente"] == "produzione"
             and params["custode"] == runner["custode"] == cfg["custodian"] == CUSTODIAN
+            and runner["windowHours"] == params["windowHours"]
+            and all(cfg[k] == params[k] for k in ("generation", "runnerAccount"))
+            and cfg["networks"][cfg["network"]] == params["subnet"]
             and cfg["iamKind"] == params["iamKind"] == "keycloak-ouf"
+            and services["iam"] == dict(admin=params["admin"], callback=params["callback"],
+                                        profile="", snapshot="", receipt="")
             and cfg["address"] == params["address"] == "10.0.2.15/24"
             and cfg["dnsName"] == params["dnsName"] == "banco.vm.test"
             and cfg["domain"] == "api.ouf.test" and cfg["iamHost"] == "iam.ouf.test"
@@ -273,9 +283,13 @@ def custody():
     return Path(chosen.read_text())
 
 
-def install(small, phase, prepare=False, identity="-", pin="-", variant="laboratorio"):
+def install(small, phase, prepare=False, identity="-", pin="-", variant="laboratorio", custody_mode="manuale"):
+    synthetic = custody_mode == "sintetico"
+    require(custody_mode == "manuale" or (synthetic and identity != "-" and not small and not prepare))
     require(variant == "laboratorio" or
             (variant == "produzione-locale" and identity != "-" and not small and not prepare))
+    if synthetic:
+        require_qemu()
     mount()
     if identity == "-" or variant == "produzione-locale":
         sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
@@ -338,13 +352,13 @@ def install(small, phase, prepare=False, identity="-", pin="-", variant="laborat
             if identity != "-":
                 log.write(b"\nIn attesa del servizio o della ricevuta\n")
             return 75
-    if rc == 75 and variant == "laboratorio" and identity != "-" and (root/"journal/servizi.json").exists():
+    if rc == 75 and synthetic and (root/"journal/servizi.json").exists():
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
         sys.path.insert(0, str(code/"tests/integration"))
         import custode_macchina
         with LOG.open("a") as out, redirect_stdout(out):
             try:
-                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"))
+                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"), variant=variant, pin=pin)
             except (TimeoutError, ConnectionError, sp.TimeoutExpired):
                 return 75
             except Exception as exc:
@@ -494,9 +508,51 @@ def release_register(code):
     return json.loads(run(sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"))
 
 
+def probe_user(root, site, cfg, installed):
+    from prova_iam import Lab
+
+    class User(Lab):
+        def read(self, role):
+            if role.startswith("user-"):
+                return (root/"servizi"/role).read_text()
+            return super().read(role)
+
+    user = User(root/"servizi", site, base=root, callback=cfg["iam"]["callback"], admin=cfg["iam"]["admin"])
+    require(("tls" in cfg) == ("caddy" in site.get("recovery", {})))
+    if "tls" in cfg:
+        # /etc/hosts è riservato ai servizi interni, anche dopo l'apertura.
+        # Solo le origini pubbliche passano dal bordo. Master, admin e mTLS restano privati.
+        from requests.adapters import HTTPAdapter
+        from urllib.parse import urlsplit
+
+        class Edge(HTTPAdapter):
+            def send(self, request, **kwargs):
+                request.headers["Host"] = urlsplit(request.url).hostname
+                kwargs["verify"] = str(ANCHOR)
+                return super().send(request, **kwargs)
+
+            def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+                return self.get_connection(request.url, proxies)
+
+            def get_connection(self, url, proxies=None):
+                target = urlsplit(url)
+                name = target.hostname
+                require(not proxies and name in (site["domain"], site["iamHost"]) and target.port is None)
+                return self.poolmanager.connection_from_host("10.0.2.15", 443, scheme="https",
+                    pool_kwargs=dict(server_hostname=name, assert_hostname=name))
+
+        for role, origin, name in (("public", user.public, site["domain"]), ("iam", user.issuer, site["iamHost"])):
+            peer = installed.ingress(role)
+            require((peer.address, peer.port, peer.host) == ("10.0.2.15", 443, name)
+                    and origin == "https://"+name+("/realms/"+site["realm"] if role == "iam" else ""))
+            user.http.mount(origin+"/", Edge())
+    return user
+
+
 def site_checks(root, targets=None):
     # Report the failing probe by its stable number, never its raw exception.
     point = 22
+    user = None
     try:
         site = read(root/"inbox/sito.json")
         import prova_generale as lab
@@ -506,10 +562,13 @@ def site_checks(root, targets=None):
                 lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module,
                            expected_image=(targets or {}).get(module, {}).get("image"))
             point = 29
-            lab.site_access.live(site, root)
+            from tools.collaudo.readers import Installed
+            installed = Installed(root)
+            cfg = read(MEDIA/"servizi.json")
+            user = probe_user(root, site, cfg, installed)
+            lab.site_access.live(site, root, edge=user if "tls" in cfg else None)
             from tools.cert_autorenew import runtime
             from tools.storage import generation
-            from prova_iam import Lab
             from tools.site_profile import authorization_step
             from scripts.a5.endpoints import request
             work = root/"servizi"
@@ -535,7 +594,6 @@ def site_checks(root, targets=None):
                 require(run("systemctl", "is-enabled", name) == "enabled")
                 require(run("systemctl", "is-active", name) == "active")
             control.observed(root, time.time())
-            cfg = read(MEDIA/"servizi.json")
             point = 32
             etcd = site["recovery"]["etcd"]
             status, body = request(cfg["addresses"]["etcd"], etcd["port"], "/health")
@@ -544,17 +602,10 @@ def site_checks(root, targets=None):
             from scripts.a5.endpoints import issuer_key
             from tools.site_profile import keycloak
             keycloak.verify(site, batch["instanceReceipt"])
-            issuer_key(site, cfg["addresses"]["iam"])
-            from tools.collaudo.readers import Installed
-            installed = Installed(root)
+            if "tls" not in cfg:
+                issuer_key(site, cfg["addresses"]["iam"])
             producer = installed.document("tokens-onboarding.json")
             installed.token(producer, "catalog", producer["files"]["catalog"])
-            class User(Lab):
-                def read(self, role):
-                    if role.startswith("user-"):
-                        return (work/role).read_text()
-                    return super().read(role)
-            user = User(work, site, base=root, callback=cfg["iam"]["callback"], admin=cfg["iam"]["admin"])
             login = user.login(user.public+"/oauth2/authorization/ouf-ths",
                                user.public+"/login/oauth2/code/ouf-ths")
             user.send(login)
@@ -592,6 +643,9 @@ def site_checks(root, targets=None):
                 return "attesa" if not all(active.values()) else "ammesse"
     except Exception:
         raise ProbeFailure(point) from None
+    finally:
+        if user is not None:
+            user.http.close()
 
 
 def release_code(root):
@@ -904,7 +958,8 @@ def diagnose(root):
     print(json.dumps(data))
 
 
-def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-", variant="laboratorio"):
+def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-", variant="laboratorio",
+         custody_mode="manuale"):
     small = mode == "minima"
     current = BOOT.read_text().strip()
     if action == "boot":
@@ -916,7 +971,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     if action in ("reboot", "poweroff"):
         run("systemctl", action)
     elif action in ("installa", "prepara"):
-        return install(small, phase, action == "prepara", identity, pin, variant)
+        return install(small, phase, action == "prepara", identity, pin, variant, custody_mode)
     elif action == "scrivi":
         writes(small, nonce)
     elif action in ("aggiorna", "ritorno", "copia"):

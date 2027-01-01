@@ -87,15 +87,19 @@ def empty_catalogue(raw):
                     for key in ("dataset", "Dataset", "Distribution")), "Catalogo iniziale assente o non vuoto")
 
 
-def live(site, folder, *, successor=None, initial=False):
+def live(site, folder, *, successor=None, initial=False, edge=None):
     urls = access.origins(site)
     ca = folder / "ca.pem"
     require(d213.sha(ca.read_bytes()) == (successor or site["files"]["ca.pem"]), "CA digest")
-    context = ssl.create_default_context(cafile=str(ca))
+    context = ssl.create_default_context(cafile=str(ca)) if edge is None else None
 
     def request(url, method="GET", statuses=(200,), body=None):
         parsed = urlsplit(url)
         stage = "ISSUER" if url.startswith(urls["issuer"]) else "PUBLIC"
+        if edge is not None:
+            response = edge.send(url, method, expected=statuses, json=body)
+            require(response.status_code in statuses, f"{method} {stage} HTTP {response.status_code}")
+            return response.content
         conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=10, context=context)
         try:
             headers = {"Content-Type":"application/json"} if body is not None else {}
@@ -112,6 +116,9 @@ def live(site, folder, *, successor=None, initial=False):
     discovery = json.loads(request(issuer+"/.well-known/openid-configuration"))
     require(discovery["issuer"] == issuer and discovery["token_endpoint"] == issuer+"/protocol/openid-connect/token",
             "Keycloak issuer")
+    if edge is not None:
+        require(discovery["jwks_uri"] == issuer+"/protocol/openid-connect/certs", "Keycloak JWKS")
+        json.loads(request(discovery["jwks_uri"]))
     actual = json.loads(request(public+"/.well-known/oauth-protected-resource"))
     require(actual == json.loads(access.oauth(issuer, public, site["access"]["humanScopes"])["gateway.publicMcpMetadataJson"]), "APISIX metadata")
     # The Gateway checks the message shape before the identity. An empty POST only proves the first check.

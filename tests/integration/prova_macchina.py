@@ -4,10 +4,10 @@ Usare --lavoro DIR (o OUF_VM) fuori Git, un banco per directory.
 modello [--variante laboratorio|produzione-locale] > parametri.json
 immagine [--motore hyperv]
 crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
-Per produzione-locale ripetere --variante su crea. Custodia solo manuale.
+Per produzione-locale ripetere --variante su crea. Custodia manuale salvo --custode-sintetico.
 installa [--stacca-durante deposito]    ripetere installa dopo il taglio o 75
 verifica, riavvia, verifica, riavvia, verifica, stacca, verifica
-oppure, con custode sintetico, verifica, aggiorna, verifica, riavvia,
+oppure, solo in laboratorio con custode sintetico, verifica, aggiorna, verifica, riavvia,
 verifica, ritorno, copia, verifica
 diagnosi, distruggi
 
@@ -151,7 +151,7 @@ def parser():
     media = create.add_mutually_exclusive_group(required=True)
     media.add_argument("--minima", action="store_true")
     media.add_argument("--consegna", type=Path)
-    create.add_argument("--custode-sintetico", action="store_true", help="Solo QEMU isolato con consegna laboratorio")
+    create.add_argument("--custode-sintetico", action="store_true", help="Solo QEMU isolato con dati del banco")
     create.add_argument("--switch", help="Hyper-V, switch interno dedicato")
     create.add_argument("--ram", type=int, help="MiB, multipli di 1024")
     create.add_argument("--disco", type=int, default=32, help="GiB virtuali")
@@ -230,7 +230,6 @@ class Bench:
         production = args.variante == "produzione-locale"
         if production or args.custode_sintetico:
             require(args.consegna and self.s["motor"] == "qemu")
-            require(not (production and args.custode_sintetico))
             pin = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
         if args.consegna:
             cfg = json.loads((args.consegna/"macchina.json").read_bytes())
@@ -429,7 +428,8 @@ class Bench:
                 self.save(result="errore")
             return code
         elif cmd in ("aggiorna", "ritorno", "copia"):
-            require(state == "verificata" and s.get("synthetic") and s["mode"] == "completa")
+            require(state == "verificata" and s.get("synthetic") and s["mode"] == "completa"
+                    and s.get("variant", "laboratorio") == "laboratorio")
             if cmd == "aggiorna":
                 require(not s["reboots"] and "nonce" not in s)
                 self.save(nonce=uuid.uuid4().hex)
@@ -517,7 +517,8 @@ def main(argv=None, engines=MOTORS):
                 bench.save(result="errore")
                 raise
             summary = report(bench.s)
-            if args.command == "installa" and code == 75 and bench.s.get("variant") == "produzione-locale":
+            if (args.command == "installa" and code == 75 and bench.s.get("variant") == "produzione-locale"
+                    and not bench.s["synthetic"]):
                 summary["motivo"] = "Consultare /var/lib/prova977/installazione.log nel guest. Custodia manuale."
             if code == 75 and summary["esito"] == ERRORS[38]:
                 summary.update(esito="attesa", motivo=ERRORS[38])
@@ -530,8 +531,6 @@ def main(argv=None, engines=MOTORS):
     except Exception as exc:
         summary = dict(comando=args.command, esito="errore") if bench is None else report(bench.s)
         summary["motivo"] = diagnostics.reason(exc)
-        if args.command == "crea" and args.variante == "produzione-locale" and args.custode_sintetico:
-            summary["motivo"] = "Custode sintetico riservato al laboratorio. In produzione-locale serve la custodia manuale."
         if bench is not None:
             installation_diagnosis(bench, summary)
             action_diagnosis(bench, summary)

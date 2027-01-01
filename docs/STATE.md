@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+2 gennaio 2027 - Task 1459, [custode sintetico opzionale su produzione-locale](OUF_PROVA_MACCHINA_1456.md).
+Prove offline del voto, della persona amministratrice e delle sonde su Caddy. Senza flag resta la custodia manuale.
+Prossima prova su QEMU con kit v2 che includa la modifica, due riavvii, stacco e collaudo.
+Il profilo delle copie senza runner è installato da salute se è configurato un destinatario.
+
 1 gennaio 2027 - Task 1456, [produzione senza runner sul banco QEMU](OUF_PROVA_MACCHINA_1456.md).
 La variante `produzione-locale` prepara una consegna sintetica con catena fornita e custodia manuale.
 Il custode automatico resta riservato al laboratorio. Prove offline, nessun avvio della macchina.

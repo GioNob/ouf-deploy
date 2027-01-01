@@ -76,13 +76,15 @@ class Engine:
     def ssh(self, action, phase="-", cut=None, timeout=120):
         s = self.s
         variant = s.get("variant", "laboratorio")
-        if variant == "produzione-locale":
-            require(isinstance(self, Qemu) and s["mode"] == "completa" and not s["synthetic"])
+        synthetic = s.get("synthetic", False)
+        require(type(synthetic) is bool)
+        if synthetic or variant == "produzione-locale":
+            require(isinstance(self, Qemu) and s["mode"] == "completa")
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
                               s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
                               "si" if s["reboots"] or s.get("event") == "aggiorna" else "no",
-                              s["id"] if s.get("synthetic") or variant == "produzione-locale" else "-",
-                              s.get("mediaPin", "-"), variant])
+                              s["id"] if synthetic or variant == "produzione-locale" else "-",
+                              s.get("mediaPin", "-"), variant, "sintetico" if synthetic else "manuale"])
         # The minimal guest holds only invented data, its messages explain a stop.
         errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica", "scrivi") else sp.DEVNULL
         with sp.Popen([*self.client(), command], stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors) as p:
