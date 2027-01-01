@@ -2075,6 +2075,14 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(logs["retries"], {"row-model notification waiting HTTP_503":1,
                                            "OntoPiA publication not ready ONTOPIA_PIN_CHANGED":1})
         self.assertNotIn("PRIVATE", json.dumps(logs))
+        raw = ('{"level":"WARN","msg":"CSV_PUBLISHED_LINK_LOST","cause":"READ_ADMISSION_WAIT"}\n'
+               'WARN CSV_PUBLISHED_LINK_LOST cause=ANSWER_SHAPE\nWARN CSV_PUBLISHED_LINK_LOST cause=Private.Value\n'
+               'WARN csv worker entry ended reason="authorization denied"')
+        logs = ci.safe_logs(raw, "mcp")
+        self.assertEqual(logs["warnings"], {"CSV_PUBLISHED_LINK_LOST READ_ADMISSION_WAIT":1,
+                                            "CSV_PUBLISHED_LINK_LOST ANSWER_SHAPE":1,
+                                            "csv worker entry ended authorization denied":1})
+        self.assertNotIn("Private", json.dumps(logs))
         storage = prefix + lab.access.java_truststore("/storage/truststore.p12")
         self.assertTrue(ci.safe_logs(storage, "udp")["labTruststore"]["path"])
         self.assertFalse(ci.safe_logs(storage, "ingestion")["labTruststore"]["path"])

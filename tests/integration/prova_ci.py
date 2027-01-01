@@ -85,6 +85,10 @@ CHECK = re.compile(r"STARTUP_CHECK name=([A-Z]{1,20}) state=(WAITING|READY|INVAL
 RETRIES = re.compile(r"(row-model catalog not ready|OntoPiA publication not ready|row-model notification (?:waiting|HELD))"
                      r"(?: event=\S{1,256})? cause=([A-Z][A-Z0-9_]{2,60})(?![A-Za-z0-9_.])")
 
+# MCP warnings. Fixed sentences and a code-shaped cause, so that a wait names what it waits for.
+WARNINGS = re.compile(r'"?(CSV_PUBLISHED_LINK_LOST|CSV_PROPOSAL_WAITING|csv worker entry ended)"? *,? *"?(?:cause|reason)"?[=:]'
+                      r'"?([A-Z][A-Z0-9_]{2,80}|authorization denied)(?![A-Za-z0-9_.])')
+
 
 def refusals(lines):
     found = Counter()
@@ -159,6 +163,7 @@ def safe_logs(lines, role=None):
                 causes=sorted(causes)[:20], beans=sorted(beans)[:20], startupFailure=failure,
                 functions=sorted(set(FUNCTION.findall(lines))), refusals=refusals(lines),
                 checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:],
+                warnings=dict(Counter(" ".join(row) for row in WARNINGS.findall(lines))),
                 retries=dict(Counter(" ".join(row) for row in RETRIES.findall(lines))))
 
 
