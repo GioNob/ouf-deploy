@@ -152,6 +152,20 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual({row[2] for row in p.audit.issues if row[-1]=="FUGA"},{"http","mcp","ths_righe"})
         self.assertNotIn(value,str(p.audit.issues))
 
+    def test_file_name_only_on_the_protected_pages(self):
+        for route, leaks in ((check.path.OPEN, set()), (check.path.DATA+"api/rows", set()),
+                             ("/opendata/prova", {"http"}), ("/opendata/catalogo.rdf", {"http"})):
+            with self.subTest(route):
+                p = self.pilot()
+                p.audit.stage = "ritiro"
+                def answer(kind, status=200):
+                    p.observe(p.base+route, SimpleNamespace(status_code=status,headers={},
+                              content=p.sample.markers[kind].encode()))
+                answer("file")
+                self.assertEqual({row[2] for row in p.audit.issues if row[-1]=="FUGA"}, leaks)
+                answer("colonna")
+                self.assertIn("colonna", {row[3] for row in p.audit.issues if row[-1]=="FUGA"})
+
     def test_mcp_summary_is_required_and_closed(self):
         p = self.pilot()
         p.tools = {"source.values.doubts.read"}
@@ -353,11 +367,14 @@ class IntegrationTests(unittest.TestCase):
         p.rpc = Mock(side_effect=[{"structuredContent":told},{"structuredContent":told}])
         p.after_withdrawal()
         self.assertFalse(p.audit.issues)
-        p.rpc = Mock(side_effect=[{"structuredContent":{"state":"VISIBLE","count":24}},{"structuredContent":told}])
-        p.after_withdrawal()
-        self.assertEqual(p.rpc.call_count, 2)
-        self.assertIs(p.rpc.call_args_list[0].kwargs["arguments"], p.selector)
         p.pause = Mock()
+        waiting = dict(next=dict(action="POLL",reasonCode="CSV_SERVICE_WAIT",userMessage="Ritiro in corso.",pollAfterSeconds=5))
+        # A count found after the practice declared the withdrawal is never excused.
+        p.rpc = Mock(side_effect=[{"structuredContent":waiting},{"structuredContent":told},
+                                  {"structuredContent":{"state":"VISIBLE","count":24}}])
+        p.after_withdrawal()
+        self.assertEqual(p.rpc.call_count, 3)
+        self.assertIs(p.rpc.call_args_list[2].kwargs["arguments"], p.selector)
         p.anonymous = Mock()
         p.anonymous.send.return_value = SimpleNamespace(status_code=200, text="catalog", content=b"catalog")
         p.public_check()
@@ -500,6 +517,9 @@ class IntegrationTests(unittest.TestCase):
         udp = check.table_query(finder,"udp")
         self.assertIn("('ouf_udp.csv_slot','canonical','{chiave}')", udp)
         self.assertNotIn("excel_table", udp)
+        self.assertIn("('ouf_udp.lot_row','record','{cella,chiave,colonna}')", udp)
+        # What the person excluded and the rows still held never reach UDP.
+        self.assertFalse({"esclusa","quarantena"} & set().union(*check.PRIVATE["udp"].values()))
         onboarding = check.table_query(finder,"onboarding")
         self.assertIn("('ouf_onboarding.csv_comparison_group','body','{chiave,file,foglio,intestazione}')", onboarding)
         # The key of a person is never expected in the tables of the agent.

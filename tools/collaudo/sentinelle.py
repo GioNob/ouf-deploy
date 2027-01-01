@@ -208,7 +208,8 @@ class Finder:
 
 # D-152, D-197, D-202, D-240. Solo i nomi fanno parte dello schema MCP.
 # L'originale privato e le due viste di lavoro del titolare servono a scegliere
-# il file e a classificarlo. La proiezione THS dei dati è invece già filtrata.
+# il file e a classificarlo. La proiezione THS dei dati è invece già filtrata:
+# il titolare vi riconosce il proprio file dal nome, ma trova solo valori aperti.
 NAMES = {"intestazione", "foglio", "file"}
 ALL = NAMES | {"colonna", "cella", "quarantena", "aperto", "chiave", "esclusa"}
 ALLOW = {
@@ -220,7 +221,8 @@ ALLOW = {
     "errore_mcp": set(),
     "intestazioni_http": set(),
     "lettori": set(),
-    "ths_righe": {"aperto"},
+    "ths_dati": {"file"},
+    "ths_righe": {"aperto", "file"},
     "anteprima": {"aperto"},
     "log": set(), "etichette": set(), "metriche": set(), "tabelle": set(),
     "deposito": set(), "http": set(), "percorso": set(),

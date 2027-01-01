@@ -78,6 +78,12 @@ PRIVATE = {
         ("ouf_udp.csv_input","canonical"): {"chiave"},
         ("ouf_udp.csv_slot","canonical"): {"chiave"},
         ("ouf_udp.csv_identity","canonical"): {"chiave"},
+        # The accepted rows, without the excluded column and without the held rows. A date that cannot be
+        # read stays here as written and never enters the object.
+        ("ouf_udp.lot_row","record"): {"chiave","colonna","cella"},
+        # The published object and its delivery keep the reserved property, under its own label.
+        ("ouf_udp.lot_object","body"): {"colonna"},
+        ("ouf_udp.lot_delivery","payload"): {"colonna"},
     },
 }
 
@@ -206,6 +212,8 @@ class Pilot(path.Pilot):
             where = "anteprima"
             if response.status_code == 200:
                 positive = ("aperto",)
+        elif route.startswith(path.DATA):
+            where = "ths_dati"  # The owner's protected page, never an anonymous one.
         else:
             where = "http"
             public = route in {"/opendata/"+self.sample.name+"/dati."+ext for ext in ("csv","ttl","jsonld")}
@@ -507,7 +515,8 @@ class Pilot(path.Pilot):
         self.check_withdrawn_object()
 
     def after_withdrawal(self):
-        for tool, args in ((path.SEARCH, self.selector), (path.READ, dict(analysisId=self.analysis, view="ROW_MODEL"))):
+        # The withdrawal reaches the modules in a few seconds. Once the practice declares it, the search finds nothing.
+        for tool, args in ((path.READ, dict(analysisId=self.analysis, view="ROW_MODEL")), (path.SEARCH, self.selector)):
             try:
                 # Every module must deliver the withdrawal before the practice declares it: the same term as the owner.
                 limit = time.monotonic()+15*60
