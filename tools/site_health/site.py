@@ -108,6 +108,18 @@ def gateway(root):
     return Result(0, "osservazioni APISIX ed etcd recenti")
 
 
+def catalogs():
+    """Observe the local timer without the Docker socket or an external request."""
+    from tools.ontopia_egress import live
+    if (live.ROOT/"alert").exists():
+        return Result(1, "porta sospesa", human="verificare recinto e rinnovo dei cataloghi")
+    if not live.CURRENT.is_file() or live.PENDING.exists():
+        return Result(0, "attivazione della porta in attesa", status=75)
+    if (live.ROOT/"dns-alert").exists():
+        return Result(0, "destinazioni in attesa, copia locale disponibile", status=75)
+    return Result(0, "porta configurata, nessun avviso locale")
+
+
 def schedule():
     for suffix in ("", "-controllo"):
         unit = "ouf-salvataggio"+suffix+".timer"
@@ -515,6 +527,8 @@ class Site:
         self.check("Permessi CSV", permissions, root)
         self.check("Gateway", gateway, root)
         self.check("OntoPiA", mirror, root, batch)
+        if "liveFiles" in batch["ontopia"]:
+            self.check("Cataloghi dal vivo", catalogs)
         files = batch["access"]["files"]
         names = [name for name in files if re.fullmatch(r"tokens-[a-z0-9-]+\.json", name)]
         if not names:

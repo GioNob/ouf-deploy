@@ -23,6 +23,7 @@ from tools.release_kit.store import Wait
 from tools.privileged_executor.gateway_policy import valid_profile
 from tools.site_profile import access, authorization, d213, first_features, first_site, ontopia, postgres, recovery, runner
 
+CATALOG_DEFAULTS = REPO/"config/site-profile/cataloghi.json"
 LOCK = REPO/"tests/integration/prova-generale.json"
 RAW = "raccolta.json"
 PARAM = "ingressi/parametri.json"
@@ -257,6 +258,13 @@ def catalog(site, params, images, national, networks):
     from tools.ontopia_egress import fence
     from ipaddress import IPv4Network
     a = site["access"]
+    if isinstance(params, dict) and "semantic" not in params and "catalogs" not in params:
+        defaults = read(CATALOG_DEFAULTS)
+        example = read(REPO/"ops/live-catalog.example.json")
+        common, = example["semantic"].values()
+        options = {entry["id"]:common | defaults["probes"][entry["id"]] for entry in national}
+        params = dict(scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
+                      semantic=options) | params
     required = {"bridge", "uplink", "resolver", "exclude_cidrs", "scope", "quota", "semantic"}
     external = a.get("iamKind") == "existing-iam"
     if external:
@@ -469,8 +477,9 @@ def build(folder, param=None, *, temporary=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("modello").add_argument("ambiente", nargs="?", default="laboratorio",
-                                                choices=("produzione","laboratorio"))
+    sub = commands.add_parser("modello")
+    sub.add_argument("ambiente", nargs="?", default="laboratorio", choices=("produzione","laboratorio"))
+    sub.add_argument("--cataloghi", action="store_true", help="includi la porta dei cataloghi dal vivo")
     commands.add_parser("parametri").add_argument("parametri",type=Path)
     sub = commands.add_parser("importa")
     sub.add_argument("parametri",type=Path)
@@ -496,7 +505,8 @@ def main(argv=None):
             print(*first_features.lines(parameters(args.parametri) if args.parametri else None), sep="\n")
         elif args.action == "modello":
             from scripts.a5.parametri import template
-            print(encode(template(normalized(model()),args.ambiente)).decode(), end="")
+            example = read(CATALOG_DEFAULTS)["example"] if args.cataloghi else None
+            print(encode(template(normalized(model()), args.ambiente, example)).decode(), end="")
         elif args.action == "parametri":
             parameters(args.parametri)
             print("Parametri verificati")

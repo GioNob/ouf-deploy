@@ -182,6 +182,52 @@ class Site(unittest.TestCase):
                 self.assertRaises(TimeoutError):
             host.settle(["a.timer"])
 
+    def test_live_pair_in_copy_only_after_owner_and_id_checks(self):
+        live, bridge = host.live, host.bridge
+        units = [host.BOOT,live.UNIT+".service",live.TIMER]
+        for folder in (live.REQUEST.parent,live.ROOT,bridge.STATE,bridge.QUOTA):
+            self.assertIn(folder.as_posix(), host.selected("demo",units))
+            self.assertNotIn(folder.as_posix(), host.selected("demo",[host.BOOT]))
+        cfg = {"gateway":{"installation":"demo"}}
+        site = dict(access=dict(installationId="demo"),liveCatalog=json.dumps(cfg,sort_keys=True))
+        pair = {bridge.GW:"a"*64,bridge.f.APP:"b"*64}
+        self.use(patch.object(live,"read",return_value=cfg))
+        inspect = self.use(patch.object(bridge,"inspect",return_value=True))
+        with patch.object(host,"command",side_effect=list(pair.values())):
+            self.assertEqual(host.catalog_pair(site),pair)
+        self.assertEqual([c.args[1] for c in inspect.call_args_list],list(pair))
+        with patch.object(host,"command",return_value=self.pin), patch.object(bridge,"inspect",side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                host.catalog_pair(site)
+        self.use(patch.object(host,"RESUME",self.tmp/"resume"))
+        self.use(patch.object(host,"resume"))
+        self.use(patch.object(host,"read_json",return_value=site))
+        self.use(patch.object(host,"settle"))
+        self.use(patch("tools.platform_restart.identity.maintenance_lock"))
+        self.use(patch.object(host.ripresa,"transition"))
+        self.use(patch.object(host,"catalog_pair",return_value=pair))
+        self.use(patch.object(host,"release_generation",return_value={}))
+        self.use(patch.object(host.identity,"read",return_value={}))
+        self.use(patch.object(host,"receipt_material",return_value=({},[])))
+        self.use(patch.object(host,"module_mounts"))
+        self.use(patch.object(host,"check_mirror"))
+        command = self.use(patch.object(host,"command",return_value=""))
+        seal = self.use(patch.object(host.cold,"seal",return_value=self.pin))
+        self.use(patch.object(host.os,"sync",create=True))
+        measured = dict(generation={},policySha256=host.identity.digest({}),receiptKeysSha256=host.identity.digest({}),
+                        waitSources={},catalogPair={})
+        info = dict(generation="demo",enabled=[host.BOOT,live.TIMER],catalogue=measured,paths=[])
+        with self.assertRaisesRegex(Held,"CONTAINER_DRIFT"):
+            host.capture_locked({},self.tmp,info,None)
+        self.assertFalse(any(c.args[:2]==("docker","stop") for c in command.call_args_list))
+        seal.assert_not_called()
+        measured["catalogPair"] = pair
+        self.assertEqual(host.capture_locked({},self.tmp,info,None),self.pin)
+        calls = [c.args for c in command.call_args_list]
+        stop = calls.index(("docker","stop",*pair.values()))
+        self.assertLess(calls.index(("systemctl","stop",live.TIMER)),stop)
+        self.assertLess(stop,calls.index(("docker","ps","-q")))
+
     def test_busy_writer_blocks_before_sealing(self):
         self.use(patch.object(host,"RESUME",self.tmp/"resume"))
         self.use(patch.object(host,"resume"))

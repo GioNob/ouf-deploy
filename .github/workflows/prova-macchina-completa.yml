@@ -16,6 +16,8 @@ on:
       - scripts/install-ouf-a2.py
       - scripts/ouf-*
       - tools/**
+      - ops/catalog-egress.example.json
+      - ops/live-catalog.example.json
       - config/site-profile/**
       - config/iam-profile/**
       - profiles/row-model/**
@@ -45,7 +47,8 @@ jobs:
       PROVA: tests/integration/prova_macchina.py
       KIT: scripts/a5/consegna.py
       PY: /usr/bin/python3
-      RAM: 16384
+      # Minimo con porta e senza Caddy 17408 MiB, più margine per il kernel.
+      RAM: 18432
       DISCO: 96
       PRONTO: 1200
     steps:
@@ -96,8 +99,11 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          "$PY" -I -B "$KIT" modello |
-            jq -e '.address="10.0.2.15/24" | .dnsName="banco.vm.test" | select(.runner==false and .ambiente=="laboratorio" and .custode=="laboratorio")' \
+          "$PY" -I -B "$KIT" modello --cataloghi |
+            jq -e '.address="10.0.2.15/24" | .dnsName="banco.vm.test" |
+              .liveCatalog.bridge="10.76.3.0/29" | .liveCatalog.uplink="ens3" |
+              .liveCatalog.resolver="192.0.2.2" | .liveCatalog.exclude_cidrs=["10.0.2.0/24"] |
+              select(.runner==false and .ambiente=="laboratorio" and .custode=="laboratorio")' \
             > "$RUNNER_TEMP/parametri.json"
       - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         timeout-minutes: 1
@@ -167,7 +173,9 @@ jobs:
           riprendi
       - name: Verifica iniziale
         timeout-minutes: 22
-        run: '"$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"'
+        run: |
+          set -euo pipefail
+          "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO" | jq -e '., (.destinazioniCataloghi == "attesa")'
       - name: Collaudo in lettura dopo l'avvio
         if: matrix.percorso == 'installazione'
         timeout-minutes: 32

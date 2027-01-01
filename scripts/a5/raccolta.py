@@ -236,7 +236,7 @@ def export_server(export, data, cfg, work, pin, *, saved=None, live=False):
     sources.mkdir()
     ci.run("git","-c","safe.directory="+str(kit.REPO),"-C",kit.REPO,"archive","-o",sources/"avvio.tar",data["commit"],"scripts/a5","scripts/bootstrap-runner.sh",
            "tools","config/site-profile","config/iam-profile","profiles/row-model","tests/integration/prova-generale.json",
-           "docs/INSTALLARE_OUF.md")
+           "docs/INSTALLARE_OUF.md", *(["ops/live-catalog.example.json"] if live else []))
     if live:
         shutil.copyfile(kit.REPO/"ops/catalog-egress.example.json", sources/"catalog-egress.json")
     for role, parts in kit.sources(live).items():

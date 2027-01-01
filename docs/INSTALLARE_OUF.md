@@ -22,7 +22,7 @@ I blocchi sono comandi di shell Linux, salvo indicazione diversa. Esegui una rig
 | Python 3.13, systemd, `ip`, utilità GNU, orologio sincronizzato, directory standard `/opt`, `/srv` e `/home` | Servono già per avviare la consegna. L'installatore verifica i pacchetti e la versione puntuale di Python. Porta anche Git, Java, client PostgreSQL, Docker e containerd. |
 | Nome completo della macchina, IPv4 stabile con prefisso e tre sottoreti private libere | Il nome di sistema deve coincidere con `dnsName`. Riserva almeno una /24 per ciascuna rete di moduli, deposito ed etcd. Evita sovrapposizioni fra loro e con reti e rotte esistenti. |
 | DNS per `nodo.ouf.example`, `api.ouf.example` e `iam.ouf.example` | Per l'installazione con Keycloak locale il DNS visto dal server deve restituire per ciascuno il solo IPv4 dichiarato. Il controllo interroga il DNS. Le voci locali di `hosts` da sole non bastano. |
-| Memoria e disco | Con i valori iniziali e Keycloak locale servono 15.744 MiB visibili al processo, 15.936 con Caddy. Sono inclusi 2.048 MiB di riserva e il minimo di 1.024 per PostgreSQL. Lascia margine per il carico. Il calcolo considera anche i limiti della macchina virtuale o del gruppo di processi. |
+| Memoria e disco | Con Keycloak locale e cataloghi dal vivo servono 17.408 MiB visibili al processo, 17.600 con Caddy. Con la sola copia locale servono rispettivamente 15.744 e 15.936 MiB. Sono inclusi 2.048 MiB di riserva e il minimo di 1.024 per PostgreSQL. Lascia margine per il carico. Il calcolo considera anche i limiti della macchina virtuale o del gruppo di processi. |
 | Postazione Linux con clone completo pulito, Git, Python 3.12 o successivo, JDK 21, `gh` autenticato e SSH | Il workflow raccoglie i materiali con accesso ai repository e ai lavori di compilazione. Importazione e controllo locale usano il kit estratto senza Docker né accesso ai produttori. Per registrare il runner serve un alias SSH verificato con sudo senza richieste interattive, come al passo 6. |
 | Custode delle copie con postazione indipendente, Python, age e SSH con sudo | La chiave privata resta separata dalla consegna. Il custode verifica che la copia si apra fuori macchina. Prevedi un disco cifrato. |
 
@@ -108,12 +108,16 @@ PARAMETRI="$LAVORO/parametri.json"
 KIT="$LAVORO/consegna"
 python3 -I -B scripts/a5/consegna.py funzioni
 if [ ! -e "$PARAMETRI" ]; then
-  python3 -I -B scripts/a5/consegna.py modello produzione > "$PARAMETRI.part" 2> "$LAVORO/origini.txt" &&
+  python3 -I -B scripts/a5/consegna.py modello produzione --cataloghi > "$PARAMETRI.part" 2> "$LAVORO/origini.txt" &&
     mv -n "$PARAMETRI.part" "$PARAMETRI"
 fi
 ```
 
 `funzioni` stampa le scelte `ON` e `OFF`. Leggi `origini.txt` per la provenienza di ogni campo, compresi quelli annidati. Il modello di produzione ha i campi specifici del sito da completare e gli ID da sostituire. Per una prova isolata usa `modello laboratorio`. Se il file esiste, riprendi quello in corso.
+
+Con `--cataloghi` la porta è attiva dalla prima installazione. Sostituisci i quattro esempi in `liveCatalog` con i dati del sito. Usa un ponte IPv4 privato libero `/29` separato dalle altre reti, il nome Linux dell’interfaccia di uscita in `uplink`, l’IP del DNS in `resolver` e la lista delle reti IPv4 escluse in `exclude_cidrs` (anche `[]`). Con IAM esterno aggiungi `issuerAddress`, l’IPv4 privata dell’emittente. Per la sola copia locale ometti `--cataloghi` e il blocco `liveCatalog`.
+
+Il kit determina ambito, quota, sonde e limiti. Dopo la copia locale viene il catalogo nazionale, prima di proporre termini locali. Il catalogo europeo non è compreso: il suo servizio rifiuta l’ordinamento usato oggi dalla ricerca di Semantic. Si può ancora fornire la configurazione completa con `scope`, `quota`, `semantic` ed eventuali `catalogs` e `settings`. Il collaudo controlla la porta privata e indica le destinazioni in attesa. Il DNS esterno indisponibile lascia utilizzabile la copia locale. La coppia aggiunge 1.664 MiB al piano di memoria.
 
 | Campi | Da chi prenderli |
 |---|---|

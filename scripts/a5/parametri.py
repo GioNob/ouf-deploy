@@ -72,7 +72,15 @@ ORIGIN = {
 }
 
 
-def template(defaults, env):
+PORT = {
+    "bridge": "rete IPv4 privata libera /29, separata dalle reti del sito",
+    "uplink": "nome dell’interfaccia Linux di uscita, da 1 a 15 caratteri",
+    "resolver": "indirizzo IP del risolutore DNS",
+    "exclude_cidrs": "elenco di reti IPv4 in formato CIDR da escludere, anche []",
+}
+
+
+def template(defaults, env, cataloghi=None):
     for field in sorted(ORIGIN):
         print(field, "—", ORIGIN[field], file=sys.stderr)
     if env == "produzione":
@@ -82,7 +90,93 @@ def template(defaults, env):
         defaults.update(ambiente=env, runner=True,
                         deploy=dict(repository="", branch="", repositoryId=0, environmentId=0, reviewerIds=[]))
         defaults["tls"]["profilo"] = "acme"
+    if cataloghi is not None:
+        for field, help_text in PORT.items():
+            print("liveCatalog."+field, "—", help_text, file=sys.stderr)
+        defaults["liveCatalog"] = cataloghi
     return defaults
+
+
+def catalog_errors(port, external, nets, fail):
+    from tools.ontopia_egress import fence, private_bridge, projection
+    if not isinstance(port, dict):
+        fail("liveCatalog", "fornire i parametri della porta o omettere il campo")
+        return
+    allowed = {*PORT, "scope", "quota", "semantic", "catalogs", "settings"}
+    if external:
+        allowed.add("issuerAddress")
+    if port.keys() - allowed:
+        fail("liveCatalog", "rimuovere i campi estranei alla configurazione della porta")
+    for key in PORT:
+        value = port.get(key)
+        try:
+            if key == "bridge":
+                private_bridge.peers(port)
+                bridge = ipaddress.IPv4Network(value)
+                if str(bridge) != value:
+                    raise ValueError
+                for other, network in nets.items():
+                    if bridge.overlaps(network) and (other != "address" or "semantic" not in port):
+                        fail("liveCatalog.bridge", "separare il ponte dalla rete "+other)
+            elif key == "uplink":
+                if not machine.matches(r"[a-zA-Z0-9_.-]{1,15}", value) or value in (fence.BRIDGE, "lo", ".", ".."):
+                    raise ValueError
+            elif key == "resolver":
+                if not isinstance(value, str) or ipaddress.ip_address(value).is_unspecified:
+                    raise ValueError
+            elif not isinstance(value, list) or any(str(ipaddress.IPv4Network(c)) != c for c in value):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            fail("liveCatalog."+key, PORT[key])
+    if external:
+        try:
+            issuer = ipaddress.IPv4Address(port.get("issuerAddress"))
+            if str(issuer) != port["issuerAddress"]:
+                raise ValueError
+            if not issuer.is_private or issuer.is_loopback or issuer.is_link_local or issuer.is_reserved or issuer.is_unspecified:
+                raise ValueError
+        except (ValueError, TypeError):
+            fail("liveCatalog.issuerAddress", "indicare l’IPv4 privata dell’emittente IAM esterno")
+    custom = "catalogs" in port or "semantic" in port
+    if (custom or "scope" in port) and not machine.matches(r"[A-Za-z0-9._:-]{1,128}", port.get("scope")):
+        fail("liveCatalog.scope", "indicare un ambito IAM dedicato a Semantic, massimo 128 caratteri")
+    if custom or "quota" in port:
+        quota = port.get("quota")
+        limits = {"count":1000, "timeWindowSeconds":3600}
+        if (not isinstance(quota, dict) or quota.keys() != limits.keys()
+                or any(type(quota[k]) is not int or not 1 <= quota[k] <= cap for k,cap in limits.items())):
+            fail("liveCatalog.quota", "indicare gli interi count (1–1000) e timeWindowSeconds (1–3600)")
+    if port.get("settings") is not None:
+        from tools.cert_autorenew import settings
+        from tools.ontopia_egress import certificates
+        try:
+            settings.resolve({name:dict(adapter="internal") for name in (certificates.CLIENT, certificates.SERVER)},
+                             port["settings"])
+        except (ValueError, KeyError, TypeError):
+            fail("liveCatalog.settings", "verificare versione, autore, data e limiti dei certificati della porta")
+    if custom:
+        options = port.get("semantic")
+        if not isinstance(options, dict) or not options:
+            fail("liveCatalog.semantic", "indicare sonde e limiti per ciascun identificativo di catalogo")
+        if "catalogs" in port:
+            try:
+                entries = port["catalogs"]
+                if not isinstance(entries, list) or not 1 <= len(entries) <= 16:
+                    raise ValueError
+                for entry in entries:
+                    fence.validate_entry(entry)
+                if len({e["order"] for e in entries}) != len(entries) or len({e["id"] for e in entries}) != len(entries):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError, AttributeError):
+                fail("liveCatalog.catalogs", "fornire da 1 a 16 cataloghi completi con identificativi e ordini distinti")
+                return
+            try:
+                if options.keys() != {e["id"] for e in entries}:
+                    raise ValueError
+                for entry in entries:
+                    projection.provider(entry, options[entry["id"]], "")
+            except (TypeError, KeyError, ValueError, AttributeError):
+                fail("liveCatalog.semantic", "verificare identificativi, sonde, spazi dei nomi e limiti dei cataloghi")
 
 
 def errors(p, defaults):
@@ -109,8 +203,6 @@ def errors(p, defaults):
                 fail(prefix+key)
     if "liveCatalog" in p:
         defaults = dict(defaults, liveCatalog={})
-        if not isinstance(p["liveCatalog"], dict) or not p["liveCatalog"]:
-            fail("liveCatalog", "fornire i parametri della porta o omettere il campo")
     structure(p, defaults)
     for key in ("tls", "ontopia", "deploy"):
         structure(p[key] if isinstance(p.get(key),dict) else {}, defaults[key], key+".")
@@ -206,6 +298,8 @@ def errors(p, defaults):
             nets[key] = net
         except ValueError:
             fail(key)
+    if "liveCatalog" in p:
+        catalog_errors(p["liveCatalog"], p.get("iamKind") == "existing-iam", nets, fail)
     a = p["deploy"] if isinstance(p.get("deploy"),dict) else {}
     if not contract.valid_repository(a.get("repository")):
         fail("deploy.repository")

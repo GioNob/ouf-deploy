@@ -400,6 +400,11 @@ def backup(root):
         folder = cli.ROOT/result["folder"]
         with cli.cold.opened(folder, result["pin"], key) as (data, _):
             cli.host.inventory(data)
+            if "catalogPair" in data["catalogue"]:
+                from tools.ontopia_egress import live
+                site = identity.read(root/"inbox/sito.json")
+                require(live.TIMER in data["enabled"] and
+                        data["catalogue"]["catalogPair"] == cli.host.catalog_pair(site))
             verify_backup(data["catalogue"]["images"], identity.read(A2/"profile.json"),
                           identity.read(WITNESS)["targets"])
 

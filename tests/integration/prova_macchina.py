@@ -42,7 +42,7 @@ ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           29: "HTTPS e API MCP", 30: "letture e separazione S3", 31: "M8 TLS", 32: "etcd",
           33: "pagina e accesso HUMAN", 34: "policy ACTIVE e scope IAM",
           35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway",
-          38: "Attesa sincronizzazione orologio"}
+          38: "Attesa sincronizzazione orologio", 39: "porta dei cataloghi dal vivo"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
@@ -170,8 +170,11 @@ def report(s):
                 motore=enum("motor", MOTORS), prova=enum("mode", ("minima", "completa")),
                 stato=enum("state", STATES), comando=enum("command", COMMANDS),
                 esito=enum("result", ("ok", "errore", "attesa", "in-corso", "ssh", *ERRORS.values())),
+                tentativi={k:v for k,v in s.get("tries", {}).items()
+                           if k in ("ssh", *ERRORS.values()) and type(v) is int},
                 riavvii=enum("reboots", (0, 1, 2)), faseInterrotta=enum("cutPhase", PHASES),
                 staccoVerificato=s.get("recovered") is True,
+                destinazioniCataloghi=enum("destinations", ("attesa", "ammesse")),
                 aggiornamenti=enum("updates", ("taglio", "riavvio", "ritorno", "copia")),
                 secondiDalBoot={k: v for k, v in s.get("seconds", {}).items()
                                 if k in ("installazione", "riavvio1", "riavvio2", "stacco")
@@ -200,8 +203,6 @@ class Bench:
         tmp.replace(self.path)
 
     def create(self, args):
-        args.ram = args.ram or (3072 if args.minima else 16384)
-        require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
         require(16 <= args.disco <= 16384 and 1024 <= args.porta <= 65535)
         dns, root = "banco.vm.test", "-"
         if args.custode_sintetico:
@@ -211,10 +212,14 @@ class Bench:
         if args.consegna:
             cfg = json.loads((args.consegna/"macchina.json").read_bytes())
             dns, root = cfg["dnsName"], cfg["paths"]["root"]
+            self.s["catalogs"] = cfg.get("meaningVerification", False)
             require(re.fullmatch("[a-z0-9][a-z0-9.-]{1,62}[a-z0-9]", dns))
             require(re.fullmatch("/[A-Za-z0-9_./-]+", root) and ".." not in root.split("/"))
             if self.s["motor"] == "qemu":
                 require(cfg["address"] == "10.0.2.15/24")
+        default_ram = 18432 if self.s.get("catalogs") else 16384
+        args.ram = args.ram or (3072 if args.minima else default_ram)
+        require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
         self.save(state="creazione", dns=dns, root=root, port=args.porta, ram=args.ram,
                   mode="minima" if args.minima else "completa")
         self.vm.create(args)
@@ -274,12 +279,15 @@ class Bench:
     def verify(self, timeout):
         s = self.s
         require(timeout > 0)
+        s.pop("destinations", None)
+        s["tries"] = {}
         deadline = time.monotonic() + timeout
         while True:
             phase = "aggiornata" if s.get("event") == "aggiorna" or s.get("updates") else "-"
             code, value = self.vm.ssh("verifica", phase=phase, timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
             if code == 0:
-                digest, uptime = value.split()
+                digest, uptime, *states = value.split()
+                require(states in (["attesa"], ["ammesse"]) if s.get("catalogs") else not states)
                 require(re.fullmatch("[a-f0-9]{64}", digest))
                 updating = s.get("event") == "aggiorna" and not s.get("updates")
                 copied = s.get("event") == "copia" and s.get("updates") == "ritorno"
@@ -296,9 +304,13 @@ class Bench:
                     s["updates"] = "riavvio"
                 label = "stacco" if recovered else ("riavvio"+str(s["reboots"]) if s["reboots"] else "installazione")
                 s["seconds"].setdefault(label, seconds)
-                self.save(state="verificata", digest=digest, recovered=recovered or bool(s.get("recovered")))
+                self.save(state="verificata", digest=digest, destinations=states[0] if states else "-",
+                          recovered=recovered or bool(s.get("recovered")))
                 return 0
-            self.save(result=ERRORS.get(code, "ssh"))
+            # The last try is often cut by the deadline: keep what the others found.
+            reason = ERRORS.get(code, "ssh")
+            s["tries"][reason] = s["tries"].get(reason, 0)+1
+            self.save(result=reason)
             if time.monotonic() >= deadline or code not in (*ERRORS, 255):
                 return 75 if code == 38 else 2
             time.sleep(3)

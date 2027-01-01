@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -188,6 +189,27 @@ def verify(config, *, probe=True):
     if probe:
         gateway.probe(config)
     return dict(verified=True, destinations=active)
+
+
+def verify_site(site):
+    """Use the installed CLI and its timer lock. DNS admission is independent of local verification."""
+    from tools.site_profile import catalogues
+    config = catalogues.configuration(site)
+    name = config["gateway"]["installation"]
+    f.require(re.fullmatch("[a-z][a-z0-9-]{0,40}", name) and name == site["access"]["installationId"]
+              and read(REQUEST) == config, "site configuration drift")
+    bundle = Path("/opt")/(name+"-media")/"sorgenti/gateway"
+    result = subprocess.run([sys.executable, "-B", "-m", "tools.ontopia_egress.live", "verify"],
+                            cwd=Path(__file__).resolve().parents[2],
+                            env=dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin", PYTHONPATH=str(bundle)),
+                            capture_output=True, timeout=100, check=True)
+    data = json.loads(result.stdout)
+    destinations = data.get("destinations")
+    expected = {entry["id"] for entry in config["fence"]["catalogs"]}
+    f.require(data.get("verified") is True and expected and isinstance(destinations, dict)
+              and destinations.keys() == expected and all(type(v) is bool for v in destinations.values())
+              and not (ROOT/"alert").exists(), "catalog verification failed")
+    return destinations
 
 
 def deploy(config, runtime):
