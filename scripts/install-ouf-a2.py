@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 from uuid import uuid4
@@ -660,6 +662,17 @@ def installation_lock(*, nonblocking=False):
         os.close(fd)
 
 
+def recovery_source(git, commit, work):
+    """Whole packages from the reviewed commit. The boot archive alone knows which files it takes."""
+    packages = ("site_profile", "module_release", "platform_restart", "cert_autorenew",
+                "analysis_mandate_deploy", "row_model_profiles")
+    raw = git("archive", "--format=tar", commit, "--", "scripts/platform-restart.py",
+              "ops/vps/systemd/ouf-platform-start.service", "config/site-profile/profile.schema.json",
+              *(f"tools/{package}" for package in packages))
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tree:
+        tree.extractall(work, filter="data")
+
+
 def finish_recovery(profile):
     """Last D-213 step. Stage the reviewed source only, never import from the batch."""
     safe(profile)
@@ -677,18 +690,7 @@ def finish_recovery(profile):
           and git("cat-file", "blob", commit + ":scripts/install-ouf-a2.py") == Path(__file__).read_bytes(),
           "BOOTSTRAP_DRIFT")
     with tempfile.TemporaryDirectory() as work:
-        paths = ["scripts/platform-restart.py", "ops/vps/systemd/ouf-platform-start.service",
-                 "config/site-profile/profile.schema.json", "tools/row_model_profiles/__init__.py"]
-        for package, modules in {
-            "site_profile": "__init__ schema recovery window renewal_state mcp_maintenance",
-            "module_release": "__init__ contract frame public_output fingerprints supervised_gate history messages",
-            "platform_restart": "__init__ profile controller docker identity recovery install mirror",
-        }.items():
-            paths.extend(f"tools/{package}/{module}.py" for module in modules.split())
-        for name in paths:
-            target = Path(work) / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(git("cat-file", "blob", commit + ":" + name))
+        recovery_source(git, commit, work)
         sys.path.insert(0, work)
         try:
             from tools.site_profile import recovery

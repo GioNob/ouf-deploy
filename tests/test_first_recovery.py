@@ -749,6 +749,27 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
                         "from stores import listed",
                         str(archive)], check=True)
 
+    def test_last_step_stages_every_file_of_the_boot_archive(self):
+        """The real installer's copy of the reviewed commit, not this checkout, builds the archive."""
+        import sys
+        code = r"""
+import runpy, subprocess, sys
+from pathlib import Path
+root, work = sys.argv[1:]
+installer = runpy.run_path(root+"/scripts/install-ouf-a2.py")
+def git(*args):
+    return subprocess.check_output(["git","--no-replace-objects","-c","safe.directory=*","-C",root,*args])
+installer["recovery_source"](git, "HEAD", work)
+sys.path.insert(0, work)
+from tools.site_profile import recovery, minima
+from tools.platform_restart import install
+assert Path(recovery.__file__).is_relative_to(work)
+assert install.archive(recovery=True)
+assert install.TEMPLATE.read_bytes()
+"""
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run([sys.executable,"-I","-B","-c",code,str(Path(site.__file__).resolve().parents[2]),work],check=True)
+
     def test_only_successful_start_receipt_goes_to_enable(self):
         meta = dict(systemctl="/bin/systemctl")
         start = dict(status="SUCCEEDED", receipt="apply-"+"a"*32+".json")
