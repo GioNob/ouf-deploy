@@ -137,6 +137,16 @@ class Handler(BaseHTTPRequestHandler):
         claims = self.claims(self.server.flaws)
         return claims and dict(claims, roles=set(claims["roles"]))
 
+    def repeated(self, claims):
+        """Like MCP: the third identical question of a person in a minute waits for the next one."""
+        asked = self.server.asked
+        asked[claims.get("sub")] = asked.get(claims.get("sub"), 0)+1
+        if asked[claims.get("sub")] < 3:
+            return False
+        asked[claims.get("sub")] = 0
+        self.server.stalls += 1
+        return True
+
     def tools(self, body, flaws):
         claims = self.roles()
         if not claims:
@@ -152,6 +162,10 @@ class Handler(BaseHTTPRequestHandler):
             result = dict(isError=True, content=[dict(type="text", text=json.dumps(dict(
                 authorizationPhase="MCP_PRE_ADMISSION", reasonCode="NO_APPLICABLE_GRANT",
                 requiredCapability="count")))])
+        elif self.repeated(claims):
+            result = dict(isError=True, structuredContent=dict(
+                code="TOOL_SELECTION_STALL", dimension="EQUIVALENT_ATTEMPTS", retryable=True, retryAfterSeconds=1,
+                next=dict(action="POLL", tool="ouf.wait", reasonCode="TOOL_SELECTION_STALL", pollAfterSeconds=1)))
         else:
             result = dict(structuredContent=dict(count=1))
         self.reply(200, dict(jsonrpc="2.0", id=body["id"], result=result))
@@ -212,7 +226,8 @@ class Directory(people.People):
         row, = [u for u in self.users["rows"] if u["username"] == user]
         if row["credentials"][0]["value"] != self.password(user):
             raise ValueError
-        token = issue(self.claims(actor="HUMAN", scope=" ".join(scopes), tenant=row["attributes"]["tenant_id"][0], roles=row["roles"]))
+        token = issue(self.claims(actor="HUMAN", scope=" ".join(scopes), tenant=row["attributes"]["tenant_id"][0], roles=row["roles"],
+                                  sub=user))
         return dict(access_token=token, refresh_token=user, expires_in=self.life)
 
     def renew(self, client, document):
@@ -291,6 +306,7 @@ class Pair(unittest.TestCase):
     def serve(self, private=False, context=None, **state):
         server = Quiet(("127.0.0.1", 0), Handler)
         server.flaws, server.private = set(), private
+        server.asked, server.stalls = {}, 0
         server.grants = dict(search={"one", "two"}, approve={"one"}, upload={"one"}, count={"two"})
         for key, value in state.items():
             setattr(server, key, value)
@@ -685,6 +701,19 @@ class Common(unittest.TestCase):
                 Patience(240, sleep=self.fail)(Mock(side_effect=refused(after)))
         with self.assertRaisesRegex(TimeoutError, "HTTP 503"):
             Patience(3, sleep=lambda _: None)(Mock(side_effect=TimeoutError("HTTP 503")))
+
+    def test_a_repeated_question_waits_the_seconds_named_by_mcp(self):
+        from tools.collaudo import prove_access
+        stall = dict(code="TOOL_SELECTION_STALL", dimension="EQUIVALENT_ATTEMPTS", retryable=True, retryAfterSeconds=34,
+                     next=dict(action="POLL", tool="ouf.wait", reasonCode="TOOL_SELECTION_STALL", pollAfterSeconds=34))
+        slept, answers = [], iter([stall, dict(items=[])])
+        ask = lambda: prove_access.refusal(dict(structuredContent=next(answers)))
+        self.assertEqual(Patience(240, sleep=slept.append)(ask), (200, {}))
+        self.assertEqual(slept, [34])
+        # Work that goes on elsewhere names no seconds: it belongs to a new run.
+        waiting = dict(structuredContent=dict(next=dict(action="BLOCKED", reasonCode="WAIT_BACKGROUND")))
+        with self.assertRaises(ResumeLater):
+            Patience(240, sleep=self.fail)(prove_access.refusal, waiting)
 
     def test_the_census_outlives_one_token(self):
         from tools.collaudo import prove_access

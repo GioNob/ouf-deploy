@@ -51,6 +51,15 @@ class Access(Pair):
                          {"capacità upload": 6, "emittente diverso con firma valida": 1})
         self.untouched()
 
+    def test_the_matrix_never_repeats_a_question_and_the_tokens_wait(self):
+        access = prove_access.Access(self.src, self.report, quick())
+        with access.open():
+            access.matrix()
+            self.assertEqual(self.server.stalls, 0)
+            access.tokens()
+        self.assertGreater(self.server.stalls, 0)
+        self.assertEqual(self.rows(self.report), [])
+
     def test_every_accepting_server_is_noticed(self):
         for flaw, words in dict(everyone="ruolo", tenant="altro ente", service="account di servizio",
                                 missing="token mancante su Gateway", signature="firma alterata su MCP",

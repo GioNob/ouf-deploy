@@ -61,7 +61,10 @@ def refusal(result):
         if row.get("retryable") is True or isinstance(step, dict) and (
                 step.get("action") == "POLL" or
                 step.get("action") == "BLOCKED" and step.get("reasonCode") == "WAIT_BACKGROUND"):
-            raise ResumeLater
+            # A question repeated within the minute is refused with the seconds to wait, not with a 429.
+            later = ResumeLater(*([row["code"]] if isinstance(row.get("code"), str) else []))
+            later.retry_after = row.get("retryAfterSeconds")
+            raise later
     if any("authorizationPhase" in row or row.get("code") == "INVALID_TOOL_ARGUMENTS" for row in rows):
         return None, {}
     return 200, {}
@@ -313,14 +316,16 @@ class Access:
         return probe.ask(self.people.token(self.users[user], probe.client, probe.scopes))
 
     def choose(self, cap, holder):
+        """The probe with the two answers already seen: MCP stops a person who repeats the same question."""
         kept = None
         for source in (self.http, self.tool):
             for probe in source(cap):
-                nobody, own = outsider(self.status(probe, NOBODY)), entitled(self.status(probe, holder))
+                found = probe, self.status(probe, NOBODY), self.status(probe, holder)
+                nobody, own = outsider(found[1]), entitled(found[2])
                 if nobody == ADMITTED or (nobody, own) == (REFUSED, ADMITTED):
-                    return probe
+                    return found
                 if own == REFUSED:
-                    kept = probe
+                    kept = found
         return kept
 
     def matrix(self):
@@ -333,8 +338,8 @@ class Access:
                 if not holders:
                     report.add(1, point, UNKNOWN, "nessun ruolo dichiarato la possiede, manca la prova positiva", cases)
                     continue
-                probe = self.choose(cap, holders[0])
-                if not probe:
+                found = self.choose(cap, holders[0])
+                if not found:
                     if self.capabilities[cap]["operation"] not in READING:
                         report.limit(1, point, "nessuna lettura pubblica la raggiunge, la prova positiva "
                                      "creerebbe dati", cases)
@@ -342,12 +347,13 @@ class Access:
                         report.add(1, point, UNKNOWN,
                                    "nessuna rotta o strumento di lettura isola questa autorizzazione", cases)
                     continue
-                nobody, answer = outsider(self.status(probe, NOBODY)), self.status(probe, holders[0])
-                positive = entitled(answer)
+                probe, denied, answer = found
+                nobody, positive = outsider(denied), entitled(answer)
                 for ref in self.refs:
                     label = f"{point} ruolo {self.names[ref]}"
                     if ref in holders:
-                        twin(report, 1, label, nobody, entitled(self.status(probe, ref)))
+                        twin(report, 1, label, nobody,
+                             positive if ref == holders[0] else entitled(self.status(probe, ref)))
                     else:
                         twin(report, 1, label, outsider(self.status(probe, ref)), positive)
                 twin(report, 1, point+" altro ente", outsider(self.status(probe, FOREIGN)), positive)
