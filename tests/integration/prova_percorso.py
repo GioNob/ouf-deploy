@@ -2182,7 +2182,7 @@ def discovery_sample(root, scenarios):
     sample.header = [KEY,sample.citation,*HEADER[2:],*scenarios["headings"]]
     sample.sensitive_columns = [-2]
     for i, row in enumerate(sample.rows):
-        row.extend(["serie"+str(314000+i),"luna"+str(i),"p"+str(i)+scenarios["emailSuffix"],"cifra"+str(i)])
+        row.extend(["serie"+str(314000+i),"luna"+str(i),"p"+str(i)+scenarios["emailSuffix"],"cifrariservata"+str(i)])
     sample.freeze()
     return sample
 

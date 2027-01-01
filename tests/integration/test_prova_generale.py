@@ -178,6 +178,8 @@ class ExternalDiscovery(unittest.TestCase):
             root = Path(work)
             (root/"owner").write_text(json.dumps("lab"))
             sample = csv.discovery_sample(root,scenarios)
+        import prova_sentinelle
+        prova_sentinelle.observe_versions(Mock(sample=sample))  # The journey watches these same cells.
         header = sample.header
         self.assertEqual(len(header),len(sample.rows[0]))
         rows = [dict(title=h,options=[]) for h in header]
