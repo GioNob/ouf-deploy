@@ -13,6 +13,17 @@ from unittest.mock import patch
 from tools.cert_autorenew import ack, adapters, flow, manager, runtime
 
 
+def install_mcp(inv, cid, pid):
+    import prova_tls as lab
+    app = inv["docker"]["mcp"]
+    request = lab.plan_module(inv)
+    doc = dict(Id=cid, Name="/"+app["name"], Image=app["imageId"], Config=request,
+               State=dict(StartedAt="first", Pid=pid), RestartCount=0, Path="/bin/sh", Args=[],
+               NetworkSettings=dict(Networks={}), HostConfig=request["HostConfig"], Mounts=[])
+    lab.archive_module(cid, doc)
+    return request["Labels"]["ouf.install.plan"]
+
+
 class Initial(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -22,8 +33,9 @@ class Initial(unittest.TestCase):
                           inventory=dict(root=str(self.home), docker={r:{} for r in self.roles}))
 
     def test_lab_gateway_and_installed_mcp(self):
-        # JSON is a YAML subset. Only substitute the unavailable YAML codec
-        # and Linux procfs clock and executable link on the Windows runner.
+        # The unprivileged suite simulates root custody, procfs and the YAML codec.
+        import prova_tls as lab
+        from tools.platform_restart import identity
         import os
         import sys
         from types import SimpleNamespace
@@ -40,7 +52,10 @@ class Initial(unittest.TestCase):
         pin = hashlib.sha256(ca).hexdigest()
         inv = self.table["inventory"]
         inv.update(network=gen, networkId="b"*64, caSha256=pin, realm="lab")
-        stamp = "d"*64
+        inv["socket"] = lab.SOCKET
+        self.enterContext(patch.object(identity, "EXECUTOR", root/"ouf-a2"))
+        self.enterContext(patch.object(identity, "custody"))
+        lab.reserve_executor(self.enterContext(contextlib.ExitStack()))
         journal = root/"journal"
         gateway = root/"gateway"
         command = ["/usr/local/bin/ouf-mcp", "server"]
@@ -74,10 +89,10 @@ class Initial(unittest.TestCase):
                 (folder/"config.yaml").write_text("{}")
                 (folder/"apisix.yaml").write_text(json.dumps(dict(ssls=[listener], routes=[])))
             else:
-                inv["docker"][role].update(command=command, imageId="image", journal=str(journal))
-                (journal/stamp).mkdir(parents=True)
-                receipt = journal/stamp/"receipt.json"
-                receipt.write_text(json.dumps(dict(cid=cid, imageId="image", planSha256=stamp, status="READY")))
+                image = "sha256:"+"e"*64
+                inv["docker"][role].update(command=command, imageId=image, journal=str(journal),
+                                           readiness=dict(acceptStatus=[204]), env={})
+                stamp = install_mcp(inv, cid, pid)
                 (task/"cmdline").write_bytes(gate.command_line(gate.ENTRY+command))
                 (task/"status").write_text("SigCgt: 0000000000004000")
                 (proc/"52/cmdline").write_bytes(gate.command_line(command))
@@ -93,7 +108,7 @@ class Initial(unittest.TestCase):
         def engine(inv, op, flag, fmt, name):
             self.assertEqual((op, flag), ("inspect", "-f"))
             if "ouf.install.plan" in fmt:
-                return stamp.encode()
+                return json.dumps([stamp, "", image]).encode()
             return replies[name]
 
         epoch = ack.epoch
@@ -114,9 +129,9 @@ class Initial(unittest.TestCase):
             runtime.verify_live(self.table, "gateway", "leaf")
         self.assertEqual(exc.exception.args, ("gateway", "PERMISSION"))
         (journal/stamp/"park-intent.json").touch()
-        with self.assertRaises(flow.Blocked) as exc:
+        with self.assertRaises(flow.Pending) as exc:
             runtime.verify_live(self.table, "gateway", "leaf")
-        self.assertEqual(exc.exception.args, ("mcp", "RECEIPT"))
+        self.assertEqual(exc.exception.args, ("mcp", "BUSY"))
         restart.assert_not_called()
         # A standalone routes file is not an expiry record. The gateway
         # publisher accepts bundles well above the 1 MiB journal limit.

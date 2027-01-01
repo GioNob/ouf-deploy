@@ -2,6 +2,14 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1426, archivio A2 per la prova TLS.
+La prova riserva /opt/ouf-a2 solo se assente e lo rimuove alla fine. Il piano precede la
+creazione di MCP. Dopo la risposta HTTP 204 la prova registra CID e impronta del container
+nel giornale e nello stato A2. Approvazione e maintenance.proof appartengono al modulo
+sostitutivo. Il lettore di produzione accetta lo stesso archivio anche da un secondo processo
+Python isolato con Docker e custodia Linux simulati. Restano alla CI la custodia root e la
+prova con systemd, riavvii, rinnovi ripetuti e cambio di CA.
+
 1 gennaio 2027 - Task 1422, stacco durante il cambio della CA.
 Riaccensione e copia riconoscono i due file TLS anche tra le scritture registrate nel giornale.
 Le prove locali verificano la ripresa del rinnovo e il nuovo tentativo dopo una lettura temporaneamente fallita.

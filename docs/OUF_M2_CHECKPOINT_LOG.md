@@ -2005,3 +2005,13 @@ concluso nei cicli ordinari. Verificati con Python isolato e keytool locale entr
 Nelle otto suite 207 prove superate su 208. Il riferimento 99dafe008 dei due avviatori differisce
 da HEAD d4559dabf per identity.py, install.py e history.py. Nessun aggiornamento della consegna.
 Restano da verificare sulla macchina lo stacco, le connessioni TLS dei servizi e la copia a freddo.
+
+## 1 gennaio 2027 - Task 1426, archivio di installazione MCP nella prova TLS
+
+Riprodotto il rifiuto della ricevuta isolata anche in test_tls_initial. Le due prove ora
+usano lo stesso archivio A2 temporaneo. Il lettore riconosce una sospensione aperta come
+BUSY e rifiuta una ricevuta assente con RECEIPT. Superate 62 prove offline, incluse 8.640
+sequenze del modello. Verificati gli import dalla copia dei programmi e la rilettura da un
+secondo processo con Python isolato. Le due unità TLS consentono la lettura dei percorsi
+A2 e del giornale. Docker e custodia root simulati su Windows. La CI deve ancora provare
+i servizi reali, i rinnovi ripetuti e la rotazione della CA.

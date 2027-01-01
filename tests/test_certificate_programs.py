@@ -3,6 +3,7 @@ The child fixture supplies Linux paths, ownership and local A2 file access only.
 No service, network or system credentials are used.
 """
 import ast
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools.cert_autorenew import authority, model
 from tools.semantic_provider_r3 import renewable_tls
@@ -237,6 +239,93 @@ class Entrypoints(unittest.TestCase):
         self.put(state/"active.json", [digest(p.read_bytes()) for p in (cert,key,route)])
         self.launch("r3")
         self.assertEqual(json.loads((state/"status.json").read_bytes())["status"], "OK")
+
+
+class TlsInstallation(unittest.TestCase):
+    def setUp(self):
+        import prova_tls as lab
+        from tools.platform_restart import identity
+        self.lab = lab
+        # The privileged installer suite runs under /root. Even /tmp would fail custody.
+        privileged = os.name == "posix" and os.geteuid() == 0
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/root" if privileged else None))).resolve()
+        if not privileged:
+            self.enterContext(patch.object(identity, "custody"))
+        self.root = base/"ouf-a2"
+        self.enterContext(patch.object(identity, "EXECUTOR", self.root))
+        self.cleanup = self.enterContext(ExitStack())
+        lab.reserve_executor(self.cleanup)
+        self.cid = "a"*64
+        self.image = "sha256:"+"b"*64
+        self.app = dict(name="lab-mcp", imageId=self.image, journal=str(base/"journal"), mount="/config",
+                        command=lab.command("mcp")+["8080", "8081"], readiness=dict(acceptStatus=[204]),
+                        env=dict(MCP_SERVER_CA_FILE="/config/ca.pem"))
+        self.inv = dict(root=str(base), socket=lab.SOCKET, network="lab", docker=dict(mcp=self.app))
+        from tests.test_tls_initial import install_mcp
+        self.stamp = install_mcp(self.inv, self.cid, 42)
+        self.docker = self.enterContext(patch.object(lab.runtime, "docker"))
+        self.docker.return_value = json.dumps([self.stamp, "", self.image]).encode()
+
+    def installed(self, cid=None):
+        return self.lab.runtime.installed(self.inv, self.app, cid or self.cid)
+
+    def test_restart_and_authority_change_keep_installation(self):
+        from tools.platform_restart import docker
+        self.assertEqual(self.installed(), self.image)
+        def epoch(pid):
+            return json.dumps([self.cid, "/lab-mcp", "running", str(pid), pid, self.image,
+                               self.lab.supervised_gate.ENTRY, self.app["command"]]).encode()
+        with patch.object(docker, "pid1_state", side_effect=["application", "armed"]):
+            self.docker.side_effect = [self.docker.return_value, epoch(42), b"", epoch(43), b""]
+            self.lab.runtime.restart_module(self.inv, self.app, self.cid)
+        self.docker.side_effect = None
+        runtime = self.lab.runtime
+        base = Path(self.inv["root"])
+        folder = base/"mcp"
+        folder.mkdir()
+        table = dict(inventory=self.inv, rows=dict(mcp=dict(files=[])))
+        with patch.object(runtime, "inspect", return_value=(self.cid, 43, "ip", {"/config":str(folder)})), \
+                patch.object(self.lab.supervised_gate, "pid1_state", return_value="application"), \
+                patch.object(runtime.ack, "epoch", return_value="observed"):
+            for ca in (b"original", b"dual", b"successor"):
+                self.inv["caSha256"] = self.lab.authority.digest(ca)
+                for path in (base, folder):
+                    (path/"ca.pem").write_bytes(ca)
+                self.docker.side_effect = [self.docker.return_value, b'[null,null,43]']
+                self.assertEqual(runtime.sample(table, "mcp", trust_only=True), "observed")
+            self.docker.side_effect = None
+            (self.root/"state/1/maintenance.proof").unlink()
+            with self.assertRaises(runtime.flow.Pending):
+                runtime.sample(table, "mcp", trust_only=True)
+
+    def test_wrong_label(self):
+        self.docker.return_value = json.dumps(["d"*64, "", self.image]).encode()
+        with self.assertRaises(self.lab.runtime.flow.Blocked):
+            self.installed()
+
+    def test_wrong_cid(self):
+        with self.assertRaises(self.lab.runtime.flow.Pending) as error:
+            self.installed("c"*64)
+        self.assertEqual(error.exception.args, ("mcp", "BUSY"))
+
+    def test_wrong_image(self):
+        self.docker.return_value = json.dumps([self.stamp, "", "sha256:"+"c"*64]).encode()
+        with self.assertRaises(self.lab.runtime.flow.Blocked) as error:
+            self.installed()
+        self.assertEqual(error.exception.args, ("mcp", "RECEIPT"))
+
+    def test_missing_receipt(self):
+        (Path(self.app["journal"])/self.stamp/"receipt.json").unlink()
+        with self.assertRaises(self.lab.runtime.flow.Blocked) as error:
+            self.installed()
+        self.assertEqual(error.exception.args, ("mcp", "RECEIPT"))
+
+    def test_exclusive_executor_and_cleanup(self):
+        with ExitStack() as other, self.assertRaisesRegex(ValueError, "A2_EXISTS"):
+            self.lab.reserve_executor(other)
+        self.assertEqual(self.installed(), self.image)
+        self.cleanup.close()
+        self.assertFalse(self.root.exists())
 
 
 class References(unittest.TestCase):
