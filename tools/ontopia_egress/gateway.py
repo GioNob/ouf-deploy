@@ -186,6 +186,8 @@ def token(g):
     status, _, data = request(url.hostname, g["issuerAddress"], url.port or 443,
                               ssl.create_default_context(cafile=g["trust"]), url.path, form,
                               {"Content-Type": "application/x-www-form-urlencoded"})
+    if status >= 500:
+        raise TimeoutError("issuer unavailable")
     f.require(status == 200, "service credential rejected")
     value = json.loads(data)["access_token"]
     f.require(re.fullmatch(r"[A-Za-z0-9_.-]+", value), "token format")
@@ -196,18 +198,20 @@ def probe(config):
     g = config["gateway"]
     # 924's health command uses just the mounted leaf as its trust anchor
     # and makes a fresh verified connection to /ready inside the relay.
-    for _ in range(12):
+    until = time.monotonic()+20
+    while time.monotonic() < until:
         try:
             f.run("docker", "exec", f.APP, "python", "-B", "-m", "tools.live_http", "health")
             break
         except RuntimeError:
             time.sleep(.1)
     else:
-        raise RuntimeError("relay listener unavailable")
+        raise TimeoutError("relay listener unavailable")
     tls = ssl.create_default_context(cafile=g["trust"])
     args = (g["hostname"], g["address"], 9443, tls, "/catalogs")
     leaf = Path(g["listener"])
-    for _ in range(50):
+    until = time.monotonic()+20
+    while time.monotonic() < until:
         try:
             if request(*args, leaf=leaf)[0] == 401:
                 break
@@ -215,7 +219,7 @@ def probe(config):
             pass
         time.sleep(.1)
     else:
-        raise RuntimeError("private listener unavailable")
+        raise TimeoutError("private listener unavailable")
     status, _, data = request(*args, headers={"Authorization": "Bearer "+token(g)}, leaf=leaf)
     expected = sorted(({k: e[k] for k in ("name", "id", "authority", "order", "profile")}
                        for e in config["fence"]["catalogs"]), key=lambda item: (item["order"], item["id"]))

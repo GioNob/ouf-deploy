@@ -68,6 +68,21 @@ class Live(unittest.TestCase):
                     net.bridge_filter(load=True)
                 self.assertEqual(len(calls), 1)
 
+    def test_interrupted_start_leaves_no_half_directory(self):
+        state, quota = self.root/"state", self.root/"quota"
+        with patch.object(net, "STATE", state), patch.object(net, "QUOTA", quota), \
+                patch.object(live.adapters, "guard"), patch.object(live.adapters, "sync"), \
+                patch.object(live.f, "require"), patch.object(os, "chown", create=True) as owner:
+            owner.side_effect = [None, OSError]
+            with self.assertRaises(OSError):
+                live.storage(self.config)
+            self.assertTrue(state.exists())
+            self.assertFalse(quota.exists())
+            owner.side_effect = None
+            with patch.object(live.adapters, "atomic", lambda path, data, uid: path.write_bytes(data)):
+                live.storage(self.config)
+            self.assertEqual((quota/"window").read_bytes(), b"0 0\n")
+
     def test_optional_plan(self):
         source = os.environ.get("OUF_GATEWAY_SOURCE")
         if source:
@@ -198,6 +213,16 @@ class Live(unittest.TestCase):
         with patch.object(time, "time", return_value=now+61*86400):
             c.renew(self.config, self.root, prove)
         self.assertEqual(prove.call_count, 7)
+        # A peer that is still starting costs seconds, not the renewal backoff.
+        with patch.object(time, "time", return_value=now+62*86400):
+            prove.side_effect = TimeoutError
+            with self.assertRaises(RuntimeError):
+                c.renew(self.config, self.root, prove, c.SERVER)
+        self.assertEqual(prove.call_count, 9)
+        prove.side_effect = None
+        with patch.object(time, "time", return_value=now+62*86400+4):
+            c.renew(self.config, self.root, prove)
+        self.assertEqual(prove.call_count, 11)
         c.confirmed(self.root)
         # Reuse a disposable laboratory issuer. No site key is copied.
         from tools.cert_autorenew import table

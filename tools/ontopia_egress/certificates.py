@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from tools.cert_autorenew import adapters, manager
+from tools.cert_autorenew import adapters, flow, manager
 from tools.cert_autorenew.identity import fingerprint, validate
 from tools.site_profile import expiry
 
@@ -119,7 +119,11 @@ class Pair(adapters.Internal):
     def verify(self, returning=False):
         if self.check(self.live) != self.tx["old" if returning else "new"]:
             raise ValueError("unexpected published pair")
-        self.activate()
+        try:
+            self.activate()
+        except (ConnectionError, TimeoutError, subprocess.TimeoutExpired):
+            # Something is still starting. Seconds, never the renewal backoff.
+            raise flow.Pending(self.role, "CONNECT") from None
 
 
 def monitor(profile, root, outcomes):

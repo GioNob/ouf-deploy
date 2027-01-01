@@ -107,10 +107,15 @@ def preflight(config, previous):
 def storage(config):
     for directory, uid in ((net.STATE, 10001), (net.QUOTA, config["gateway"]["uid"])):
         if not directory.exists():
-            directory.mkdir(mode=0o700)
-            os.chown(directory, uid, uid)
-            if directory == net.QUOTA:
-                adapters.atomic(directory/"window", b"0 0\n", uid)
+            # An interrupted start never leaves a half-made directory behind.
+            with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+                stage = Path(tmp)/"new"
+                stage.mkdir(mode=0o700)
+                os.chown(stage, uid, uid)
+                if directory == net.QUOTA:
+                    adapters.atomic(stage/"window", b"0 0\n", uid)
+                stage.rename(directory)
+                adapters.sync(directory.parent)
         f.require(directory.resolve() == directory and directory.is_dir()
                   and directory.stat().st_uid == uid, "quota custody")
     adapters.guard(net.QUOTA/"window")
