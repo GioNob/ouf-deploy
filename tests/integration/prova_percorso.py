@@ -1746,7 +1746,10 @@ class Pilot:
                     if self.sample.terms:
                         check_fields(text,self.sample,self.published_terms)
                     else:
-                        require(DATE+" (1 cella non riconosciuta)" in text, "Conteggio data")
+                        # The page lists the columns, or describes them in a table when a meaning was verified.
+                        rows = re.findall(r'<li>'+re.escape(DATE)+r'\b(.*?)</li>|<th scope="row">'+re.escape(DATE)
+                                          +r'</th>(.*?)</tr>',text,re.S)
+                        require(len(rows) == 1 and "(1 cella non riconosciuta)" in "".join(rows[0]), "Conteggio data")
             self.mark(("catalogo" if path.startswith("catalogo.") else "")+(kind if kind in media else "pagina"))
 
 

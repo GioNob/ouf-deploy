@@ -1075,16 +1075,22 @@ class PathTest(unittest.TestCase):
         csv.writer(stream).writerows(p.preview)
         urls = []
         catalog = s.name+" "+ " ".join(s.name+"/dati."+ext for ext in ("csv","jsonld","ttl"))
+        column = "<li>"+pilot.DATE+" (1 cella non riconosciuta)</li>"
         def get(url, headers):
             urls.append(url)
             data = {"csv":stream.getvalue(), "jsonld":json.dumps(rows if "dati." in url else [catalog]),
                     "ttl":json.dumps(rows) if "dati." in url else catalog, "rdf":"<r>"+catalog+"</r>"}
             return Mock(status_code=200, headers={"Content-Type":headers["Accept"]},
-                        content=data.get(url.split(".")[-1],catalog+" 24 righe, 2 righe non incluse "+pilot.DATE+" (1 cella non riconosciuta)").encode())
+                        content=data.get(url.split(".")[-1],catalog+" 24 righe, 2 righe non incluse "+column).encode())
         p.anonymous = Mock()
         p.anonymous.send.side_effect = get
         p.public()
         self.assertEqual(len(set(urls)),8)
+        column = '<tr><th scope="row">'+pilot.DATE+"</th><td>Data (1 cella non riconosciuta)</td></tr>"
+        p.public()
+        for column in ("<li>altro (1 cella non riconosciuta)</li>","<li>"+pilot.DATE+"</li>"):
+            with self.assertRaises(ValueError):
+                p.public()
         self.assertTrue(all(u.startswith(p.base+"/opendata/") for u in urls))
         catalog += s.rows[4][4]
         with self.assertRaises(ValueError):
