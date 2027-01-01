@@ -221,26 +221,35 @@ def serve(root):
 
 def decision(view, visible, command, receipt):
     """Bind the on-screen text and enabled controls to the action and its owner receipt."""
+    decision_page(view,visible,command)
+    decision_receipt(command,receipt)
+
+
+def decision_page(view,visible,command):
     fields(view,"contract challengeId revision practiceVersion discoveryVersion hasMore pollAfterSeconds columns")
     fields(command,"contract commandKey challengeId expectedVersion configurationHash expectedDiscoveryVersion ordinal offerId action")
     require(view["contract"]=="ouf.csv.discovery-view.v1" and not view["hasMore"]
             and command["challengeId"]==view["challengeId"]
             and command["expectedVersion"]==view["practiceVersion"]
             and command["expectedDiscoveryVersion"]==view["discoveryVersion"]
-            and command["contract"]==receipt["contract"]=="ouf.csv.discovery-decision.v1"
+            and command["contract"]=="ouf.csv.discovery-decision.v1"
             and command["action"] in ("DISMISS","REQUEST_OFFER"),"Versione decisione THS")
     options = [c for c in view["columns"] if c["ordinal"]==command["ordinal"]]
     require(len(options)==1,"Colonna non visibile")
     col, = options
     fields(col,"ordinal state offerId label definition providerName requiresPublication actions")
-    request = command["action"]=="REQUEST_OFFER"
-    fields(receipt,"contract state ordinal practiceVersion selectionChanged"+(" requestId" if request else ""))
     require(col["state"]=="CANDIDATE_AVAILABLE" and col["offerId"]==command["offerId"]
             and set(col["actions"])=={"REQUEST_OFFER","DISMISS"} and col["requiresPublication"] is True
             and visible==dict(label=col["label"],definition=col["definition"],provider=col["providerName"],
-                              request=True,dismiss=True) and all(visible.values())
+                              request=True,dismiss=True) and all(visible.values()), "Alternativa non provata nella pagina THS")
+
+
+def decision_receipt(command,receipt):
+    request = command["action"]=="REQUEST_OFFER"
+    fields(receipt,"contract state ordinal practiceVersion selectionChanged"+(" requestId" if request else ""))
+    require(receipt["contract"]==command["contract"]
             and receipt["state"]==("TERM_REVIEW_REQUIRED" if request else "DISMISSED")
-            and receipt["ordinal"]==col["ordinal"] and receipt["practiceVersion"]==view["practiceVersion"]
+            and receipt["ordinal"]==command["ordinal"] and receipt["practiceVersion"]==command["expectedVersion"]
             and receipt["selectionChanged"] is False, "Alternativa o decisione non provata nella pagina THS")
 
 
@@ -323,12 +332,94 @@ def restore(root, records):
                                              for r in records])
 
 
+def search_columns(header,card,scenarios):
+    from prova_percorso import LABEL_PROPERTY
+    rows = card["meaningReview"]["columns"]
+    lexicon = card.get("discoveryLexicon") or {}
+    offered = {c["ordinal"]:c["lexiconEntryIds"] for c in lexicon.get("columns",[])}
+    preferred, fallback, personal, reserved = map(header.index,scenarios["headings"])
+    warnings = card["personalWarnings"]
+    require([c["title"] for c in rows] == header
+            and any(o["propertyIri"] == LABEL_PROPERTY for o in rows[1]["options"])
+            and personal not in offered and warnings.get(header[personal]),
+            "Campione privo delle condizioni locali richieste")
+    groups = [[],[]]
+    for i in dict.fromkeys([preferred,fallback,*range(len(rows))]):
+        row = rows[i]
+        if (i in (0,1,personal,reserved) or warnings.get(header[i])
+                or (row.get("choice") or {}).get("open") is False):
+            continue
+        options = row["options"]
+        if any(o["label"].casefold() not in scenarios["generic"] for o in options):
+            continue
+        for key in offered.get(i,[]):
+            terms = lexicon["entries"][key]
+            if len(terms) != 1 or not re.fullmatch("[a-z]{2,32}",terms[0].casefold()):
+                continue
+            word = terms[0].casefold()
+            if word == scenarios["probe"] or word in (h.casefold() for h in header):
+                continue
+            groups[int(not options)].append(dict(ordinal=i,key=key,text=terms[0],word=word))
+    for generic in groups[0]:
+        for missing in groups[1]:
+            if generic["word"] != missing["word"]:
+                return [generic,missing]
+    reason = ("Catalogo installato senza due parole semplici distinte per Cerca. "
+              "Servono una colonna con sole proposte generiche e una senza proprietà. "
+              f"Alternative valide rispettivamente {len(groups[0])} e {len(groups[1])}.")
+    print("Motivo",reason,flush=True)
+    raise ValueError(reason)
+
+
+def approval_pending(plan,expected):
+    require(all(plan.get(k)==v for k,v in expected.items()), "Gruppo di adozione cambiato")
+    if plan["state"] == "READY":
+        require(not plan.get("choice") and plan["canPublish"] and plan["canDecide"],
+                "Adozione non pronta")
+        return True
+    require(plan.get("choice")=="APPROVED" and plan["state"] in ("PUBLISHING","REFRESHING","DONE"),
+            "Pubblicazione non decisa")
+    return False
+
+
+def reconcile_search(item,challenge,query):
+    """Recover even if the process lost the HTTP response after the commit."""
+    ordinal = item["ordinal"]
+    require(type(ordinal) is int and ordinal>=0,"Colonna discovery non valida")
+    if "meaning" in item:
+        cmd = item["meaning"]
+        saved = json.loads(query(f"""
+            SELECT coalesce(json_agg(json_build_array(command_key,entry_id,lexicon_version)),'[]')
+              FROM ouf_onboarding.csv_discovery_meaning_command
+             WHERE challenge_id='{challenge}' AND ordinal={ordinal}
+        """))
+        if saved:
+            require(saved == [[cmd["commandKey"],item["key"],cmd["lexiconVersion"]]],
+                    "Conferma del lessico cambiata")
+            item["confirmed"] = item["sent"]
+        else:
+            require("confirmed" not in item,"Conferma del lessico perduta")
+    if "decision" in item:
+        cmd = item["decision"]
+        saved = json.loads(query(f"""
+            SELECT coalesce(json_agg(json_build_array(request,receipt)),'[]')
+              FROM ouf_onboarding.csv_discovery_offer
+             WHERE challenge_id='{challenge}' AND ordinal={ordinal} AND request ? 'action'
+        """))
+        if saved:
+            require(len(saved)==1 and saved[0][0]==cmd, "Decisione esterna cambiata")
+            decision_receipt(cmd,saved[0][1])
+            item["decided"] = True
+        else:
+            require(not item.get("decided"),"Decisione esterna perduta")
+
+
 def review(pilot, ref, card, scenarios, lab, since):
     """Drive the installed page. Every resource goes through the same verified Lab session."""
     # The rehearsal runs Python isolated: PYTHONPATH is ignored, so name the folder here.
     sys.path.append("/lab/browser")
     from playwright.sync_api import sync_playwright
-    from prova_percorso import REVIEW, LABEL_PROPERTY
+    from prova_percorso import REVIEW
     from tools.site_profile.catalogues import configuration
     from uuid import UUID
     root = pilot.ths.root
@@ -336,27 +427,51 @@ def review(pilot, ref, card, scenarios, lab, since):
     check(root,cfg)
     challenge = str(UUID(ref))
     url = pilot.base+REVIEW+"api/"+challenge+"/discovery"
-    pin = card["configuration_hash"]
-    rows = card["meaningReview"]["columns"]
-    lexicon = card["discoveryLexicon"]
-    offered = {c["ordinal"]:c["lexiconEntryIds"] for c in lexicon["columns"]}
-    generic, missing, personal, reserved = [pilot.sample.header.index(h) for h in scenarios["headings"]]
-    require(any(opt["propertyIri"]==LABEL_PROPERTY for opt in rows[1]["options"])
-            and rows[generic]["options"] and not rows[missing]["options"]
-            and all(o["label"].casefold() in scenarios["generic"] for o in rows[generic]["options"])
-            and personal not in offered and card["personalWarnings"].get(rows[personal]["title"]),
-            "Campione privo delle condizioni locali richieste")
+    plan_url = url.removesuffix("discovery")+"term-plan"
+    plan_path = plan_url.removeprefix(pilot.base)
+    personal, reserved = map(pilot.sample.header.index,scenarios["headings"][-2:])
+    if not pilot.discovery:
+        pilot.discovery = dict(ref=ref,since=since,pin=card["configuration_hash"],
+                               searches=search_columns(pilot.sample.header,card,scenarios),
+                               version=card["lockVersion"],revision=card["rowModel"]["revision"])
+        pilot.remember()
+    progress = pilot.discovery
+    pin = progress["pin"]
+    require(progress["ref"]==ref, "Altra revisione esterna")
+    searches = progress["searches"]
+    generic, missing = [item["ordinal"] for item in searches]
     records, versions = [], {}
     feed = Search()
+    for item in searches:
+        reconcile_search(item,challenge,lambda sql:lab.lab_query(root,"onboarding",sql))
+        # The first poll returns the latest column, not its transition history.
+        if item.get("operation"):
+            feed.states[item["ordinal"]] = "OFFER" if item.get("decided") else "WAIT"
+
     def forward(route):
         req = route.request
         require(req.url.startswith(pilot.base+"/") and req.method in ("GET","POST"), "Origine THS laboratorio")
         headers = {k:v for k,v in req.headers.items() if k not in ("cookie","host","content-length","accept-encoding")}
+        if req.frame.page == page and req.url in (url+"-meaning",url+"-decision") and req.method=="POST":
+            cmd = req.post_data_json
+            require(cmd["configurationHash"]==pin and cmd["challengeId"]==ref and cmd["ordinal"]==ordinal,
+                    "Decisione su una scheda diversa")
+            if req.url.endswith("-meaning"):
+                require(cmd["action"]=="CONFIRM_MEANING" and cmd["lexiconEntryId"]==item["key"]
+                        and cmd["lexiconVersion"]==card["discoveryLexicon"]["lexiconVersion"],
+                        "Parola diversa dal pulsante")
+                item.update(meaning=cmd,sent=time.time_ns())
+            else:
+                require(cmd["action"]==("DISMISS" if ordinal==generic else "REQUEST_OFFER"),
+                        "Scelta diversa dal pulsante")
+                decision_page(view_for_decision,visible,cmd)
+                item["decision"] = cmd
+            pilot.remember()
         res = pilot.ths.send(req.url,req.method,headers=headers,data=req.post_data_buffer,expected=range(400,600))
         if req.frame.page == page and req.url.startswith(url+"?after=") and res.status_code==200:
             view = res.json()
-            require(view["challengeId"]==ref and view["practiceVersion"]==card["lockVersion"]
-                    and view["revision"]==card["rowModel"]["revision"], "Scheda sostituita durante la ricerca")
+            require(view["challengeId"]==ref and view["practiceVersion"]==progress["version"]
+                    and view["revision"]==progress["revision"], "Scheda sostituita durante la ricerca")
             feed.read(view)
             versions[feed.position] = view
         route.fulfill(status=res.status_code,headers={k:v for k,v in res.headers.items()
@@ -371,7 +486,10 @@ def review(pilot, ref, card, scenarios, lab, since):
         page = browser.new_page(service_workers="block")
         page.route("**/*",forward)
         page.set_default_timeout(120000)
-        page.goto(pilot.base+REVIEW+"?challenge="+ref)
+        plan = pilot.get(plan_path) if progress.get("plan") else None
+        pending = plan is None or approval_pending(plan,progress["plan"])
+        opening = plan["replacementChallengeId"] if plan and plan["state"]=="DONE" else ref
+        page.goto(pilot.base+REVIEW+"?challenge="+str(UUID(opening)))
         def area(n, window=page):
             return window.locator('[aria-labelledby="column-'+str(n)+'"] .discovery-offer')
         def submit(button,suffix):
@@ -385,28 +503,30 @@ def review(pilot, ref, card, scenarios, lab, since):
             return command,response.json()
 
         # A deliberate exclusion differs from the compiler's empty provisional leaf.
-        with page.expect_response(lambda r:r.url.endswith("/meanings") and r.request.method=="POST") as saved:
-            page.locator("#exclude-"+str(reserved)).check()
-        require(saved.value.status==200 and saved.value.json()["state"]=="SAVED","Riservatezza non registrata")
-        card = pilot.card(ref)["card"]
-        require(card["configuration_hash"]==pin and card["meaningReview"]["columns"][reserved]["choice"]["action"]=="EXCLUDE",
-                "Scelta riservata non conservata")
-        for ordinal in (generic,missing):
+        if not progress.get("plan"):
+            choice = card["meaningReview"]["columns"][reserved].get("choice")
+            if not choice:
+                with page.expect_response(lambda r:r.url.endswith("/meanings") and r.request.method=="POST") as saved:
+                    page.locator("#exclude-"+str(reserved)).check()
+                require(saved.value.status==200 and saved.value.json()["state"]=="SAVED","Riservatezza non registrata")
+                card = pilot.card(ref)["card"]
+            require(card["configuration_hash"]==pin and card["meaningReview"]["columns"][reserved]["choice"]["action"]=="EXCLUDE",
+                    "Scelta riservata non conservata")
+        for item in searches:
+            ordinal, word = item["ordinal"],item["word"]
             box = area(ordinal)
-            confirmed = time.time_ns()
-            command, receipt = submit(box.get_by_role("button",name=re.compile("^Cerca ")).first,"-meaning")
-            key = command["lexiconEntryId"]
-            require(command["action"]=="CONFIRM_MEANING" and command["ordinal"]==ordinal
-                    and command["lexiconVersion"]==lexicon["lexiconVersion"] and key in offered[ordinal]
-                    and receipt["state"]=="RECORDED" and receipt["searchState"]=="QUEUED",
-                    "Conferma del lessico non registrata")
-            word, = lexicon["entries"][key]
-            require(re.fullmatch("[a-z]{2,32}",word.casefold()),"Parola non semplice nel campione")
-            records.append(dict(word=word.casefold(),term="p"+str(ordinal),confirmed=confirmed,
+            if "confirmed" not in item:
+                button = box.get_by_role("button",name="Cerca «"+item["text"]+"»",exact=True)
+                command, receipt = submit(button,"-meaning")
+                require(receipt["state"]=="RECORDED" and receipt["searchState"]=="QUEUED",
+                        "Conferma del lessico non registrata")
+                item["confirmed"] = item["sent"]
+                pilot.remember()
+            records.append(dict(word=word,term="p"+str(ordinal),confirmed=item["confirmed"],
                                 label=word.capitalize()+" lunare",definition="Misura sintetica "+str(ordinal)))
-            box.get_by_text(re.compile("temporaneamente indisponibile|Attendo gli altri cataloghi")).wait_for()
-            require(page.locator("#exclude-"+str(ordinal)).is_enabled(), "Pagina bloccata dal catalogo")
-            # Check the WAIT against the immutable owner journal before restoring the provider.
+            if "operation" not in item:
+                box.get_by_text(re.compile("temporaneamente indisponibile|Attendo gli altri cataloghi")).wait_for()
+                require(page.locator("#exclude-"+str(ordinal)).is_enabled(), "Pagina bloccata dal catalogo")
             operation = lab.lab_query(root,"onboarding",f"""
                 SELECT DISTINCT operation_id FROM ouf_onboarding.csv_discovery_offer
                  WHERE challenge_id='{challenge}' AND ordinal={ordinal} AND state IN ('RETRY_WAIT','PARTIAL')
@@ -414,50 +534,69 @@ def review(pilot, ref, card, scenarios, lab, since):
             operation = str(UUID(operation))
             require(len({r["word"] for r in records})==len(records) and word.casefold()!=scenarios["probe"],
                     "Lessico del campione ambiguo")
-            restore(root,records)
-            request = box.get_by_role("button",name="Chiedi questa proposta",exact=True)
-            dismiss = box.get_by_role("button",name="Ignora",exact=True)
-            request.wait_for()
-            request.scroll_into_view_if_needed()
-            require(box.locator("h5").is_visible() and box.locator("p").nth(0).is_visible()
-                    and box.locator("p").nth(1).is_visible() and request.is_visible() and dismiss.is_visible()
-                    and not box.locator("a,script,img").count(),"Proposta non leggibile")
-            visible = dict(label=box.locator("h5").inner_text(),definition=box.locator("p").nth(0).inner_text(),
-                           provider=box.locator("p").nth(1).inner_text().split(" · ")[0],
-                           request=request.is_enabled(),dismiss=dismiss.is_enabled())
-            require(visible["label"]==records[-1]["label"] and visible["definition"]==records[-1]["definition"],
-                    "Testo estraneo al vocabolario sintetico")
-            if ordinal==generic:
-                # The second window submits against the same snapshot. Hold its actual
-                # POST in flight until the first commit, without altering the command.
-                other = browser.new_page(service_workers="block")
-                delayed = []
-                def interleave(route):
-                    if route.request.url==url+"-decision":
-                        delayed.append(route)
-                    else:
-                        forward(route)
-                other.route("**/*",interleave)
-                other.goto(page.url)
-                with other.expect_request(url+"-decision"):
-                    area(ordinal,other).get_by_role("button",name="Chiedi questa proposta",exact=True).click()
-                page.bring_to_front()
-            view = feed.visible(versions[feed.position],ordinal)
-            command, receipt = submit(dismiss if ordinal==generic else request,"-decision")
-            require(command["ordinal"]==ordinal and command["action"]==("DISMISS" if ordinal==generic else "REQUEST_OFFER"),
-                    "Scelta diversa dal pulsante")
-            decision(view,visible,command,receipt)
-            if ordinal==generic:
-                held, = delayed
-                competing = held.request.post_data_json
+            require(item.setdefault("operation",operation)==operation,"Operazione di ricerca cambiata")
+            pilot.remember()  # WAIT must be durable before the provider may answer.
+            held = None
+            if not item.get("decided"):
+                restore(root,records)
+                request = box.get_by_role("button",name="Chiedi questa proposta",exact=True)
+                dismiss = box.get_by_role("button",name="Ignora",exact=True)
+                request.wait_for()
+                request.scroll_into_view_if_needed()
+                require(box.locator("h5").is_visible() and box.locator("p").nth(0).is_visible()
+                        and box.locator("p").nth(1).is_visible() and request.is_visible() and dismiss.is_visible()
+                        and not box.locator("a,script,img").count(),"Proposta non leggibile")
+                visible = dict(label=box.locator("h5").inner_text(),definition=box.locator("p").nth(0).inner_text(),
+                               provider=box.locator("p").nth(1).inner_text().split(" · ")[0],
+                               request=request.is_enabled(),dismiss=dismiss.is_enabled())
+                require(visible["label"]==records[-1]["label"] and visible["definition"]==records[-1]["definition"],
+                        "Testo estraneo al vocabolario sintetico")
+                if ordinal==generic:
+                    # The second window submits against the same snapshot. Hold its actual
+                    # POST in flight until the first commit, without altering the command.
+                    other = browser.new_page(service_workers="block")
+                    delayed = []
+                    def interleave(route):
+                        if route.request.url==url+"-decision":
+                            delayed.append(route)
+                        else:
+                            forward(route)
+                    other.route("**/*",interleave)
+                    other.goto(page.url)
+                    with other.expect_request(url+"-decision"):
+                        area(ordinal,other).get_by_role("button",name="Chiedi questa proposta",exact=True).click()
+                    page.bring_to_front()
+                view_for_decision = feed.visible(versions[feed.position],ordinal)
+                if ordinal==generic:
+                    held, = delayed
+                    item["competing"] = held.request.post_data_json
+                command, receipt = submit(dismiss if ordinal==generic else request,"-decision")
+                require(command["ordinal"]==ordinal and command["action"]==("DISMISS" if ordinal==generic else "REQUEST_OFFER"),
+                        "Scelta diversa dal pulsante")
+                decision_receipt(command,receipt)
+                item["decided"] = True
+                pilot.remember()
+            command = item["decision"]
+            if ordinal==generic and not item.get("denied"):
+                competing = item["competing"]
                 require(competing["action"]=="REQUEST_OFFER" and competing["commandKey"]!=command["commandKey"]
                         and all(competing[key]==command[key] for key in ("offerId","ordinal","challengeId",
                                      "expectedDiscoveryVersion","configurationHash","expectedVersion")),
                         "Finestre non concorrenti")
-                denied = forward(held)
+                if held:
+                    denied = forward(held)
+                else:
+                    # Only the held, losing window remains. Renew CSRF without
+                    # changing its command key or the competing snapshot.
+                    token = pilot.form_token(ref)
+                    denied = pilot.ths.send(url+"-decision","POST",json=competing,expected=(409,),
+                        headers={"Origin":pilot.base,token["csrfHeader"]:token["csrfToken"],"Accept":"application/json"})
                 require(denied.status_code==409 and denied.json()["code"]=="DISCOVERY_CARD_STALE",
                         "Seconda decisione non respinta")
-                other.close()
+                item["denied"] = True
+                pilot.remember()
+                if held:
+                    other.close()
             offer = str(UUID(command["offerId"]))
             require(lab.lab_query(root,"onboarding",f"""
                 SELECT count(*) FILTER (WHERE state='CANDIDATE_AVAILABLE')=1
@@ -465,19 +604,23 @@ def review(pilot, ref, card, scenarios, lab, since):
                   FROM ouf_onboarding.csv_discovery_offer WHERE operation_id='{operation}'
             """)=="t","Consegna o decisione non unica")
 
-        publish = page.get_by_role("button",name="Approva e pubblica tutti i significati",exact=True)
-        publish.wait_for()
-        plan_url = url.removesuffix("discovery")+"term-plan"
-        plan = pilot.get(plan_url.removeprefix(pilot.base))
-        require(plan["state"]=="READY" and plan["itemCount"]==1 and plan["canPublish"]
-                and plan["canDecide"] and plan["originalChallenge"]==ref, "Adozione non pronta")
-        page.get_by_label("Dopo la pubblicazione, aggiorna le scelte per queste colonne.").check()
-        with page.expect_response(lambda r:r.url==plan_url+"/decision") as approved:
-            publish.click()
-        result = approved.value.json()
-        require(result["choice"]=="APPROVED" and result["hash"]==plan["hash"],"Pubblicazione non decisa")
+        if pending:
+            publish = page.get_by_role("button",name="Approva e pubblica tutti i significati",exact=True)
+            publish.wait_for()
+            plan = pilot.get(plan_path)
+            require(plan["state"]=="READY" and plan["itemCount"]==1 and plan["canPublish"]
+                    and plan["canDecide"] and plan["originalChallenge"]==ref, "Adozione non pronta")
+            expected = progress.setdefault("plan",{k:plan[k] for k in ("originalChallenge","planId","hash","itemCount")})
+            require(approval_pending(plan,expected),"Piano già deciso")
+            pilot.remember()
+            page.get_by_label("Dopo la pubblicazione, aggiorna le scelte per queste colonne.").check()
+            with page.expect_response(lambda r:r.url==plan_url+"/decision") as approved:
+                publish.click()
+            result = approved.value.json()
+            require(result["choice"]=="APPROVED" and result["hash"]==plan["hash"],"Pubblicazione non decisa")
         page.locator("#meaning-"+str(missing)+"-0").wait_for()
-        done = pilot.get(plan_url.removeprefix(pilot.base))
+        done = pilot.get(plan_path)
+        approval_pending(done,progress["plan"])
         require(done["state"]=="DONE" and done["published"] and done["replacementChallengeId"]!=ref,
                 "Revisione pubblicata assente")
         new = pilot.card(done["replacementChallengeId"],new_catalog=True)["card"]
@@ -491,7 +634,7 @@ def review(pilot, ref, card, scenarios, lab, since):
         SELECT NOT EXISTS (SELECT FROM ouf_onboarding.csv_discovery_offer
           WHERE challenge_id='{challenge}' AND ordinal IN (1,{personal},{reserved}))
     """)=="t","Attivita su una colonna locale")
-    traffic(root,pilot.sample,records,since,scenarios["probe"])
+    traffic(root,pilot.sample,records,progress["since"],scenarios["probe"])
     check(root,cfg)
     return {"esterna","attesa","due_finestre","ripresa_catalogo","alternativa_visibile","decisione_esterna","adozione",
             "offerta_verificata","pagina_attiva","generica","senza_proprieta","lessico","recinto_catalogo",

@@ -206,7 +206,7 @@ jobs:
           - {prova: tls, ordine: target}
           - {prova: estensioni, ordine: target}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 327
     env:
       STEP: tests/integration/prova_step.sh
       PROVA: ${{ matrix.prova }}
@@ -299,7 +299,7 @@ jobs:
         run: bash "$STEP" controlla
       - name: percorso
         if: matrix.prova == 'funzionale'
-        timeout-minutes: 41
+        timeout-minutes: 68
         run: bash "$STEP" percorso
       - name: sentinelle
         if: matrix.prova == 'funzionale'

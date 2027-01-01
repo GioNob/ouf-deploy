@@ -720,6 +720,9 @@ class Lab(unittest.TestCase):
         self.assertEqual(triggers["push"]["branches-ignore"], ["main"])
         job, = doc["jobs"].values()
         self.assertEqual(job["runs-on"],"ubuntu-24.04")
+        self.assertLessEqual(job["timeout-minutes"],360)
+        self.assertEqual(next(s["timeout-minutes"] for s in job["steps"]
+                              if s.get("name")=="Collaudo con prove di rifiuto"),122)
         cases = job["strategy"]["matrix"]["include"]
         self.assertEqual([case["percorso"] for case in cases], ["installazione", "aggiornamenti"])
         for case in cases:

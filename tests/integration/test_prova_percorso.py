@@ -178,6 +178,35 @@ class PathTest(unittest.TestCase):
         with patch.object(pilot.public_objects,"check",side_effect=[1,1,2]), self.assertRaises(ValueError):
             p.unavailable()
 
+    def test_finished_base_still_checks_missing_port_restart_once(self):
+        from contextlib import nullcontext
+        p = self.pilot()
+        p.finished, p.receipt, p.practice = True, ("lot",), ("source","practice")
+        p.resume = Mock()
+        p.remember = Mock()
+        p.batch = {}
+        p.observed = ["porta_spenta"]
+        p.mark = p.observed.append
+        lab, restore = Mock(), Mock()
+        lab.port_off.return_value = nullcontext(restore)
+        with patch.object(pilot,"Pilot",return_value=p), patch.object(first_features,"enabled",return_value=False), \
+                patch("tools.site_profile.catalogues.configuration"), patch("prova_sentinelle.observe_versions"), \
+                patch.object(pilot,"application_receipt"):
+            for _ in range(2):
+                self.assertEqual(pilot.run(None,{},None,None,lab=lab)[0],p.receipt)
+        lab.port_off.assert_called_once()
+        restore.assert_called_once()
+        p.remember.assert_called_once()
+        self.assertIn("riavvio_porta",p.observed)
+
+    def test_installed_deadline_counts_lists_versions_and_review(self):
+        with patch.object(first_features,"live_catalog",return_value=True), \
+                patch.object(first_features,"discovery_v2",return_value=True):
+            for flags,minutes in (([],12),(["csvVersion"],36),(["references"],29),
+                                  (["references","csvVersion"],65)):
+                with patch.object(first_features,"enabled",side_effect=flags.__contains__):
+                    self.assertEqual(pilot.path_minutes({}),minutes)
+
     def test_wait_is_bound_to_the_same_analysis(self):
         p = self.pilot()
         p.resume_catalog = Mock()

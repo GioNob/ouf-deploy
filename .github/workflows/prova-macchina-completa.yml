@@ -39,7 +39,7 @@ jobs:
             raccolta: 60
             installa: 70
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       OUF_VM: /tmp/ouf-vm-${{ github.run_id }}-${{ github.run_attempt }}
       PROVA: tests/integration/prova_macchina.py
@@ -192,7 +192,7 @@ jobs:
       # Un limite dichiarato non ferma il passo. Attese e letture incomplete sì.
       - name: Collaudo con prove di rifiuto
         if: matrix.percorso == 'installazione'
-        timeout-minutes: 95
+        timeout-minutes: 122
         run: |
           set -euo pipefail
           for n in 1 2; do

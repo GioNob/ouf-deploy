@@ -1244,20 +1244,41 @@ def waiting_read(pilot):
             and answer["items"] == [],"Attesa UDP non osservata")
 
 
-def saturation(pilot, state):
+def udp_wait(owner,state,previous=None):
+    # A scheduler lease is not a retry deadline. Observe the settled failure.
+    waiting = previous
+    while True:
+        current = state(owner)
+        if previous:
+            recovery(previous,current)
+        if current["state"] != "RUNNING":
+            break
+        if waiting:
+            require(current["now"] >= waiting["due"], "Tentativo UDP anticipato")
+        previous = current
+        owner.pause(0.5)
+    require(current["state"] == "WAITING" and current["dependency"] == "UDP"
+            and current["due"] is not None, "Attesa UDP non persistita")
+    if waiting:
+        require((current["attempts"] == waiting["attempts"] and current["due"] == waiting["due"])
+                or (current["attempts"] > waiting["attempts"] and current["due"] > waiting["due"]
+                    and current["now"] >= waiting["due"]), "Scadenza UDP discordante")
+    return current
+
+
+def saturation(pilot, state, previous=None):
     from prova_percorso import receipts
     target = pilot.target
     require(pilot.practice[0] != target.practice[0], "Pratiche non indipendenti")
     # Reach the slow lane through real transient failures. No changes to the queue or its clock.
-    slow = state(pilot)
+    slow = udp_wait(pilot,state,previous)
     while slow["attempts"] < 4:
         pilot.pause(max(0,slow["due"]-slow["now"])+0.1)
         waiting_read(pilot)
-        previous,slow = slow,state(pilot)
-        recovery(previous,slow)
-        require(slow["attempts"] == previous["attempts"]+1,"Tentativo UDP non osservato")
+        previous,slow = slow,udp_wait(pilot,state,slow)
+        require(slow["attempts"] > previous["attempts"], "Tentativo UDP non osservato")
     waiting_read(target)
-    fast = state(target)
+    fast = udp_wait(target,state)
     require(fast["state"] == slow["state"] == "WAITING" and fast["dependency"] == slow["dependency"] == "UDP"
             and fast["active"] == 0 and fast["affected"] == 2 and slow["due"] > fast["due"],
             "Attese non distinte")
@@ -1267,9 +1288,30 @@ def saturation(pilot, state):
     receipts(target)
     check = state(pilot)
     recovery(slow,check)
-    require(check["attempts"] == slow["attempts"] and check["due"] == slow["due"]
+    if check["active"] and check["now"] >= fast["due"]:
+        # Only the fast practice may have become due during the eight reads.
+        require(check["active"] == 1 and check["state"] == "WAITING"
+                and check["attempts"] == slow["attempts"] and check["due"] == slow["due"],
+                "Attesa non isolata")
+        previous,fast = fast,udp_wait(target,state,fast)
+        require(fast["attempts"] > previous["attempts"] and fast["due"] < slow["due"]
+                and fast["affected"] == 2, "Pratica veloce rallentata")
+        check = udp_wait(pilot,state,check)
+    require(check["state"] == "WAITING" and check["attempts"] == slow["attempts"] and check["due"] == slow["due"]
             and check["active"] == 0 and check["now"] < slow["due"],"Attesa non isolata")
     return slow,fast
+
+
+def udp_done(before,after):
+    # A READY read can start a fresh cycle after the scheduler has already
+    # completed DISCOVER. Only a new began timestamp proves such a reset.
+    require(after["state"] == "DONE" and after["now"] >= before["due"], "Ripresa UDP anticipata")
+    if after["attempts"] == 1 and after.get("began") != before.get("began"):
+        require(before["began"] < before["due"] <= after["began"] <= after["now"]
+                and after["remaining"] <= 86400, "Nuovo ciclo UDP anticipato")
+        before = dict(before,attempts=0,remaining=86400)
+    recovery(before,after)
+    require(after["attempts"] > before["attempts"], "Tentativo UDP non osservato")
 
 
 def gradual_recovery(pilot,state,slow,fast):
@@ -1278,19 +1320,16 @@ def gradual_recovery(pilot,state,slow,fast):
     waiting_read(pilot)
     no_questions(target)
     first,second = state(target),state(pilot)
-    recovery(fast,first)
+    udp_done(fast,first)
     recovery(slow,second)
-    require(first["state"] == "DONE" and first["now"] >= fast["due"]
-            and second["state"] == "WAITING" and second["attempts"] == slow["attempts"]
+    require(first["now"] < slow["due"] and second["state"] == "WAITING" and second["attempts"] == slow["attempts"]
             and second["now"] < second["due"] == slow["due"] and second["affected"] == 1,
             "Ripresa simultanea o anticipata")
     pilot.pause(second["due"]-second["now"])
     require(questions(pilot)["items"],"Proposta assente alla ripresa")
     last = state(pilot)
-    recovery(second,last)
-    require(last["state"] == "DONE" and last["now"] >= slow["due"]
-            and last["attempts"] > slow["attempts"] and last["active"] == 0,
-            "Ripresa incompleta")
+    udp_done(second,last)
+    require(last["active"] == 0, "Ripresa incompleta")
 
 
 RELATED = "urban.object.related_search"
@@ -1376,6 +1415,7 @@ def pause_discovery(root,pilot):
         snapshot = lab_query(root,"onboarding",f"""
             SELECT json_build_object('state',w.state,'attempts',w.attempts,
               'now',extract(epoch from clock_timestamp()),'due',extract(epoch from w.due),
+              'began',extract(epoch from w.began),
               'dependency',w.dependency,
               'affected',(SELECT affected_practices FROM ouf_onboarding.csv_reference_dependency_impact i
                           WHERE i.tenant_id=w.tenant_id AND i.dependency=w.dependency),
@@ -1401,16 +1441,17 @@ def pause_discovery(root,pilot):
         try:
             docker("stop","--time","15",cid,timeout=30)
             waiting_read(pilot)
-            before = state(pilot)
-            require(before["state"] == "WAITING" and before["dependency"] == "UDP", "Attesa non persistita")
+            before = udp_wait(pilot,state)
             csv.restart_service(pilot,root,sys.modules[__name__],"onboarding",containers)
-            recovery(before,state(pilot))
+            before = udp_wait(pilot,state,before)
             for owner in (pilot,pilot.target):
                 owner.ths = Lab(root,owner.ths.site)
                 owner.renew = 0
                 observe_versions(owner)
-            slow,fast = saturation(pilot,state)
+            slow,fast = saturation(pilot,state,before)
             revoke()
+            fast = udp_wait(pilot.target,state,fast)
+            require(fast["due"] < slow["due"], "Pratica veloce rallentata")
         finally:
             csv.resume_module(batch,"udp",rt,(cid,doc["State"]["StartedAt"]))
             pilot.retry(lambda:health(root/"created","udp"))

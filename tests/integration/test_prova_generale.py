@@ -162,6 +162,49 @@ class ExternalDiscovery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cat.decision(doc["view"],visible,dict(doc["decision"],**{key:None}),doc["requested"])
 
+    def test_search_uses_distinct_simple_published_words_or_explains(self):
+        import prova_catalogo as cat
+        import prova_percorso as csv
+        scenarios = lab.load(lab.REPO/"tests/fixtures/catalog-lab.json")
+        header = csv.HEADER + scenarios["headings"]
+        rows = [dict(title=h,options=[]) for h in header]
+        rows[1]["options"] = [dict(propertyIri=csv.LABEL_PROPERTY)]
+        rows[2]["options"] = [dict(label="Numero")]
+        lex = dict(entries=dict(a=["numero"],b=["verde"],c=["due","parole"]),
+                   columns=[dict(ordinal=2,lexiconEntryIds=["a"]),
+                            dict(ordinal=7,lexiconEntryIds=["c","a","b"])])
+        card = dict(meaningReview=dict(columns=rows),personalWarnings={header[-2]:True},discoveryLexicon=lex)
+        self.assertEqual([(i["ordinal"],i["key"]) for i in cat.search_columns(header,card,scenarios)],
+                         [(2,"a"),(7,"b")])
+        lex["columns"][1]["lexiconEntryIds"].remove("b")
+        with self.assertRaisesRegex(ValueError,"due parole semplici distinte"):
+            cat.search_columns(header,card,scenarios)
+
+    def test_discovery_recovers_committed_commands_and_approval(self):
+        import prova_catalogo as cat
+        doc = self.doc("offers-v2")
+        view, cmd = doc["view"],doc["decision"]
+        col, = view["columns"]
+        visible = dict(label=col["label"],definition=col["definition"],provider=col["providerName"],
+                       request=True,dismiss=True)
+        item = dict(ordinal=cmd["ordinal"],key="word",sent=123,
+                    meaning=dict(commandKey="key",lexiconVersion="version"),
+                    decision=cmd)
+        cat.decision_page(view,visible,cmd)
+        query = Mock(side_effect=[json.dumps([["key","word","version"]]),json.dumps([[cmd,doc["requested"]]])])
+        cat.reconcile_search(item,cmd["challengeId"],query)
+        self.assertEqual(item["confirmed"],123)
+        self.assertTrue(item["decided"])
+        with self.assertRaises(ValueError):
+            cat.reconcile_search(item,cmd["challengeId"],Mock(return_value="[]"))
+        expected = dict(originalChallenge=cmd["challengeId"],hash="digest",planId="plan",itemCount=1)
+        self.assertTrue(cat.approval_pending(dict(expected,state="READY",canPublish=True,canDecide=True),expected))
+        for state in ("PUBLISHING","REFRESHING","DONE"):
+            plan = dict(expected,state=state,choice="APPROVED")
+            self.assertFalse(cat.approval_pending(plan,expected))
+            with self.assertRaises(ValueError):
+                cat.approval_pending(dict(plan,hash="other"),expected)
+
     def test_incremental_wait_and_decision(self):
         import prova_catalogo as cat
         doc = self.doc("offers-v2")
@@ -668,6 +711,23 @@ class ReferenceInstallation(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.recovery(old,dict(old,state="DONE",due=None),revoked=True)
 
+    def test_scheduler_lease_and_new_cycle_only_after_due(self):
+        old = dict(state="WAITING",attempts=4,dependency="UDP",due=400,now=100,began=50,
+                   remaining=84000,incidents=0,affected=2,active=0)
+        running = dict(old,state="RUNNING",attempts=5,active=1,now=401)
+        owner = Mock()
+        later = dict(old,attempts=6,due=700,now=402)
+        self.assertEqual(lab.udp_wait(owner,Mock(side_effect=[running,later]),old),later)
+        owner.pause.assert_called_once()
+        with self.assertRaises(ValueError):
+            lab.udp_wait(owner,Mock(side_effect=[running,old]),old)
+        reset = dict(old,state="DONE",attempts=1,began=401,now=402,remaining=86399,due=None)
+        lab.udp_done(old,reset)
+        for bad in (dict(reset,began=399),dict(reset,state="WAITING"),dict(reset,attempts=2),
+                    dict(reset,began=50),dict(reset,now=398)):
+            with self.assertRaises(ValueError):
+                lab.udp_done(old,bad)
+
     def test_saturated_peer_and_gradual_resume(self):
         page = FirstReference().doc("ReferenceQuestionsV1")
         pilot = Mock(practice=("a",page["practiceRef"]))
@@ -683,6 +743,14 @@ class ReferenceInstallation(unittest.TestCase):
             self.assertEqual(lab.saturation(pilot,state),(slow,fast))
             independent.assert_called_once_with(target)
         self.assertEqual(pilot.get.call_count,9)
+        with patch("prova_percorso.receipts"):
+            for due in (99,98):
+                with self.assertRaises(ValueError):
+                    lab.saturation(pilot,Mock(side_effect=[dict(slow,attempts=2,due=99),dict(slow,due=due)]))
+            lab.saturation(pilot,Mock(side_effect=[dict(slow,attempts=2,due=99),slow,fast,slow]))
+            retry = dict(fast,attempts=2,due=123,now=107)
+            state = Mock(side_effect=[slow,fast,dict(slow,active=1,now=106),retry,dict(slow,now=108)])
+            self.assertEqual(lab.saturation(pilot,state),(slow,retry))
         with patch("prova_percorso.receipts"), self.assertRaises(ValueError):
             lab.saturation(pilot,Mock(side_effect=[slow,fast,dict(slow,attempts=5)]))
         done = dict(fast,state="DONE",attempts=2,now=145,due=None)
@@ -1305,7 +1373,8 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(job["needs"], "contratti")
         self.assertTrue(any("artifacts.check_contracts(" in step.get("run", "")
                             for step in doc["jobs"]["contratti"]["steps"]))
-        self.assertEqual(job["timeout-minutes"], 300)
+        self.assertEqual(job["timeout-minutes"], 327)
+        self.assertEqual(next(s["timeout-minutes"] for s in job["steps"] if s.get("name")=="percorso"),68)
         self.assertEqual(set(job["strategy"]["matrix"]["prova"]), {"tls", "funzionale", "estensioni"})
         for branch in ("tls", "funzionale", "estensioni"):
             steps = [s for s in job["steps"] if "matrix." not in s.get("if","") or

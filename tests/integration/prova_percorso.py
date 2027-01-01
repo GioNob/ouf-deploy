@@ -517,7 +517,8 @@ class Pilot:
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
     fields += ["selection","rename_command","renamed"]
     fields += ["exclusion","file_preview","observed","rule_command","rule_receipt","pair"]
-    fields += ["ordinary_reviews"]
+    fields += ["ordinary_reviews","discovery"]
+    discovery = None
     rule_command = rule_receipt = pair = None
     selection = rename_command = renamed = exclusion = file_preview = None
     predecessor = None
@@ -2061,8 +2062,9 @@ def external_review(root, site, refresh, lab, deadline, catalog):
 
     class DiscoveryPilot(Pilot):
         def review(self, ref):
-            view = self.card(ref)
-            self.proof = prova_catalogo.review(self,ref,view["card"],scenarios,lab,started)
+            # Once adoption starts the original card can be closed or replaced.
+            card = None if self.discovery and self.discovery.get("plan") else self.card(ref)["card"]
+            self.proof = prova_catalogo.review(self,ref,card,scenarios,lab,started)
             raise Reviewed
 
     pilot = DiscoveryPilot(root,site,refresh,sample=sample,deadline=deadline)
@@ -2075,7 +2077,10 @@ def external_review(root, site, refresh, lab, deadline, catalog):
     markers = observe_versions(pilot)
     pilot.discover()
     try:
-        pilot.follow()
+        if pilot.discovery:
+            pilot.review(pilot.discovery["ref"])
+        else:
+            pilot.follow()
     except Reviewed:
         version_logs(lab,pilot,markers,since)
         pin = dict(publicationSetId=pilot.catalog["publicationSetId"],
@@ -2124,10 +2129,21 @@ def replace_list(root, site, pilot, phase, refresh, lab, *, target=False):
     return update
 
 
+def path_minutes(site):
+    # Installed practices take up to 12 minutes each. The UDP outage adds up to five.
+    references = first_features.enabled("references")
+    versions = first_features.enabled("csvVersion")
+    lists = 2 if references else 1
+    practices = lists * (2 if versions else 1)
+    if versions and first_features.discovery_v2(first_features.live_catalog(site)):
+        practices += 1
+    return 12 * practices + (5 if references else 0)
+
+
 def run(root, site, refresh, phase, *, lab=None):
     from prova_sentinelle import observe_versions, version_logs
     since = int(time.time())-1
-    pilot = Pilot(root, site, refresh,deadline=time.monotonic()+2280 if lab else None)
+    pilot = Pilot(root, site, refresh,deadline=time.monotonic()+60*path_minutes(site) if lab else None)
     if lab and first_features.enabled("references"):
         pilot.sample.references()
     pilot.resume(root,"base")
@@ -2137,12 +2153,16 @@ def run(root, site, refresh, phase, *, lab=None):
             pilot.references = lab
             pilot.target = lab.companion(root,site,pilot)
         private = observe_versions(pilot)
-    if lab and not pilot.finished:
+    if lab and not {"porta_spenta","riavvio_porta"} <= set(getattr(pilot,"observed",[])):
         from tools.site_profile.catalogues import configuration
         with lab.port_off(root,configuration(site)) as resume:
+            # A saved mark can refer to an earlier outage. Restore this one
+            # even if exercise_public returns its receipt immediately.
             pilot.resume_catalog = resume
+            if "porta_spenta" in getattr(pilot,"observed",[]):
+                resume()
             first = exercise_public(site,phase,pilot,initial=True)
-            if "porta_spenta" not in pilot.observed:
+            if "porta_spenta" not in getattr(pilot,"observed",[]):
                 resume()
                 pilot.mark("porta_spenta")
         pilot.mark("riavvio_porta")
