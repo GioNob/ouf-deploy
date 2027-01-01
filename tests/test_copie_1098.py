@@ -203,10 +203,13 @@ class Guasti(unittest.TestCase):
         self.use(patch.object(cli,"digest_file",return_value=self.pin))
         self.use(patch.object(cli,"cipher"))
         self.use(patch.object(cli,"config",side_effect=cli.read_json))
-        self.use(patch.object(cli.subprocess,"run"))
+        systemd = (b"ActiveState=active\nSubState=waiting\nResult=success\nUnitFileState=enabled\n")
+        self.use(patch.object(cli.subprocess,"run",
+                              return_value=cli.subprocess.CompletedProcess([],0,stdout=systemd)))
         units = self.use(patch.object(services,"install_units"))
         system = self.use(patch.object(services,"run",return_value="enabled"))
-        enabled = self.use(patch.object(services,"enabled"))
+        # Keep the real state check. A double hid a unit type it refused.
+        enabled = self.use(patch.object(services,"enabled",wraps=services.enabled))
         cfg = dict(runner=dict(archive="runner.tgz"),backupRecipient="age1"+"x"*58)
         destinazione.install_backup(dict(generation="test"),cfg)
         enabled.assert_called_once_with(cli.NAME+"-riaccendi.path")
@@ -218,6 +221,10 @@ class Guasti(unittest.TestCase):
         self.assertIn(host.UNITS/(cli.NAME+"-riaccendi.path"),units.call_args.args[0])
         self.assertEqual([x.args[0] for x in enabled.call_args_list],
                          [cli.NAME+"-riaccendi.path",cli.NAME+".timer",cli.NAME+"-controllo.timer"])
+        from scripts.a5 import diagnostics
+        for path in units.call_args.args[0]:
+            if path.parent == host.UNITS:
+                self.assertRegex(path.name,"^"+diagnostics.UNIT_NAME+"$")
         enabled.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             destinazione.install_backup(dict(generation="test"),cfg)

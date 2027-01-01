@@ -140,7 +140,7 @@ def code(value):
 POINT = r"(?:[A-Za-z]{1,40} )?(?:[a-z0-9_.-]{1,64}\.py|install-docker\.sh)(?::[0-9]{1,5})?(?: [a-z0-9_.-]{1,64}\.py:[0-9]{1,5}){0,5}"
 STOP_LINE = (r"([A-Z][A-Z0-9_]{1,59}) · Fase ([a-z0-9-]+) · file .{1,200}? · punto ("+
              POINT+r"|-) · controllo (.{1,512}?) · azione .*")
-UNIT_NAME = r"(?:docker|containerd|ouf-[a-z0-9-]{1,100})\.(?:service|timer|socket)"
+UNIT_NAME = r"(?:docker|containerd|ouf-[a-z0-9-]{1,100}(?:@[a-z0-9-]{1,100})?)\.(?:service|timer|socket|path)"
 STATES = "activating active failed inactive deactivating reloading maintenance".split()
 SUBSTATES = ("auto-restart auto-restart-queued start start-pre start-post running waiting listening elapsed "
              "dead failed exited stop stop-post stop-sigterm condition reload cleaning").split()
