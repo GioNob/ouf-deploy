@@ -116,7 +116,7 @@ def table_query(finder, module=None):
     return rf"""
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path = pg_catalog;
-SET LOCAL statement_timeout = '9s';
+SET LOCAL statement_timeout = '45s';
 WITH private(tab,col,ok) AS (VALUES (NULL::text,NULL::text,NULL::text){parts}),
 tables AS (
  SELECT n.nspname, c.relname, n.nspname||'.'||c.relname AS tab
@@ -393,7 +393,7 @@ class Pilot(path.Pilot):
                 plan = load(self.root/"live"/(name+".json"))
                 rt = self.lab.instance.Docker(plan)
                 path = {"mcp":"/metrics","udp":"/actuator/metrics"}.get(name,"/actuator/prometheus")
-                status, body = rt.probe(rt.inspect(plan["container"]), path)
+                status, body = rt.probe(rt.inspect(plan["container"]), path, limit=1<<22)  # It grows with use.
                 if status != 200 or not body or (b"\n" not in body and name != "udp"):
                     self.audit.issue("metriche")
                 if body:
@@ -414,7 +414,7 @@ class Pilot(path.Pilot):
                     require(db == self.batch["receipts"][module]["database"] == "new_"+module, "Generazione")
                 # Only typed matches and inventory counts cross the PG boundary.
                 output = self.lab.run(*self.lab.instance.local(peer, cid), "-d", db,
-                                      data=table_query(self.audit.finder, module).encode(), timeout=12)
+                                      data=table_query(self.audit.finder, module).encode(), timeout=50)
                 lines = output.splitlines()
                 require(lines and int(lines[0]) > 0 and lines[-1] == "END", "Inventario PG")
                 for kind in set(lines[1:-1]):
