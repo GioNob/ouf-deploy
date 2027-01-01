@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -367,7 +368,7 @@ class Delivery(unittest.TestCase):
         return dict(frame=["frame",0,"ACTIVE",False], external=False, head="new",
                     release=[pin,self.policy["commit"],0,"D-180","new",[ontopia.ONTO],"D-187/v1"],
                     live=live, terms=self.policy["terms"],
-                    run=["run","sha256:gen","DONE",True,True], schemes=schemes)
+                    run=["run","sha256:gen","DONE",True,True,"new"], schemes=schemes)
 
     def test_sealed_after_opening(self):
         from scripts.a5 import services
@@ -416,6 +417,20 @@ class Delivery(unittest.TestCase):
         result = proof()
         self.assertEqual((result["publicationSetId"], result["releaseSetId"], result["eventId"]),
                          ("human", "new", "human-event"))
+        # Semantic then rebuilds the same indices on the publication of the person.
+        row["run"][5] = "human"
+        with self.assertRaises(ValueError):
+            proof()
+        rebuilt = copy.deepcopy(row)
+        for scheme in rebuilt["schemes"]:
+            m = scheme["manifest"]
+            m["publicationSetId"] = "human"
+            m["indexHash"] = scheme["hash"] = ontopia.hash_json({k: v for k, v in m.items() if k != "indexHash"})
+        self.assertEqual(check.reconcile(rebuilt, "tenant", delivery, successor=previous)["publicationSetId"], "human")
+        rebuilt["run"] = None
+        with self.assertRaises(TimeoutError):
+            check.reconcile(rebuilt, "tenant", delivery, successor=previous)
+        row["run"][5] = "new"
         row["preserved"] = False
         with self.assertRaises(ValueError):
             proof()
@@ -580,7 +595,7 @@ class Delivery(unittest.TestCase):
                                 "tenant", delivery)
         # CodelistV2Worker.java:70-89. BLOCKED corrente è riacquisibile, PROFILE_CHANGED non è corrente.
         with self.assertRaises(TimeoutError):
-            check.reconcile(dict(row, run=["run","sha256:gen","BLOCKED",True,False]), "tenant", delivery)
+            check.reconcile(dict(row, run=["run","sha256:gen","BLOCKED",True,False,"new"]), "tenant", delivery)
         self.assertEqual(check.reconcile(row, "tenant", delivery)["phase"], "ACKED")
         self.assertIn("o.last_error", check.HEAD)
         for state in ("BLOCKED", "UNKNOWN"):

@@ -39,8 +39,13 @@ with head as (
  select r.*,p.publication_no from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_set p using(publication_set_id)
  where p.status='PUBLISHED' order by p.publication_no desc limit 1
 ), run as (
- select b.* from ouf_sem.codelist_v2_run b join release using(publication_set_id)
- where b.tenant_id=:'tenant' and b.is_current
+ -- Semantic moves the indices to the newest publication, including one made by a person.
+ -- Until then those of the national release serve, if the generation is the same.
+ select b.*,b.publication_set_id=h.publication_set_id as newest
+ from ouf_sem.codelist_v2_run b cross join head h cross join release r cross join live l
+ where b.tenant_id=:'tenant' and b.is_current and (b.publication_set_id=h.publication_set_id
+   or b.publication_set_id=r.publication_set_id and b.generation='sha256:'||l.generation)
+ order by newest desc limit 1
 )
 select json_build_object(
  'frame',(select json_build_array(configuration_digest,generation,
@@ -85,7 +90,7 @@ select json_build_object(
      select from release r join ouf_sem.semantic_publication_member original using(publication_set_id)
      where original.semantic_id=m.semantic_id and original.revision_id=m.revision_id)
    and m.semantic_id in (select json_array_elements_text(:'terms'::json))),
- 'run',(select json_build_array(id,generation,state,includes_v3,serving) from run),
+ 'run',(select json_build_array(id,generation,state,includes_v3,serving,publication_set_id) from run),
  'schemes',(select json_agg(json_build_object('iri',s.scheme,'version',s.format_version,'state',s.state,
    'reason',s.reason,'hash',s.index_hash,'manifest',convert_from(s.manifest,'UTF8')::json,
    'pages',(select json_agg('sha256:'||encode(sha256(p.content),'hex') order by ordinal)
@@ -259,7 +264,7 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
             and live["catalog_hash"] == hash_json(catalog), "Catalogo vivo incoerente")
     require(set(row["terms"] or []) == set(policy["terms"]), "Termini del perimetro non attivi")
     wait_for(row["run"], "Avvio indici")
-    run, generation, state, third, serving = row["run"]
+    run, generation, state, third, serving, indexed = row["run"]
     # A current BLOCKED run can be claimed again. Retired runs are excluded by is_current.
     require(state in ("PENDING", "BUILDING", "PAUSED", "BLOCKED", "DONE")
             and third is True and generation == "sha256:"+live["generation"], "Generazione indici")
@@ -273,7 +278,7 @@ def reconcile(row, tenant, delivery, *, successor=None, current=None):
         m = dict(scheme["manifest"])
         index = m.pop("indexHash")
         require(m["schemeIri"] == iri and m["contract"] == f"ouf.codelist.manifest.v{version}"
-                and m["generation"] == generation and m["publicationSetId"] == row["release"][4]
+                and m["generation"] == generation and m["publicationSetId"] == indexed
                 and index == scheme["hash"] == hash_json(m) and scheme["pages"]
                 and scheme["pages"] == [p["pageHash"] for p in m["pages"]]
                 and m["conceptCount"] == sum(p["conceptCount"] for p in m["pages"]), "Manifesto o pagine discordanti")
