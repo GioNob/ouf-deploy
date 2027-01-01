@@ -52,7 +52,12 @@ class Supervisor(unittest.TestCase):
         self.addCleanup(self.close)
         self.task = Path("/proc")/str(self.shell.pid)
         end = time.monotonic()+10
-        while [(Path("/proc")/p/"comm").read_text().strip() for p in self.children()[:2]] != ["sleep"]*2:
+        def started():
+            try:
+                return [(Path("/proc")/p/"comm").read_text().strip() for p in self.children()[:2]] == ["sleep"]*2
+            except (FileNotFoundError, ProcessLookupError):  # A short-lived child ended between the two reads.
+                return False
+        while not started():
             self.assertLess(time.monotonic(), end, "programmi non avviati")
             time.sleep(.05)
         time.sleep(1.1)
