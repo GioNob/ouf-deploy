@@ -122,12 +122,19 @@ class Session:
             data = dict(username=user, password=self.password(user))
         raise TimeoutError
 
+    def registered(self):
+        """The chat's own return address. Keycloak refuses any other one before it looks at the scopes."""
+        if not self.callback:
+            row, = self.admin("clients?clientId="+quote(self.clients["human"], safe="")).json()
+            self.callback = next(u for u in row["redirectUris"] if "*" not in u)
+        return self.callback
+
     def authorize(self, scopes, user="amministratore", client="human", callback=None, *, reject=False):
         state = secrets.token_hex(16)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         base = self.issuer+"/protocol/openid-connect/"
-        callback, ident = callback or self.callback, self.clients[client]
+        callback, ident = callback or self.registered(), self.clients[client]
         args = dict(client_id=ident, response_type="code", redirect_uri=callback, state=state,
                     scope=" ".join(["openid", *scopes]), code_challenge=challenge, code_challenge_method="S256")
         reply = parse_qs(urlsplit(self.login(base+"auth?"+urlencode(args), callback, user)).query)
@@ -230,10 +237,7 @@ class People(Session):
         if client == "ths":
             callback = self.public+"/login/oauth2/code/ouf-ths"
         else:
-            if not self.callback:
-                row, = self.admin("clients?clientId="+quote(self.clients["human"], safe="")).json()
-                self.callback = next(u for u in row["redirectUris"] if "*" not in u)
-            callback = self.callback
+            callback = self.registered()
         doc = self.authorize(sorted(scopes), user, client, callback)
         self.issued.append(doc["access_token"])
         return doc

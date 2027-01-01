@@ -59,6 +59,34 @@ REASONS = {"dns-banco": "Preparazione DNS del banco fallita",
            "dipendenza": "manca un file o comando locale", "immagine": "immagine locale assente o diversa",
            "distinta": "verificare distinta e contratti", "supporto": "verificare supporto e impronte"}
 ROLES, CONTAINERS = guest.ROLES, guest.CONTAINERS
+ACCESS, TLS = "Ruoli e permessi", "Certificati"
+# What a machine without practices or data cannot prove. Every other gap stops the rehearsal.
+# With None the reason belongs to the published interface, whatever the name of the item.
+LIMITS = {
+    (ACCESS, "nessuna rotta o strumento di lettura isola questa autorizzazione"): None,
+    (ACCESS, "nessuna lettura pubblica la raggiunge, la prova positiva creerebbe dati"): None,
+    (ACCESS, "nessuna lettura riuscita con dati sintetici"):
+        {"chatbot "+k for k in ("discovery", "analisi", "onboarding", "acquisizioni")},
+    (TLS, "l'ascolto verifica l'autorità comune, il chiamante è provato sulle rotte"): None,
+    (TLS, "nessuna lettura protetta riuscita con certificato e token validi"):
+        {f"applicazione {k} senza certificato" for k in ("onboarding", "semantic", "udp", "ingestion")},
+    (TLS, "nessuna lettura di servizio distingue il certificato"): {"legame token e certificato di authorization"},
+    (TLS, "la distinta non la dichiara, il confronto usa 1.2 come soglia del collaudo"): {"versione TLS minima"},
+    ("Token", "richiederebbe la chiave privata dell'emittente, provato solo con una chiave estranea"):
+        {"emittente diverso con firma valida"},
+    ("Token", "respinto con 403, ma il token differisce anche per attore e scope"):
+        {"destinatario diverso, emesso da IAM, su MCP"},
+    ("Token", "nessuna lettura ammessa da usare come confronto"): {"token non validi su Gateway"},
+    ("Deposito e reti", "ascolto non dichiarato fuori dall'interfaccia locale"): {"porta host udp 68"},
+    ("Segreti", "non lette, la prova copre registri, righe di comando e configurazione dei contenitori"):
+        {"memoria dei processi e copie di sicurezza"},
+    ("Percorso umano", "Installazione e rifiuti. Pratica visibile e lotto UDP esclusi"): {"percorso completo"}}
+
+
+def declared(row):
+    area, point, status, reason = row
+    names = LIMITS.get((area, reason), ())
+    return status == "non verificabile" and (names is None or point in names)
 
 
 def diagnosis(value):
@@ -343,6 +371,11 @@ class Bench:
                             and all(type(t) is str and len(t) <= 300 and t.isprintable() for t in row)
                             for row in doc["righe"]))
                 self.audit["righe"] = [" · ".join(row) for row in doc["righe"]]
+                if probing and code == 3:
+                    left["estranee"] = sorted({" · ".join(row) for row in doc["righe"] if not declared(row)})
+                    self.audit.update(left)
+                    if not left["estranee"]:
+                        return 0
             if code == 2:
                 self.save(result="errore")
             return code

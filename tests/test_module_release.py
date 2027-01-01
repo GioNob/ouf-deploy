@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools"), *(str(ROOT / "tools" / folder) f
                 ("privileged_executor", "semantic_provider_r3", "semantic_application_cutover"))]
 
 from tools.module_release.contract import ENTRY, Held
-from tools.module_release import docker
+from tools.module_release import docker, frame
 from tools.module_release.frame import merge_image
 from tools.module_release.operation import apply, migrate, plan
 from tools.module_release.transport import select
@@ -688,6 +688,20 @@ class ReleaseTest(unittest.TestCase):
             migrate(self.p, approved, staged["migrationSha256"], self.rt)
         self.assertNotIn("signal:2", self.rt.events)
         self.assertFalse((self.root / approved / "migration-review-consumed.json").exists())
+
+    def test_engine_restart_does_not_change_the_signed_frame(self):
+        """Seen on Engine 29: after a power cut three absent lists come back empty."""
+        adapter = docker.Docker(self.p)
+        host = dict(Dns=None, DnsOptions=None, DnsSearch=None, Memory=5)
+        doc = dict(self.rt.docs[OLD], HostConfig=host)
+        def signed(**change):
+            with patch.object(adapter, "api", return_value=dict(doc, HostConfig=dict(host, **change))):
+                return frame.immutable(adapter.inspect(OLD))
+        self.assertEqual(signed(Dns=[], DnsOptions=[], DnsSearch=[]), signed())
+        self.assertNotEqual(signed(Dns=["192.0.2.1"]), signed())
+        self.assertNotEqual(signed(Memory=6), signed())
+        with patch.object(adapter, "api", return_value=None):
+            self.assertIsNone(adapter.inspect(OLD, missing=True))
 
     def test_dedicated_migration_before_signal(self):
         dedicated_profile(self.p)

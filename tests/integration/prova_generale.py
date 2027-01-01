@@ -299,6 +299,8 @@ def install_tls(root, draft):
     producers = foundation.token_units(files)
     units = set(tls_units(files, json.loads(tls)["rows"])) | producers
     put(root/"new/tls.json", tls)
+    # A5 keeps here the table it installed. The final batch renders it again and its pin differs.
+    put(root/"new/journal/servizi.json", machine.seed.canonical(dict(done=dict(certificati=d213.sha(tls)))))
     put(root/"clock.py", (HERE/"prova_orologio_tls.py").read_bytes())
     put(root/"ouf-certificati", approved("ouf-certificati"), mode=0o700)
     lib = Path("/usr/libexec/ouf")

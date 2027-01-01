@@ -201,6 +201,17 @@ def frame_mounts(doc):
     return doc["Mounts"]
 
 
+def settled(doc):
+    """Engine 29 stores an absent DNS list as null, and returns [] once it has been restarted.
+
+    Read both as null, otherwise a container nobody touched stops matching its own signed frame.
+    """
+    host = doc.get("HostConfig") if isinstance(doc, dict) else None
+    if host:
+        host.update({key: None for key in ("Dns", "DnsOptions", "DnsSearch") if host.get(key) == []})
+    return doc
+
+
 def immutable(doc):
     """Signed across starts. Endpoint and sandbox IDs are allocated at START."""
     networks = {name: [ep["NetworkID"], ep["IPAddress"], aliases(ep, doc["Id"])]

@@ -10,6 +10,10 @@ import stat
 import subprocess
 import time
 
+if __package__ == "platform_restart":  # Installed archive, as in identity.py.
+    from module_release.frame import settled
+else:
+    from ..module_release.frame import settled
 from .profile import HEX, Held, custody, require, safe_socket, supervised_gate
 
 # A header followed by one record per endpoint. IPAMConfig survives stop.
@@ -172,7 +176,7 @@ class Docker:
         # The compact journal owns the other fields of the API 1.44 snapshot.
         require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
         raw = self.command("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid)
-        return dict(zip(BASELINE_FIELDS, json.loads(raw), strict=True))
+        return settled(dict(zip(BASELINE_FIELDS, json.loads(raw), strict=True)))
 
     def image_defaults(self, image):
         require(isinstance(image, str) and image.startswith("sha256:") and HEX.fullmatch(image[7:]),

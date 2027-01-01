@@ -489,6 +489,10 @@ class GatedRestartTests(unittest.TestCase):
                              dict(Id=cid, Image=img, Config={"Cmd": ["java"]}, HostConfig={},
                                   Mounts=[], Path="/bin/sh", Args=[]))
             self.assertEqual(engine.image_defaults(img)["Cmd"], ["java"])
+        emptied = dict(Dns=[], DnsOptions=[], DnsSearch=[], GroupAdd=[])
+        with patch.object(engine, "command", return_value=json.dumps([cid, img, {}, emptied, [], "/bin/sh", []])):
+            self.assertEqual(engine.release_frame(cid)["HostConfig"],
+                             dict(Dns=None, DnsOptions=None, DnsSearch=None, GroupAdd=[]))
         self.assertEqual([call.args for call in command.call_args_list], [
             ("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid),
             ("image", "inspect", "--format", IMAGE_LAUNCH, img),

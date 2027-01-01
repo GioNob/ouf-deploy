@@ -354,7 +354,7 @@ class Pilot(path.Pilot):
         require(receipts.keys() == self.batch["readers"].keys() == PROFILES.keys(), "Inventario lettori")
         # The laboratory keeps its plan in its own folder, an installed site in the journal.
         plans = [p for p in (self.root/"new/servizi/prova.json", self.root/"new/journal/servizi.json") if p.exists()]
-        require(len(plans) == 1, "Piano dei servizi")
+        require(plans, "Piano dei servizi")
         plan = load(plans[0])["plan"]
         for role, row in self.batch["readers"].items():
             actual = labels[receipts[role]["cid"]]

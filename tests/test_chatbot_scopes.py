@@ -133,6 +133,19 @@ class Connector(unittest.TestCase):
                 with self.assertRaises(Drift):
                     session.authorize([CONNECT, PRIVATE], reject=True)
 
+    def test_first_question_already_uses_the_registered_return_address(self):
+        session = people.Session.__new__(people.Session)
+        session.issuer, session.callback, session.clients = ISSUER, None, {"human":"chat"}
+        session.admin = Mock(return_value=Mock(json=lambda:[dict(redirectUris=["https://chat.test/*", PUBLIC])]))
+        def redirect(url, callback, *args):
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual((callback, query["redirect_uri"]), (PUBLIC, [PUBLIC]))
+            return PUBLIC+"?state="+query["state"][0]+"&error=invalid_scope"
+        session.login = redirect
+        for _ in range(2):
+            session.authorize([CONNECT, PRIVATE], reject=True)
+        session.admin.assert_called_once()
+
     def probe(self, *, refusal="correct", missing=False, error=False):
         obj = prove_access.Access.__new__(prove_access.Access)
         obj.declared = None

@@ -136,7 +136,9 @@ def services(root, batch, names, *, scratch=None):
             original = seed.decode((root/"machine.json").read_bytes())
             pins = {name:checked_file(root/"inbox"/name, mode=0o600) for name in ("ca.pem","truststore")}
             require(pins == original["files"], "Verificare le ancore iniziali del lettore")
-            verify_trust(root, original["generation"], pins, batch["access"]["files"]["tls.json"])
+            # The installed table comes from the draft. The final batch describes a later rendering of it,
+            # so only the installation journal knows which bytes were approved.
+            verify_trust(root, original["generation"], pins, None)
         addr = address(batch)
         # psql runs under the same uid. No named password file survives a killed installer.
         anonymous = sys.platform == "linux"

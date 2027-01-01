@@ -230,6 +230,16 @@ class Scenario(unittest.TestCase):
             state.write_text(json.dumps(json.loads(state.read_bytes()) | dict(synthetic=True)))
             self.assertEqual(self.cli("collaudo", "prova", rc=2)["collaudo"]["righe"], [" · ".join(row)])
             self.assertEqual(self.cli("collaudo", rc=2)["collaudo"]["righe"], [" · ".join(row)])
+            limit = ["Certificati", "applicazione udp senza certificato", "non verificabile",
+                     "nessuna lettura protetta riuscita con certificato e token validi"]
+            doc = dict(conteggi=[[1,0,1]]*9, attese=0, incomplete=1, righe=[limit])
+            ssh.return_value = (3, json.dumps(doc))
+            self.assertEqual(self.cli("collaudo", "prova")["collaudo"]["estranee"], [])
+            for change in ({1:"applicazione mcp senza certificato"}, {3:"HTTP 400"}, {0:"Rotte"}):
+                other = [change.get(i, v) for i, v in enumerate(limit)]
+                ssh.return_value = (3, json.dumps(doc | dict(righe=[limit, other])))
+                result = self.cli("collaudo", "prova", rc=3)["collaudo"]
+                self.assertEqual(result["estranee"], [" · ".join(other)])
             row[1] = "NEVER_RENDER\n"
             ssh.return_value = (2, json.dumps(doc))
             self.assertNotIn("NEVER_RENDER", str(self.cli("collaudo", "prova", rc=2)))

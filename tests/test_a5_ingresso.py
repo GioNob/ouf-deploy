@@ -725,6 +725,27 @@ class Ingresso(unittest.TestCase):
                     self.fail("partial grant")
             self.assertEqual([c.args[1] for c in revoke.call_args_list],list(names)+list(reversed(names)))
 
+    def test_reader_after_authority_change_uses_the_installed_table(self):
+        """The final batch renders the TLS table again. Only the journal pins the installed one."""
+        from scripts.a5 import machine
+        from tools.cert_autorenew import trust
+        pins = {"ca.pem":"a"*64, "truststore":"b"*64}
+        for name in ("inbox","journal"):
+            (self.work/name).mkdir()
+        (self.work/"machine.json").write_bytes(machine.seed.canonical(dict(generation="test", files=pins)))
+        (self.work/"giornale.json").write_text(json.dumps(dict(caSha256="c"*64)))
+        batch = dict(instanceReceipt=dict(container="db"), access=dict(files={"tls.json":"final"}))
+        with patch.object(lettura,"revoke"), patch.object(lettura,"address",side_effect=TimeoutError), \
+                patch.object(lettura.ontopia,"file_hash",side_effect=["new","initial"]), \
+                patch.object(machine,"checked_file",side_effect=lambda p,**_:pins.get(p.name) if "inbox" in p.parts else "new"), \
+                patch.object(machine,"private_directory"), patch.object(machine,"tls_directory",return_value=self.work), \
+                patch.object(machine.seed,"private_record",return_value=dict(done=dict(certificati="installed"))), \
+                patch.object(trust,"verify_site") as verify:
+            with self.assertRaises(TimeoutError):
+                with lettura.service(self.work,batch,"semantic","catalog",scratch=self.work):
+                    self.fail("reader opened")
+        verify.assert_called_once_with(self.work,"test","installed",pins["ca.pem"],dict(caSha256="c"*64))
+
     def test_closes_sessions_in_every_format_of_the_issuer(self):
         from scripts.a5 import ingresso
         for ident in ("Pu4QSNkRinop2qRtAOiy97lz","8ba61cd9-bb5b-4e70-8cec-dee8c70ba439"):

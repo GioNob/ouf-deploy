@@ -15,6 +15,7 @@ import time
 from urllib.parse import quote
 
 from .contract import ENTRY, Held, candidate_command, require, verify_labels
+from .frame import settled
 from .postgres import database_snapshot
 from . import supervised_gate
 
@@ -128,7 +129,7 @@ class Docker:
             connection.close()
 
     def inspect(self, identity, *, missing=False):
-        return self.api("GET", "/containers/" + quote(identity, safe="") + "/json", missing=missing)
+        return settled(self.api("GET", "/containers/" + quote(identity, safe="") + "/json", missing=missing))
 
     def load(self, archive, package, *, guard=None):
         from .operation import before_effect
