@@ -18,7 +18,7 @@ import rotation
 import site_profile as site
 import stores
 from common import need, file, private_dir, sync_dir
-from main import atomic_json, read_json, utc_now, metadata, WINDOW_NAME
+from main import atomic_json, read_json, utc_now, metadata, trust_hashes, WINDOW_NAME
 
 
 @contextmanager
@@ -323,6 +323,8 @@ def cycle(ctx, result, profile_hash, pending, timing):
         if authority:
             for row in clients.values():
                 confirm(row, mode)
+            if tx["phase"] == m.SINGLE:
+                tx["retirement"] = dict(runId=tx["runId"], files=trust_hashes())
             if tx["phase"] == m.PROVE:
                 def verify():
                     need(observed()[0] == tx["next"] and
@@ -414,6 +416,8 @@ def cycle(ctx, result, profile_hash, pending, timing):
                   served=metadata(*observed()), reason=None, caRenewed=authority and tx["phase"] == m.HOLD)
     if authority:
         result["caPhase"] = tx["phase"]
+        if tx["phase"] == m.DONE and "retirement" in tx:
+            result["retirement"] = tx["retirement"]
     if tx["phase"] in m.TERMINAL:
         if window.exists():
             private_dir(window)
