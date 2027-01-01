@@ -584,7 +584,7 @@ class Pilot(path.Pilot):
             raise
         except Exception as exc:
             # Nothing was withdrawn: waiting for it would only hide the reason.
-            print("Ritiro non riuscito", type(exc).__name__, flush=True)
+            print("Motivo Ritiro non riuscito", type(exc).__name__, flush=True)
             self.audit.issue("ths_righe", "stato")
             self.checkpoint()
             return

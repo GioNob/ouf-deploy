@@ -1108,22 +1108,25 @@ from pathlib import Path
 from tools.ontopia_egress import live
 with open("/run/"+live.f.UNIT+".lock", "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    print("Porta avviso", (live.ROOT/"alert").exists())
+    print("Motivo Porta avviso", (live.ROOT/"alert").exists())
     for action in ("refresh", "verify"):
         try:
             live.run(action)
-            print("Porta", action, "riuscita")
+            print("Motivo Porta", action, "riuscita")
         except Exception as error:
             for frame in traceback.extract_tb(error.__traceback__)[-4:]:
-                print("Porta", action, Path(frame.filename).name, frame.lineno, type(error).__name__)
+                print("Motivo Porta", action, Path(frame.filename).name, frame.lineno, type(error).__name__)
 """
     env = dict(os.environ,PYTHONPATH=load(root/"lock.json")["sources"]["gateway"],
                DOCKER_HOST="unix:///var/run/docker.sock")
     try:
         out = subprocess.run([sys.executable,"-B","-c",probe],env=env,timeout=100,capture_output=True,text=True,
-                             cwd=Path(__file__).resolve().parents[2]).stdout
+                             cwd=Path(__file__).resolve().parents[2])
+        # Without output the probe itself failed. Only the error type, never the message.
+        last = (out.stderr.strip().splitlines() or [""])[-1].partition(":")[0]
+        out = out.stdout.strip() or "Motivo Porta diagnosi "+re.sub(r"[^A-Za-z0-9_.]","",last)[:60]
     except (OSError, subprocess.SubprocessError) as error:
-        out = "Porta diagnosi "+type(error).__name__
+        out = "Motivo Porta diagnosi "+type(error).__name__
     print(out,flush=True)
 
 
@@ -2486,7 +2489,7 @@ def main():
                 if first_features.live_catalog(site):
                     from tools.site_profile.catalogues import configuration
                     catalog_ready(root,configuration(site))
-                    print("Porta dei cataloghi pronta",when,flush=True)
+                    print("Motivo Porta dei cataloghi pronta",when,flush=True)
             port("prima del cambio di chiavi")
             src = Installed(root, bench=True)
             with rotation(src, Lab(root, site), Patience()):

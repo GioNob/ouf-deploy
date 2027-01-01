@@ -442,7 +442,7 @@ def rejected_arguments(name, args, result):
                 if isinstance(invalid,dict) and isinstance(invalid.get(kind),list)}
     tool = name if name in TOOLS | {"urban.object.related_search","semantic.propose",
                                     "semantic.review.prepare","semantic.approval.request","codelist.doubt.count"} else "-"
-    print("INVALID_TOOL_ARGUMENTS",json.dumps(dict(tool=tool,fields=names(args),invalidArguments=problems)),flush=True)
+    print("Motivo INVALID_TOOL_ARGUMENTS",json.dumps(dict(tool=tool,fields=names(args),invalidArguments=problems)),flush=True)
 
 
 def poll_delay(*sources):
@@ -786,7 +786,7 @@ class Pilot:
             args = dict(cursor=cursor)
         missing = sorted({UPLOAD, READ, DECIDE, SEARCH, WAIT} - self.tools)
         if missing:
-            print("Strumenti assenti", *missing, "su", len(self.tools), flush=True)
+            print("Motivo Strumenti assenti", *missing, "su", len(self.tools), flush=True)
         require(not missing, "Manifesto CSV")
         self.mark("login")
 
@@ -1413,7 +1413,7 @@ class Pilot:
         result = self.rpc("tools/call", name=step["tool"], arguments=step["arguments"])
         body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
         nxt = body.get("next") or {}
-        print("Chat", step["tool"], *(body.get("code"),nxt.get("action"),nxt.get("reasonCode"),nxt.get("tool")), flush=True)
+        print("Motivo Chat", step["tool"], *(body.get("code"),nxt.get("action"),nxt.get("reasonCode"),nxt.get("tool")), flush=True)
         # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
         self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
         return poll_delay(body,nxt)
@@ -1485,7 +1485,7 @@ class Pilot:
             seen = ("riapertura" if reopen else "chat", name, body.get("code"), nxt.get("action"), nxt.get("reasonCode"))
             if seen != self.told_step:
                 # Names and codes only, once per change: an endless wait must say what it waits for.
-                print("Chat", *seen, flush=True)
+                print("Motivo Chat", *seen, flush=True)
                 self.told_step = seen
             if self.sample.terms and self.approved:
                 self.chat_counts(nxt.get("userMessage") or "")

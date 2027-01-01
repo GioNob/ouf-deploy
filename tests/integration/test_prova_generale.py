@@ -1,6 +1,8 @@
 """Offline only. No engine, network, PKI or credentials."""
 from pathlib import Path
+import ast
 import contextlib
+import re
 import io
 import json
 import os
@@ -1403,11 +1405,15 @@ class FirstInstall(unittest.TestCase):
 
     def test_catalog_fault_names_the_point(self):
         with patch.object(lab,"load",return_value=dict(sources=dict(gateway="/g"))), \
-                patch.object(lab.subprocess,"run",return_value=Mock(stdout="Porta verify live.py 171 RuntimeError")) as run, \
+                patch.object(lab.subprocess,"run",return_value=Mock(stdout="Motivo Porta verify live.py 171 RuntimeError",stderr="")) as run, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             lab.catalog_fault(Path("/lab"))
             compile(run.call_args.args[0][-1],"sonda","exec")
             self.assertIn("live.py 171",out.getvalue())
+            run.return_value = Mock(stdout="",stderr="Traceback\nImportError: PRIVATE /path")
+            lab.catalog_fault(Path("/lab"))
+            self.assertIn("Motivo Porta diagnosi ImportError",out.getvalue())
+            self.assertNotIn("PRIVATE",out.getvalue())
             run.side_effect = subprocess.TimeoutExpired("x",1)
             lab.catalog_fault(Path("/lab"))
             self.assertIn("TimeoutExpired",out.getvalue())
@@ -1864,6 +1870,24 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("$step == sentinelle || $step == estensioni",script)
         self.assertIn("^(funzionale|estensioni)$",script)
         self.assertIn("^(controlla|percorso|sentinelle|estensioni)$",script)
+
+    def test_every_printed_line_survives_the_ci_filter(self):
+        # GitHub keeps only the lines that prova_step.sh knows. A diagnosis with another start is lost in silence.
+        script = (lab.HERE/"prova_step.sh").read_text(encoding="utf-8")
+        allowed = re.search(r"grep --line-buffered -E '(.*)'$",script,re.M)[1]
+        # Handled by awk, or the plain repetition of what the exit code already says.
+        other = {"Misura","Fine","ouf-salute","Cambio","Ricevute","Attesa,"}
+        lost = []
+        for name in ("prova_generale","prova_percorso","prova_sentinelle","prova_catalogo"):
+            for node in ast.walk(ast.parse((lab.HERE/(name+".py")).read_text(encoding="utf-8"))):
+                if not (isinstance(node,ast.Call) and getattr(node.func,"id","") == "print" and node.args):
+                    continue
+                first = node.args[0].values[0] if isinstance(node.args[0],ast.JoinedStr) else node.args[0]
+                if isinstance(first,ast.Constant) and isinstance(first.value,str) and first.value.split():
+                    word = first.value.split()[0]
+                    if word not in other and not re.search(r"(?:\||\()"+re.escape(word)+r"(?:[ |)]|$)",allowed):
+                        lost.append((name,node.lineno,word))
+        self.assertEqual(lost,[])
 
     def test_permessi_window_and_refresh(self):
         workflow = (lab.REPO/".github/workflows/prova-generale.yml").read_text()
