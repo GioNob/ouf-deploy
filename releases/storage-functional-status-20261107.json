@@ -5,6 +5,22 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "certificateInterruption1422": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "interruptedCases": 28,
+    "pythonPassed": 207,
+    "pythonFailed": [
+      "test_platform_restart.PlatformTests.test_delivery_pin_matches_current_commit"
+    ],
+    "launcherCommit": "99dafe008c22610c894fe8a445af1860b09539ee",
+    "isolatedKeytool": [
+      "standard",
+      "recovery"
+    ],
+    "simulatedRenewalResumed": true,
+    "liveVerified": false
+  },
   "certificateRotation1419": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

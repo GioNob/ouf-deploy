@@ -66,6 +66,7 @@ class ReleaseError(Held):
             "unpublished-plan": "piano incompleto, verificare il journal A2",
             "pointer": "pubblicazione READY in attesa, completare il rilascio con A2",
             "executor-lock": "esecutore A2 occupato, attendere la fine dell’operazione",
+            "tls-read": "lettura TLS temporaneamente indisponibile, riprovare",
             "module-lock": "lock del modulo presente, attendere o riconciliare il rilascio A2",
             "ready-pointer": "puntatore READY non aggiornato, verificare la pubblicazione A2",
             "cid": "CID diverso dalla generazione attesa, riconciliare il rilascio e la fotografia",
@@ -296,7 +297,7 @@ def installed_mounts(profile, stamp, facts, *, destination=False):
     if not os.path.lexists(journal):
         return binds, local
     log = read(journal)
-    if "caSha256" not in log:
+    if "caSha256" not in log and "old" not in log["items"].get("ca", {}):
         return binds, local
     from tools.cert_autorenew import trust
     for path in (ca, store, root/"tls.json"):
@@ -306,8 +307,8 @@ def installed_mounts(profile, stamp, facts, *, destination=False):
     table_pin = read(root/"journal/servizi.json")["done"]["certificati"]
     current = {path: (path.lstat(), sha(trust.read(path))) for path in (ca, store)}
     try:
-        trust.verify_site(root, generation, table_pin, pins["ca.pem"], log)
-    except (ValueError, KeyError) as error:
+        trust.verify_site(root, generation, table_pin, pins["ca.pem"], log, folder=journal.parent)
+    except (ValueError, KeyError, TypeError, FileNotFoundError) as error:
         if read(journal) != log:
             raise TimeoutError from error
         raise Held("INSTALL_MOUNT_DRIFT") from None
@@ -421,6 +422,8 @@ def install_gate(identity, state, profile, name, live, docker, context):
     try:
         history.install_materials(profile, plan, installed["planSha256"], cid, mounts, networks,
                                   ancestors=ancestors, physical=installed_mounts if "generation" in docker.cfg else None)
+    except TimeoutError:
+        raise OpenTransaction("tls-read") from None
     except history.Held as error:
         raise Held(str(error)) from None
     context.update(planSha256=stamp, terminal="receipt.json")

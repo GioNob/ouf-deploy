@@ -65,15 +65,14 @@ class Authority(unittest.TestCase):
         self.end = 100*ca.DAY
         (self.home/"ca.pem").write_bytes(b"old")
 
-    def test_rotated_install_mounts(self):
-        from tools.cert_autorenew import trust
+    def mount_fixture(self):
         from tools.module_release import frame_spec, install_operation, public_output
         from tools.platform_restart import identity
         from tools.site_profile import d213
         from scripts.a5 import sito_freddo as cold
         root = self.home
         binds = []
-        pins = {"ca.pem":self.pin, "truststore":self.pin}
+        pins = {"ca.pem":self.pin, "truststore":ca.digest(b"old")}
         (root/"truststore").write_bytes(b"old")
         site = dict(root=str(root), files=pins, iamHost="iam", iamPort=443, realm="site",
                     domain="lab", gatewayPort=443, audience="app")
@@ -126,6 +125,70 @@ class Authority(unittest.TestCase):
         adapters.save(root/"tls.json", self.table)
         (root/"journal").mkdir()
         adapters.save(root/"journal/servizi.json", dict(done=dict(certificati=ca.digest((root/"tls.json").read_bytes()))))
+        return boot, policy
+
+    def test_interrupted_mounts(self):
+        from itertools import product
+        from tools.cert_autorenew import trust, model
+        from tools.platform_restart import identity
+        from scripts.a5 import sito_freddo as cold
+        root = self.home
+        old, new, fresh = [b"-----BEGIN CERTIFICATE-----\n"+v+b"\n-----END CERTIFICATE-----\n"
+                           for v in (b"YQ==", b"Yg==", b"Yw==")]
+        self.pin = self.table["inventory"]["caSha256"] = ca.digest(old)
+        (root/"ca.pem").write_bytes(old)
+        boot, policy = self.mount_fixture()
+        folder = root/"ouf-test-tls"
+        folder.mkdir()
+        (folder/"previous.pem").write_bytes(old)
+        (folder/(ca.digest(new)+".pem")).write_bytes(new)
+        dual = old+new
+        tx = dict(role="ca", binding=ca.binding(self.table), old=self.pin, new=ca.digest(new), dual=ca.digest(dual))
+        prior = dict(role="ca", binding=tx["binding"], old=self.pin, expired=[tx["new"]], priorPins=[tx["dual"]])
+        next_tx = dict(prior, new=ca.digest(fresh), dual=ca.digest(dual+fresh))
+        entries = self.enterContext(patch.object(trust, "store_entries"))
+        for phase, state, start, end in (
+                (ca.TRUST, tx, old, dual), (ca.REMOVE, tx, dual, new), (ca.UNDO, tx, dual, old),
+                (model.REPLACE, tx, dual, new), (ca.CREATE, prior, dual, new), (ca.PRODUCE, next_tx, dual, new),
+                (ca.TRUST, next_tx, dual, dual+fresh)):
+            (folder/"successor.pem").write_bytes(fresh if state is next_tx else new)
+            log = dict(items=dict(ca=dict(state, phase=phase, sealed=phase in (ca.REMOVE, model.REPLACE))))
+            if start != old:
+                log["caSha256"] = ca.digest(start)
+            adapters.save(folder/"giornale.json", log)
+            for pem, store in product((start, end), repeat=2):
+                with self.subTest(phase=phase, pem=len(pem), store=len(store)):
+                    adapters.atomic(root/"ca.pem", pem)
+                    adapters.atomic(root/"truststore", store)
+                    entries.return_value = {ca.digest(k) for raw,k in ((old,b"a"),(new,b"b"),(fresh,b"c")) if raw in store}
+                    boot()
+                    cold.module_mounts(policy, [root])
+                    entries.return_value.add(ca.digest(b"extra"))
+                    with self.assertRaises(identity.Held):
+                        boot()
+            with self.assertRaises(TimeoutError):
+                trust.transition(self.table, log, ca.digest(start))
+            outside = next(raw for raw in (old, new, fresh) if raw not in (start, end))
+            entries.return_value = {ca.digest({old:b"a", new:b"b", fresh:b"c"}[outside])}
+            with self.assertRaises(identity.Held):
+                boot()
+            (root/"ca.pem").write_bytes(outside)
+            with self.assertRaises(identity.Held):
+                boot()
+        (root/"ca.pem").write_bytes(dual)
+        entries.return_value = {ca.digest(b"a"), ca.digest(b"b")}
+        for field in ("old", "new", "dual", "binding", "priorPins", "expired"):
+            log["items"]["ca"] = dict(next_tx, phase=ca.TRUST, **{field:"0"*64})
+            adapters.save(folder/"giornale.json", log)
+            with self.assertRaises(identity.Held):
+                boot()
+
+    def test_rotated_install_mounts(self):
+        from tools.cert_autorenew import trust
+        from tools.platform_restart import identity
+        from scripts.a5 import sito_freddo as cold
+        root = self.home
+        boot, policy = self.mount_fixture()
         self.simulate()
         create = ca.custody.side_effect
         new = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
