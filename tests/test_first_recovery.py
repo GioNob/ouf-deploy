@@ -744,7 +744,9 @@ with patch.object(profile, 'unit_custody'), patch.object(profile.stat, 'S_IMODE'
         archive = self.root/"platform.pyz"
         archive.write_bytes(install.archive(recovery=True))
         subprocess.run([sys.executable, "-I", "-B", "-c",
-                        "import sys; sys.path.insert(0,sys.argv[1]); from platform_restart.mirror import ordered",
+                        "import sys; sys.path.insert(0,sys.argv[1]); from platform_restart.mirror import ordered; "
+                        "from tools.cert_autorenew import trust, manager; from tools.cert_autorenew.issue import certs; "
+                        "from stores import listed",
                         str(archive)], check=True)
 
     def test_only_successful_start_receipt_goes_to_enable(self):

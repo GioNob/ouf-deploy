@@ -247,6 +247,17 @@ class Controller:
         if "recovery" in self.installed and "generation" in self.installed:
             self.cfg = identity.current_generation(self.installed)
 
+    def resolve_gate(self, gate, name, target, context, resume):
+        delays = iter(self.cfg.get("bootRetryDelaysSeconds", (0,)))
+        while True:
+            try:
+                return identity.resolve(gate, name, target, self.docker, context, locked=True, resume=resume)
+            except identity.OpenTransaction as error:
+                delay = next(delays, None)
+                if error.residue != "tls-read" or delay is None:
+                    raise
+                self.sleep(delay)
+
     def plan(self, action, *, recovering=None, private_opening=None):
         self.refresh_generation()
         if action == "start" and "ontopia" in self.cfg.get("recovery", {}):
@@ -335,7 +346,7 @@ class Controller:
                             if private_opening is not None and action == "start":
                                 # Ephemeral A5 admission, never part of a boot profile or gate witness.
                                 gate = dict(gate, privateOpening=private_opening)
-                            gate = identity.resolve(gate, name, target, self.docker, context, locked=True, resume=resume)
+                            gate = self.resolve_gate(gate, name, target, context, resume)
                         except Held as error:
                             if isinstance(error, identity.OpenTransaction):
                                 context["residual"] = error.residue

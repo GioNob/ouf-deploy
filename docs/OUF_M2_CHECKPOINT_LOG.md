@@ -1989,3 +1989,19 @@ troncato e uscita anomala senza OOM. Il boot ricontrolla il piano e riprova con 
 Riprodotto il rifiuto di MCP e corretto il piano della destinazione. Verificati 272 invii sul kernel locale.
 Con i sorgenti locali 254 prove superate e una saltata per i permessi Linux.
 Banco e servizi invariati. La verifica funzionale dei due ordini resta aperta.
+
+## 1 gennaio 2027 - Task 1419, rinnovo dei certificati e versioni dei moduli
+
+Riprodotti in locale il rifiuto dei file TLS ruotati e quello del nuovo contenitore UDP.
+Le prove verificano anche il ritorno automatico, la ripresa dopo un timeout e il rifiuto
+di una firma alterata. Nessun accesso alla macchina. Resta da provare il ciclo completo sul banco.
+
+## 1 gennaio 2027 - Task 1422, riaccensione durante il cambio della CA
+
+Prima della correzione 24 letture in attesa e 4 rifiuti alla prima rotazione. Dopo la correzione
+tutte le 28 combinazioni passano sia in riaccensione sia in copia. Simulati lo stacco dopo il
+truststore, il timeout di keytool e il cambio del giornale. Un solo segnale di avvio e rinnovo
+concluso nei cicli ordinari. Verificati con Python isolato e keytool locale entrambi gli archivi.
+Nelle otto suite 207 prove superate su 208. Il riferimento 99dafe008 dei due avviatori differisce
+da HEAD d4559dabf per identity.py, install.py e history.py. Nessun aggiornamento della consegna.
+Restano da verificare sulla macchina lo stacco, le connessioni TLS dei servizi e la copia a freddo.

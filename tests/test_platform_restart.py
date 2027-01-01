@@ -1137,6 +1137,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("attendere", result["message"])
         self.assertEqual(self.engine.trace, [])
 
+    def test_boot_retries_tls_observation(self):
+        resolve = identity.resolve
+        failures = [identity.OpenTransaction("tls-read"), identity.OpenTransaction("tls-read")]
+        def observe(*args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return resolve(*args, **kwargs)
+        with patch.object(identity, "resolve", observe):
+            result = self.ctrl.run("boot", "start", boot_id=str(uuid.uuid4()))
+        self.assertEqual(result["status"], "SUCCEEDED", result)
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
+
     def test_dynamic_and_static_profile_contract(self):
         cfg = configuration()
         member = cfg["levels"][0]["containers"][0] = gated_member()

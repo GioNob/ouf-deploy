@@ -2,6 +2,17 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1422, stacco durante il cambio della CA.
+Riaccensione e copia riconoscono i due file TLS anche tra le scritture registrate nel giornale.
+Le prove locali verificano la ripresa del rinnovo e il nuovo tentativo dopo una lettura temporaneamente fallita.
+La verifica di consegna resta aperta. Gli avviatori indicano 99dafe008, precedente al task 1419.
+Dopo la revisione della consegna restano da provare lo stacco e la copia a freddo sulla macchina.
+
+1 gennaio 2027 - Task 1419, rinnovo dei certificati dopo un aggiornamento.
+Riaccensione, copia e ripristino verificano la rotazione della CA e del truststore nel giornale del sito.
+Il rinnovo controlla la versione attiva con la stessa cronologia e le stesse firme della riaccensione.
+Resta da provare su macchina la sequenza completa con una seconda copia e un nuovo aggiornamento.
+
 1 gennaio 2027 - [Task 1389, collegamenti fra elenchi](OUF_COLLEGAMENTI_1389.md).
 Corretto il piano della chiave materiale e verificati localmente 272 invii con MCP.
 La suite con i sorgenti locali ha superato 254 prove, una saltata per i permessi Linux.

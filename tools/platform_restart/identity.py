@@ -21,6 +21,7 @@ EXECUTOR = Path("/opt/ouf-a2")
 RECEIPTS = Path("/var/lib/ouf-platform/receipts")
 RESTORE = history.RESTORE
 MACHINE = history.MACHINE
+TLS_STATE = Path("/var/lib")
 SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -65,6 +66,7 @@ class ReleaseError(Held):
             "unpublished-plan": "piano incompleto, verificare il journal A2",
             "pointer": "pubblicazione READY in attesa, completare il rilascio con A2",
             "executor-lock": "esecutore A2 occupato, attendere la fine dell’operazione",
+            "tls-read": "lettura TLS temporaneamente indisponibile, riprovare",
             "module-lock": "lock del modulo presente, attendere o riconciliare il rilascio A2",
             "ready-pointer": "puntatore READY non aggiornato, verificare la pubblicazione A2",
             "cid": "CID diverso dalla generazione attesa, riconciliare il rilascio e la fotografia",
@@ -259,8 +261,8 @@ def install_approval(state, run, req, plan, stamp, review):
     return history.install_approval(state, run, req, plan, stamp, review, read)
 
 
-def installed_mounts(module, stamp, binds, facts):
-    """Only A5 recovery can replace physical identities, once per destination."""
+def restored_mounts(module, stamp, binds, facts):
+    """Rebind to the physical identities recorded at the A5 destination."""
     if not binds or not os.path.lexists(RESTORE):
         return facts
     journal = read(RESTORE)
@@ -270,6 +272,54 @@ def installed_mounts(module, stamp, binds, facts):
             and record["source"] == digest([pin, machine, stamp, binds, facts])
             and len(record["physical"]) == len(facts), "INSTALL_MOUNT_DRIFT")
     return [dict(fact, dev=dev, ino=ino) for fact, (dev, ino) in zip(facts, record["physical"])]
+
+
+def installed_mounts(profile, stamp, facts, *, destination=False):
+    """Keep A5 bound to the original plan. Project only the site's two public TLS files."""
+    section = profile["install"]
+    binds = section.get("binds", [])
+    local = facts if destination else restored_mounts(profile["module"], stamp, binds, facts)
+    roots = section.get("bindRoots", [])
+    if "generation" not in profile or len(roots) != 1:
+        return binds, local
+    root = Path(roots[0])
+    ca = root/"ca.pem"
+    store = root/"truststore"
+    tls = {i: Path(b["source"]) for i, b in enumerate(binds)
+           if b["mode"] == "ro" and "sha256" in b and Path(b["source"]) in (ca, store)}
+    if ca not in tls.values() or not os.path.lexists(root/"machine.json"):
+        return binds, local
+    machine = read(root/"machine.json")
+    generation = machine["generation"]
+    require(re.fullmatch("[a-z][a-z0-9-]{0,40}", generation) and machine["root"] == str(root),
+            "INSTALL_MOUNT_DRIFT")
+    journal = TLS_STATE/("ouf-"+generation+"-tls")/"giornale.json"
+    if not os.path.lexists(journal):
+        return binds, local
+    log = read(journal)
+    if "caSha256" not in log and "old" not in log["items"].get("ca", {}):
+        return binds, local
+    from tools.cert_autorenew import trust
+    for path in (ca, store, root/"tls.json"):
+        custody(path)
+    pins = machine["files"]
+    require(all(binds[i]["sha256"] == pins[path.name] for i, path in tls.items()), "INSTALL_MOUNT_DRIFT")
+    table_pin = read(root/"journal/servizi.json")["done"]["certificati"]
+    current = {path: (path.lstat(), sha(trust.read(path))) for path in (ca, store)}
+    try:
+        trust.verify_site(root, generation, table_pin, pins["ca.pem"], log, folder=journal.parent)
+    except (ValueError, KeyError, TypeError, FileNotFoundError) as error:
+        if read(journal) != log:
+            raise TimeoutError from error
+        raise Held("INSTALL_MOUNT_DRIFT") from None
+    if read(journal) != log:
+        raise TimeoutError
+    binds, local = list(binds), list(local)
+    for i, path in tls.items():
+        info, pin = current[path]
+        binds[i] = dict(binds[i], sha256=pin)
+        local[i] = dict(local[i], dev=info.st_dev, ino=info.st_ino)
+    return binds, local
 
 
 def pending_install(state, journal, module, stamp, cid):
@@ -290,15 +340,10 @@ def pending_install(state, journal, module, stamp, cid):
         raise Held(str(error)) from None
 
 
-def install_gate(identity, state, profile, name, live, docker, context):
-    """ModuleInstall publishes .installed after READY. Parking never republishes it."""
-    module = identity["module"]
-    journal = Path(identity["journalRoot"])
+def installed_version(state, profile, live, release_label, context, *, generation, pending=None, ancestors=None):
+    """Resolve the installed module under the caller's A2 lock, including automatic returns."""
+    module, journal = profile["module"], Path(profile["journal"])
     custody(journal, stat.S_ISDIR)
-    require(profile["journal"] == str(journal) and profile["container"] == name
-            and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
-    ancestors = set()
-    pending = docker.cfg.get("unpublished", {}).get(module)
     if pending:
         installed = pending_install(state, journal, module, pending, live["Id"])
         plan, terminal = read(journal/pending/"plan.json"), journal/pending/"receipt.json"
@@ -306,32 +351,57 @@ def install_gate(identity, state, profile, name, live, docker, context):
         plan, terminal = module_history(state, journal, module, cid=live["Id"], context=context, ancestors=ancestors)
         installed = read(state / ("module-" + module + ".installed"))
     stamp = terminal.parent.name
-    run = state / installed["run"]
     receipt = read(terminal)
     cid = live["Id"]
     released = plan["operation"] == history.RELEASE
     if released:
         policy = read(state.parent / "profile.json")
-        require("generation" in docker.cfg and module in policy.get("moduleReleases", {})
+        require(generation and module in policy.get("moduleReleases", {})
                 and terminal.name == "receipt.json" and "custody" in plan
                 and receipt["successorCid"] == cid and live["Image"] == plan["ci"]["imageId"]
                 and read(terminal.parent / "created.json") == {"cid": cid}
-                and docker.release_label(cid) == stamp, "MODULE_CREATE_DRIFT")
+                and release_label(cid) == stamp, "MODULE_CREATE_DRIFT")
         check_publication(publication_profile(policy, module), plan, terminal, state, module, cid, context)
         # The descendant inherits the original sealed mounts, networks and command.
         original = installed["planSha256"]
         require(HEX.fullmatch(original), "INSTALL_POINTER_DRIFT")
         plan = read(journal / original / "plan.json")
         require(digest(plan) == original and plan["operation"] == history.INSTALL, "INSTALL_POINTER_DRIFT")
+        try:
+            history.install_head(state, module, journal/original, installed, plan,
+                                 read(journal/original/"receipt.json"), read)
+        except history.Held as error:
+            raise Held(str(error)) from None
     else:
         require(plan["operation"] == history.INSTALL and installed["planSha256"] == stamp,
                 "INSTALL_POINTER_DRIFT")
         require(receipt["imageId"] == live["Image"], "INSTALL_RECEIPT_DRIFT")
+        run = state / installed["run"]
+        if generation and module == "mcp" and (
+                not pending or os.path.lexists(run/"apply.result") or os.path.lexists(run/"maintenance.proof")):
+            require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
+                    frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
+    return plan, installed, stamp, receipt
+
+
+def install_gate(identity, state, profile, name, live, docker, context):
+    """ModuleInstall publishes .installed after READY. Parking never republishes it."""
+    module = identity["module"]
+    journal = Path(identity["journalRoot"])
+    require(profile["journal"] == str(journal) and profile["container"] == name
+            and profile["module"] == module and "install" in profile, "MODULE_PROFILE_DRIFT")
+    ancestors = set()
+    pending = docker.cfg.get("unpublished", {}).get(module)
+    plan, installed, stamp, receipt = installed_version(
+        state, profile, live, lambda cid: docker.release_label(cid), context,
+        generation="generation" in docker.cfg, pending=pending, ancestors=ancestors)
+    cid, run = live["Id"], state / installed["run"]
+    released = receipt["operation"] == history.RELEASE
     if pending or docker.cfg.get("beforeAvvio"):
         request = read(run/"apply.review")["request"]
         require("windowRun" in request and not released, "MODULE_APPROVAL_DRIFT")
         parent = state/request["windowRun"]
-        require(not history.return_started(terminal.parent)
+        require(not history.return_started(journal/stamp)
                 and not any(os.path.lexists(parent/"guard-retirement"/file) for file in
                             ("returning.json", "restoring.json", "restored.json")), "MODULE_RETURN_STARTED")
         policy = read(state.parent/"profile.json")
@@ -346,16 +416,14 @@ def install_gate(identity, state, profile, name, live, docker, context):
         require(module == "onboarding" and read(parent/"plan")["gateway"]["parent"] is None
                 and not any(os.path.lexists(parent/file) for file in ("gateway.binding", "semantic.run"))
                 and not any(state.glob("*/gateway.apply.result")), "GATEWAY_AVVIO_REQUIRED")
-    if not released and module == "mcp" and "generation" in docker.cfg and (
-            not pending or os.path.lexists(run/"apply.result") or os.path.lexists(run/"maintenance.proof")):
-        require(read(run / "maintenance.proof") == dict(cid=cid, planSha256=stamp,
-                frameSha256=receipt["frameSha256"], status="SUCCEEDED"), "WORKER_PROOF_DRIFT")
     # StartedAt and PID change across boots. CID, CREATE label and launch are immutable.
     found, label, mounts, networks = docker.install_frame(cid)
     require(found == cid and label == installed["planSha256"], "INSTALL_OWNER_CHANGED")
     try:
         history.install_materials(profile, plan, installed["planSha256"], cid, mounts, networks,
                                   ancestors=ancestors, physical=installed_mounts if "generation" in docker.cfg else None)
+    except TimeoutError:
+        raise OpenTransaction("tls-read") from None
     except history.Held as error:
         raise Held(str(error)) from None
     context.update(planSha256=stamp, terminal="receipt.json")

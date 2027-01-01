@@ -5,7 +5,7 @@ import os
 import time
 from pathlib import Path
 
-from . import adapters, common, settings
+from . import adapters, common
 from .identity import future, validate
 from tools.site_profile import expiry
 from . import flow, model
@@ -55,6 +55,7 @@ def deadline(start, days, latest):
 
 
 def begin(table, folder, log, config, now, force):
+    from . import settings
     inv, rows = table["inventory"], table["rows"]
     pin = active_pin(log, inv)
     ca = Path(inv["root"])/"ca.pem"
@@ -87,7 +88,7 @@ def bundle(folder, tx):
 
 
 def advance(table, folder, log, config, checkpoint, now, returning=False):
-    from . import manager as m
+    from . import manager as m, settings
     items, rows = log["items"], table["rows"]
     tx = items["ca"]
     if tx["binding"] != binding(table):

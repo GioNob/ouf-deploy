@@ -352,13 +352,26 @@ def publish_listener(table):
 
 
 def installed(inv, app, cid):
-    stamp = docker(inv, "inspect", "-f", '{{index .Config.Labels "ouf.install.plan"}}', cid).decode().strip()
-    require(re.fullmatch("[a-f0-9]{64}", stamp))
-    directory = Path(app["journal"])/stamp
-    receipt = json.loads(read(directory/"receipt.json"))
-    require(receipt["cid"] == cid and receipt["imageId"] == app["imageId"]
-            and receipt["planSha256"] == stamp and receipt["status"] == "READY"
-            and not (directory/"park-intent.json").exists())
+    from tools.platform_restart import identity
+    # manager.cycle runs these workers under maintenance_lock. Do not reacquire it.
+    module, = (role for role, row in inv["docker"].items() if row == app)
+    with checking(module, "RECEIPT"):
+        fmt = ('[{{json (index .Config.Labels "ouf.install.plan")}},'
+               '{{json (index .Config.Labels "ouf.release.plan")}},{{json .Image}}]')
+        try:
+            label, release, image = json.loads(docker(inv, "inspect", "-f", fmt, cid))
+            state = identity.EXECUTOR/"state"
+            policy = identity.read(identity.EXECUTOR/"profile.json")
+            profile = policy["modules"][module]
+            require(profile["module"] == module and profile["container"] == app["name"]
+                    and profile["journal"] == app["journal"] and profile["dockerSocket"] == inv["socket"]
+                    and profile["ci"]["imageId"] == app["imageId"] and "install" in profile)
+            plan, tip, _, _ = identity.installed_version(
+                state, profile, dict(Id=cid, Image=image), lambda _: release, {}, generation=True)
+            require(label == tip["planSha256"] and plan["ci"]["imageId"] == app["imageId"])
+            return image
+        except (identity.OpenTransaction, OSError):
+            raise flow.failure(module, "BUSY") from None
 
 
 def restart_module(inv, app, cid):
@@ -368,15 +381,14 @@ def restart_module(inv, app, cid):
     def observe():
         raw = docker(inv, "inspect", "-f", restart.GATE_INSPECT, cid)
         found, name, status, since, pid, image, entry, cmd = json.loads(raw)
-        require(found == cid and name == "/"+app["name"] and image == app["imageId"]
+        require(found == cid and name == "/"+app["name"] and image == expected_image
                 and status == "running" and pid > 1 and since)
         if "journal" not in app and entry + cmd == app["command"]:
             return (since, pid), "direct"  # Semantic on the first lab boot.
         require(entry == supervised_gate.ENTRY and cmd == app["command"])
         return (since, pid), restart.pid1_state(pid, dict(entrypoint=entry, command=cmd))
 
-    if "journal" in app:
-        installed(inv, app, cid)
+    expected_image = installed(inv, app, cid) if "journal" in app else app["imageId"]
     previous, state = observe()
     # Never signal a pre-existing gate, including after a lost reply.
     require(state in ("application", "restarting", "direct", "armed", "arming"))
@@ -412,8 +424,7 @@ def sample(table, role, *, trust_only=False):
     cid, pid, _, binds = inspect(table, service)
     app = inv["docker"][service]
     if "journal" in app:
-        with checking(service, "RECEIPT"):
-            installed(inv, app, cid)
+        installed(inv, app, cid)
     if "command" in app:
         task = Path("/proc")/str(pid)
         gate = dict(entrypoint=supervised_gate.ENTRY, command=app["command"])

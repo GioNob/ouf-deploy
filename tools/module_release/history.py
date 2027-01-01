@@ -218,7 +218,7 @@ def install_materials(profile, plan, stamp, cid, mounts, networks, *, ancestors=
             == {(b["source"], b["target"], b["mode"] == "rw") for b in binds}, "INSTALL_MOUNT_DRIFT")
     facts = plan["preconditions"]["bindCustody"]
     require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
-    local = physical(profile["module"], stamp, binds, facts) if physical else facts
+    binds, local = physical(profile, stamp, facts) if physical else (binds, facts)
     for bind, fact in zip(binds, local):
         path = Path(bind["source"])
         info = path.lstat()

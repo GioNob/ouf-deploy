@@ -369,18 +369,23 @@ def module_mounts(policy, paths, *, destination=None):
         section = frame_spec.install_section(profile["install"])
         binds, facts = section["binds"], plan["preconditions"]["bindCustody"]
         require(len(facts) == len(binds), "INSTALL_MOUNT_DRIFT")
-        expected = facts if destination else identity.installed_mounts(module,stamp,binds,facts)
+        current, expected = identity.installed_mounts(profile, stamp, facts, destination=destination is not None)
         uid, *groups = section["user"].split(":")
         physical = []
         with public_output.scope(profile, key_path=policy["fingerprintKeyFile"]):
             require(public_output.profile_binding(profile,plan) == plan["profileSha256"], "MODULE_PROFILE_DRIFT")
-            for bind, old in zip(binds,expected):
+            for original, bind, old in zip(binds, current, expected, strict=True):
                 path = Path(bind["source"])
                 require(any(path.is_relative_to(root) for root in paths) and path.resolve(strict=True) == path,
                         "EXTERNAL_BIND")
                 _, actual = frame_spec.bind_facts(bind, section["bindRoots"], profile=profile,
                     writable_uid=int(uid), writable_groups=set(map(int,groups+section["groupAdd"])))
                 dev, ino = actual["dev"], actual["ino"]
+                if bind != original:
+                    # Check the plan's original HMAC before deriving the expectation for this rotation.
+                    require(install_operation.public_pin(original, dict(old, sha256=original["sha256"])) == old,
+                            "INSTALL_MOUNT_DRIFT")
+                    old = install_operation.public_pin(bind, dict(old, sha256=bind["sha256"]))
                 require(install_operation.public_pin(bind,actual) == (
                     dict(old,dev=dev,ino=ino) if destination else old), "INSTALL_MOUNT_DRIFT")
                 physical.append([dev,ino])

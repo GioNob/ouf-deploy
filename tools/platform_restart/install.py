@@ -35,6 +35,14 @@ def archive(*, recovery=False):
             files["platform_restart/recovery.py"] = SOURCE / "tools/platform_restart/recovery.py"
         for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate", "history", "messages"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
+        # The installed zip runs with -I and cannot import the site's checkout.
+        for package in ("tools", "tools/site_profile", "tools/analysis_mandate_deploy", "tools/cert_autorenew"):
+            delivery.writestr(zipfile.ZipInfo(package+"/__init__.py"), b"")
+        for name in ("site_profile/expiry", "analysis_mandate_deploy/clock"):
+            files[f"tools/{name}.py"] = SOURCE / f"tools/{name}.py"
+        for name in ("trust", "authority", "model", "manager", "flow", "runtime", "adapters", "ack",
+                     "common", "identity", "issue", "certs", "stores", "java_tls", "site_profile"):
+            files[f"tools/cert_autorenew/{name}.py"] = SOURCE / f"tools/cert_autorenew/{name}.py"
         for member, path in files.items():
             delivery.writestr(zipfile.ZipInfo(member), path.read_bytes())
     return result.getvalue()
