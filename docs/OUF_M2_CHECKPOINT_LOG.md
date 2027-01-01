@@ -2036,3 +2036,10 @@ Le sei prove iniziali hanno riprodotto il problema. Superate 272 prove locali, p
 suite di rinnovo con una saltata su Windows. Tempo e contesa simulati. Nessuna prova sul sito.
 Secondo giro, 121 prove superate. La copia notturna attende il guardiano e il timer dei
 certificati esce con 75 durante un rilascio aperto. Solo la copia manuale attende su `/srv`.
+
+## 1 gennaio 2027 - Task 1446, recuperi
+
+Il campione lascia una chiave vuota e una data illeggibile. La prova richiede 25 righe
+visibili e una ferma, con riscontro della ricevuta THS. Per la seconda analisi verifica
+il diniego al lettore e due riletture dopo la revoca. Il promemoria si consulta una volta.
+Scambi simulati in locale. Restano da verificare sul banco il trasporto HUMAN e la revoca.

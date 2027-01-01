@@ -7,6 +7,97 @@ from tools.site_profile import first_features
 
 
 class PathTest(unittest.TestCase):
+    def test_recoveries_use_separate_chats_and_require_anomalies(self):
+        import contextlib, io
+        first, original, new = Mock(), Mock(), Mock()
+        first.get.return_value = dict(month="2027-01",items=[])
+        first.follow.side_effect = lambda: print(pilot.INVALID)
+        for reviewed in (False,True):
+            first.continuation = reviewed
+            out = io.StringIO()
+            with patch.object(pilot,"RecoveryPilot",side_effect=[first,original,new]) as factory, \
+                    patch.object(pilot,"receipts") as receipts, contextlib.redirect_stdout(out):
+                if not reviewed:
+                    with self.assertRaises(ValueError):
+                        pilot.recuperi(None,None,None)
+                    receipts.assert_not_called()
+                    continue
+                pilot.recuperi(None,None,None)
+                sample = factory.call_args_list[0].kwargs["sample"]
+                self.assertEqual((len(sample.accepted),sample.held,sample.accepted[0][3]),(25,1,pilot.INVALID))
+                receipts.assert_called_once_with(first)
+                first.get.assert_called_once_with(pilot.REVIEW+"recoveries/api/reminders")
+                original.follow.assert_called_once_with(until_started=True)
+                new.stop.assert_called_once_with(original)
+            self.assertEqual(len(out.getvalue().splitlines()),3)
+            for line in out.getvalue().splitlines():
+                self.assertRegex(line,r"^Percorso [a-z]+ [0-9.]+ s$")
+
+    def test_recovery_stops_only_selected_analysis_and_detects_restart(self):
+        new = pilot.RecoveryPilot.__new__(pilot.RecoveryPilot)
+        new.ths, new.pause = Mock(), Mock()
+        original = Mock(analysis="mine",approved=False)
+        command = dict(analysisId="mine",confirmUntil=123,commandKey="key")
+        option = dict(action="WAIT_FOR_HUMAN",tool=pilot.DECIDE,arguments=command)
+        confirm = dict(outcome="CONFIRM",confirmation=command,next=dict(alternatives=[option]))
+        stopped = dict(analysisId="mine",next=dict(action="BLOCKED",reasonCode="MANDATE_REVOKED"))
+        for restart in (False,True):
+            original.call.side_effect = [stopped,dict(stopped,next=dict(action="POLL")) if restart else stopped]
+            new.call = Mock(side_effect=[
+                dict(outcome="MORE",items=[dict(analysisId="other")],nextAfterAnalysisId="other"),
+                dict(outcome="LIST",items=[dict(analysisId="mine")]),confirm,
+                dict(outcome="LIST",items=[dict(analysisId="mine")]),
+                dict(outcome="REVOKED",next={}),
+                *[dict(outcome="ALREADY_REVOKED"),dict(outcome="EMPTY")]*2])
+            new.rpc = Mock()
+            with patch.object(pilot,"Lab") as reader:
+                if restart:
+                    with self.assertRaises(ValueError):
+                        new.stop(original)
+                else:
+                    new.stop(original)
+                args = dict(command,stopConfirmed=True)
+                new.rpc.assert_called_once_with("tools/call",reader=reader.return_value,name=pilot.DECIDE,arguments=args)
+                self.assertEqual(new.call.call_args_list[2].args,(pilot.READ,dict(
+                    view="MINE",analysisId="mine",afterAnalysisId="other")))
+                self.assertEqual(new.call.call_args_list[4].args,(pilot.DECIDE,args))
+
+    def test_stop_denial_cannot_be_a_success_or_an_authentication_error(self):
+        import json
+        p = self.pilot()
+        p.scopes = []
+        reader = Mock()
+        reader.bearer.return_value = {}
+        def request(*args, **kw):
+            body = dict(outcome=outcome,next={})
+            return Mock(status_code=200,text=json.dumps(dict(id=kw["json"]["id"],result=dict(structuredContent=body))))
+        reader.send.side_effect = request
+        for outcome in ("REVOKED","AUTH_REQUIRED","UNAVAILABLE"):
+            def attempt():
+                p.rpc("tools/call",reader=reader,name=pilot.DECIDE,arguments=dict(stopConfirmed=True))
+            if outcome == "UNAVAILABLE":
+                attempt()
+            else:
+                with self.assertRaises(ValueError):
+                    attempt()
+
+    def test_stop_interrupts_follow_before_first_decision(self):
+        p = self.pilot()
+        p.approved, p.upload_started, p.asset = False,True,"asset"
+        p.next_step = dict(tool="source.analysis.plan",arguments=dict(
+            assetId=p.asset,commandKey="key",unitProfileRef=dict(unitRef="table:0")))
+        p.rpc = Mock(return_value=dict(structuredContent=dict(analysisId="new",next=dict(action="POLL"))))
+        p.follow(until_started=True)
+        self.assertEqual(p.analysis,"new")
+        p.rpc.assert_called_once()
+
+    def test_mine_rejects_unavailable_or_repeated_cursor(self):
+        new = pilot.RecoveryPilot.__new__(pilot.RecoveryPilot)
+        for reply in (dict(outcome="AUTH_REQUIRED"),dict(outcome="MORE",items=[dict(analysisId="other")],nextAfterAnalysisId="same")):
+            new.call = Mock(return_value=reply)
+            with self.assertRaises(ValueError):
+                new.mine("mine")
+
     def test_material_key_keeps_only_the_verified_address(self):
         import prova_generale as lab
         sample = lab.reference_target(pilot.Sample(single=True).references(),"a"*32)

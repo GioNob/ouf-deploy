@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1446, viaggio facoltativo `recuperi`.
+Il pilota segue la quarantena parziale e il riesame delle anomalie, legge il promemoria THS
+e verifica la fermata da una nuova chat. Solo prove locali. Sul banco verificare il passaggio
+del bearer HUMAN a MCP e del correlationId della revoca a Onboarding.
+
 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali.
 Prove di accensione e spegnimento, acquisizione di A2, certificati, posta e copia manuale
 attendono fino a 120 secondi per acquisizione. Anche la copia notturna attende A2 e il guardiano.
