@@ -9,6 +9,11 @@ nel giornale e nello stato A2. Approvazione e maintenance.proof appartengono al 
 sostitutivo. Il lettore di produzione accetta lo stesso archivio anche da un secondo processo
 Python isolato con Docker e custodia Linux simulati. Restano alla CI la custodia root e la
 prova con systemd, riavvii, rinnovi ripetuti e cambio di CA.
+1 gennaio 2027 - [Task 1425, permessi dei collegamenti fra elenchi](OUF_PERMESSI_COLLEGAMENTI_1425.md).
+Con references attiva il piano aggiunge tre concessioni per le sole relazioni riservate.
+Il titolare può cercarle nei due versi e il responsabile dei riferimenti può leggere i dubbi.
+Le colonne riservate restano chiuse. Per decidere il dubbio serve il permesso sul gruppo del task 1336.
+Da osservare sul banco la scheda THS, i due tipi di visibilità, la revoca e i due ordini di aggiornamento.
 
 1 gennaio 2027 - Task 1422, stacco durante il cambio della CA.
 Riaccensione e copia riconoscono i due file TLS anche tra le scritture registrate nel giornale.

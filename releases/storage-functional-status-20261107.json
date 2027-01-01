@@ -14,6 +14,21 @@
     "checks": "Lettura da un secondo processo Python isolato, riavvio e cambio CA simulati, rifiuto di CID, immagine o etichetta diversi e ricevuta mancante",
     "pending": "CI Linux per custodia root, Docker e systemd con rinnovi ripetuti e cambio di CA"
   },
+  "referencePermissions1425": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PERMESSI_COLLEGAMENTI_1425.md",
+    "restrictedRelationshipGrants": {
+      "titolare": ["urban.relationship.read", "urban.object.related_search"],
+      "riferimenti": ["urban.relationship.read"]
+    },
+    "restrictedObjectAccessAdded": false,
+    "groupDecision": "IN_ATTESA_PERMESSO_GRUPPO_1336",
+    "pythonPassed": 441,
+    "pythonSkipped": 8,
+    "mcpCallsValidated": 288,
+    "liveVerified": false
+  },
   "certificateInterruption1422": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

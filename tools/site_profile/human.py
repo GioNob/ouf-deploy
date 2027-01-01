@@ -102,6 +102,18 @@ REFERENCE_PAGE = Page("riferimenti", "Dubbi sui riferimenti fra elenchi",
                       ("ths-reference-doubts-read", "ths-reference-doubts-decide"),
                       ("onboarding:"+first_features.REFERENCE_PRODUCER, "udp:"+first_features.REFERENCE_INPUT,
                        "udp:ouf.udp.references.enabled", "udp:ouf.udp.deferred-visibility.enabled"))
+RESTRICTED_LINKS = {"titolare": ("urban.relationship.read", "urban.object.related_search"),
+                    "riferimenti": ("urban.relationship.read",)}
+
+
+def link_role(role):
+    return role + ".collegamenti"
+
+
+def link_limits():
+    return dict(resourceType="relationship", allowedDataLabels=["RESTRICTED"])
+
+
 if first_features.enabled("references"):
     PAGES["reference-doubts"] = REFERENCE_PAGE
     page = PAGES["onboarding"]
@@ -189,7 +201,7 @@ def rights(name, plan, active=None):
         grants = compact(grants)
     descriptors = {d["capabilityId"]: d for d in catalogue["capabilities"]}
 
-    def check(cap, key, client):
+    def check(cap, key, client, *, restricted=False):
         ref = plan["roles"][key]
         d = descriptors.get(cap, {})
         if cap in TABLE_ROUTES.values():
@@ -200,7 +212,8 @@ def rights(name, plan, active=None):
             require(plan["bootstrap"].get("ouf.authorization.bootstrap.superadmin-role") == ref,
                     name+" — amministratore non designato")
             return
-        limits = constraints(key, cap)
+        limits = link_limits() if restricted else constraints(key, cap)
+        internal = link_role(key) if restricted else key
         expected = dict(effect="ALLOW", externalRoleRef=ref, **limits)
         if cap == ADOPT:
             require(adoption_granted(plan, grants), name+" — "+ADOPTION_DRIFT)
@@ -215,8 +228,8 @@ def rights(name, plan, active=None):
             permission = dict(capabilityId=cap)
             if limits:
                 permission["constraints"] = dict(effect="ALLOW", **limits)
-            require(any(a["roleId"] == key and a["externalRoleRef"] == ref for a in roles["assignments"])
-                    and any(r["roleId"] == key and permission in r["permissions"] for r in roles["roles"]),
+            require(any(a["roleId"] == internal and a["externalRoleRef"] == ref for a in roles["assignments"])
+                    and any(r["roleId"] == internal and permission in r["permissions"] for r in roles["roles"]),
                     name+" — assegnazione incompleta "+cap)
         if cap in THS_ONLY or cap in (MANAGE, RUN_LINK, SEM_LINK):
             require(all(g["capabilityId"] != cap or g.get("constraints", {}).get("externalRoleRef") == ref
@@ -231,6 +244,16 @@ def rights(name, plan, active=None):
         check(cap, page.role, "ths")
     for cap in page.transport:
         check(cap, "titolare", "ths")
+    if first_features.enabled("references") and name in ("onboarding", "reference-doubts"):
+        key = "titolare" if name == "onboarding" else "riferimenti"
+        if key == "titolare":
+            check("urban.object.read", key, "ths")
+            check("urban.object.read", key, "human")
+        for cap in RESTRICTED_LINKS[key]:
+            client = "human" if cap == "urban.object.related_search" else "ths"
+            if cap not in page.read:
+                check(cap, key, client)
+            check(cap, key, client, restricted=True)
     if name == "onboarding":
         # The page asks for the scope only when it can offer European meanings.
         if first_features.discovery_v2("ouf.semantic.discovery" in plan["scopes"]["ths"]):

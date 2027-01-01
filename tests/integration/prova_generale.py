@@ -1432,15 +1432,18 @@ def related_read(pilot, args, *, access=None, token=None):
         pilot.pause(poll_delay(body,nxt) or (5 if result.get("isError") else 0))
 
 
-def related_pair(pilot, pair, expected):
+def related_pair(pilot, pair, expected, *, access=None, token=None):
     from prova_percorso import uuid
     edges = set()
     for args, target in searches(pair):
-        rows = hits(related_read(pilot,args))
+        result = related_read(pilot,args,access=access,token=token)
+        require(result is not None, "Consultazione dei collegamenti negata")
+        rows = hits(result)
         require([row["urbanObjectId"] for row in rows] == ([target] if expected else []),
                 "Destinazione del collegamento discordante")
         edges.update(uuid(row["relationshipId"]) for row in rows)
     require(len(edges) == int(expected), "Relazione discordante nei due versi")
+    return next(iter(edges),None)
 
 
 def reference_users(root):
@@ -1483,15 +1486,27 @@ def revoke_during_pause(users):
     doubts_hidden(users)
 
 
-def reference_matrix(access, pair, pilot=None):
+def related_denied(result):
     from tools.collaudo.prove_access import refusal
-    require(len(access.users) == 9, "Matrice utenti incompleta")
-    # The nine temporary users do not own either practice.
+    if result is None:
+        return True
+    status, body = refusal(result)
+    require(not body.get("hits"), "Collegamenti nel diniego MCP")
+    return status == 403
+
+
+def reference_matrix(access, pair, edge, pilot=None):
+    holder = access.plan["roles"]["titolare"]
+    require(len(access.users) == 9 and holder in access.users, "Matrice utenti incompleta")
     for role in access.users:
         token = access.connector_token(role)
+        if role == holder:
+            require(related_pair(pilot,pair,True,access=access,token=token) == edge,
+                    "Il secondo titolare vede un collegamento diverso")
+            continue
         for args,_ in searches(pair):
             result = related_read(pilot,args,access=access,token=token)
-            if result is None or refusal(result)[0] == 403:
+            if related_denied(result):
                 continue
             if result.get("isError"):
                 # UDP may hide the anchor itself even when MCP admitted the caller.
@@ -1869,7 +1884,8 @@ def read_postings(root,source,target,head,rule,decision,version,key,plan):
     binding, spec = plan["binding"], plan["binding"]["spec"]
     require(plan["version"] == version and plan["id"] == rule and plan["keyId"] == key
             and plan["rule"]["attiva"] is True and plan["rule"]["decisionRef"] == decision
-            and spec["direction"] == "OUTBOUND" and binding["sourceId"] == source.practice[0] == source.receipt[0]
+            and spec["direction"] == "OUTBOUND" and spec["visibility"] == "RESTRICTED"
+            and binding["sourceId"] == source.practice[0] == source.receipt[0]
             and spec["target"]["sourceId"] == target.practice[0] == target.receipt[0],
             "Piano attivo diverso dalla consegna")
     pin = H(plan)
@@ -1971,7 +1987,6 @@ def paged_links(pilot, pairs):
 
 def installed_pair(root, site, pilot):
     import html
-    from tools.collaudo.prove_access import refusal
     from prova_percorso import REVIEW, _json, uuid
     target = pilot.target
     publish_target(target)
@@ -2004,23 +2019,22 @@ def installed_pair(root, site, pilot):
     require(relation == list(ordinary_relations(site))[-1]["semanticId"],"Relazione non confermata")
     pair, pages, doubt = index_groups(pilot.sample,target.sample,postings,relation)
     pilot.mark("attiva")
-    related_pair(pilot,pair,True)
+    edge = related_pair(pilot,pair,True)
     paged_links(pilot,pages)
     pilot.mark("pagine")
     pilot.pair = pair
     pilot.mark("andata")
     pilot.mark("ritorno")
     with reference_users(root) as users:
-        reference_matrix(users,pair,pilot)
+        reference_matrix(users,pair,edge,pilot)
         exercise_doubt(users,pilot,doubt,grant=None)
         role = users.plan["roles"]["titolare"]
         users.people.revoke_role(users.users[role],role)
         token = users.connector_token(role)
         for args,_ in searches(pair):
             result = related_read(pilot,args,access=users,token=token)
-            require(result is None or refusal(result)[0] == 403,
-                    "Consultazione dopo revoca")
-        related_pair(pilot,pair,True)
+            require(related_denied(result), "Consultazione dopo revoca")
+        require(related_pair(pilot,pair,True) == edge, "Collegamento cambiato dopo la revoca")
         pilot.mark("revoche")
     pilot.mark("matrice")
     pilot.remember()

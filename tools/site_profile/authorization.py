@@ -164,12 +164,19 @@ def role_specs(roles):
     return result
 
 
+def permission_groups(role, caps):
+    yield role, [(cap, human.constraints(role, cap)) for cap in caps.split()]
+    # OufRoleCatalogue allows each capability once per internal role and
+    # derives grant IDs from assignmentId and capabilityId. Keep the IAM role.
+    if first_features.enabled("references") and role in human.RESTRICTED_LINKS:
+        yield human.link_role(role), [(cap, human.link_limits()) for cap in human.RESTRICTED_LINKS[role]]
+
+
 def applicable(onboarding, roles):
     """Refuse here a limit that Onboarding would refuse when the proposal is confirmed."""
     declared = load(onboarding/ATTRIBUTES)["capabilities"]
     for role, (*_, caps) in role_specs(roles or {}).items():
-        for cap in caps.split():
-            limits = human.constraints(role, cap)
+        for cap, limits in (p for _, group in permission_groups(role, caps) for p in group):
             for field, attribute in (("allowedDetailLevels", "detailLevel"), ("allowedDataLabels", "dataAccessLabel")):
                 require(not limits.get(field) or cap not in declared or attribute in declared[cap],
                         "Onboarding non applica il vincolo "+field+" del permesso "+cap)
@@ -435,6 +442,10 @@ def check_installation(change):
             require(size(entry) <= 48000 and len(roles) <= 100 and len(catalogue["assignments"]) <= 1000
                     and all(len(r["permissions"]) <= 100 for r in roles)
                     and sum(len(r["permissions"]) for r in roles) <= 200, error)
+            for role in roles:
+                permissions = role["permissions"]
+                require(len({p["capabilityId"] for p in permissions}) == len(permissions),
+                        "Permesso duplicato nel ruolo " + role["roleId"])
         else:
             require(size(entry) <= 16384 and len(entry["grantId"]) <= 128, error)
 
@@ -497,27 +508,30 @@ def compile_policy(site, plan):
     discovery = first_features.discovery_v2(first_features.live_catalog(site))
     adoption = (" Il titolare CSV del Comune può adottare significati dai cataloghi europei per le proprie analisi. "
                 "Una persona conferma ogni adozione in THS." if discovery else "")
+    links = (" Chi carica gli elenchi vede anche i collegamenti riservati fra le righe se può già leggere "
+             "le colonne collegate in entrambi gli elenchi." if first_features.enabled("references") else "")
     table = plan["table"] = []
     members = []
     for key, (title, action, why, caps) in role_specs(roles).items():
-        if key == "titolare" and discovery:
-            action += "." + adoption
+        if key == "titolare" and (adoption or links):
+            action += "." + adoption + links
         if key == "amministratore" and "certificateSettings" in a:
             caps += " " + access.MANAGE
             action += " e modifica i tempi dei certificati"
         table.append(dict(ruolo=title, keycloak=roles[key], azione=action, motivo=why))
-        permissions = []
-        catalogue["roles"].append(dict(roleId=key, displayName=title, permissions=permissions))
-        catalogue["assignments"].append(dict(assignmentId=key, roleId=key, externalRoleRef=roles[key], **dates))
-        for cap in caps.split():
-            gid = role_grant_id(tenant, key, cap)
-            limits = human.constraints(key, cap)
-            permission = dict(capabilityId=cap)
-            if limits:
-                permission["constraints"] = dict(effect="ALLOW", **limits)
-            permissions.append(permission)
-            members.append(grant(gid, cap, externalRoleRef=roles[key], **limits))
-    step("Assegna i ruoli dell'ente per le pratiche CSV."+adoption, members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
+        for internal, group in permission_groups(key, caps):
+            permissions = []
+            name = title if internal == key else title + " — collegamenti riservati"
+            catalogue["roles"].append(dict(roleId=internal, displayName=name, permissions=permissions))
+            catalogue["assignments"].append(dict(assignmentId=internal, roleId=internal, externalRoleRef=roles[key], **dates))
+            for cap, limits in group:
+                gid = role_grant_id(tenant, internal, cap)
+                permission = dict(capabilityId=cap)
+                if limits:
+                    permission["constraints"] = dict(effect="ALLOW", **limits)
+                permissions.append(permission)
+                members.append(grant(gid, cap, externalRoleRef=roles[key], **limits))
+    step("Assegna i ruoli dell'ente per le pratiche CSV."+adoption+links, members, operation="REPLACE_ROLES", roleCatalogue=catalogue)
 
     def stable(row):
         item = service(row)
@@ -540,7 +554,7 @@ def compile_policy(site, plan):
         step(reason, members, operation="UPSERT", grantId=name, grant=dict(members[0], grantId=name))
     for row in STABLE[3:]:
         stable(row)
-    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV."+adoption, entries=entries)
+    change = dict(operation="INSTALL_CSV_POLICY", reason="Autorizzare le pratiche CSV."+adoption+links, entries=entries)
     check_installation(change)
     plan["proposals"] = [dict(order=1, arguments=change, sha256=digest(change), members=grants)]
     plan["confirmations"] = 1
