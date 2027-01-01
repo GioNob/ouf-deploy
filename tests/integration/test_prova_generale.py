@@ -770,9 +770,12 @@ class ReferenceInstallation(unittest.TestCase):
         ids = [str(uuid4()) for _ in range(22)]
         rows = [dict(urbanObjectId=x,relationshipId=str(uuid4()),canonicalType="B") for x in ids[1:]]
         pairs = [[ids[0],"A",x,"B","urn:test"] for x in ids[1:]]
+        start = dict(anchorObjectId=ids[0],anchorTypeCode="A",relationIri="urn:test",direction="OUTBOUND",
+                     targetTypeCodes=["B"],limit=20,continuation="next")
         def reply(items, more=False):
+            step = dict(action="CALL_TOOL",tool=lab.RELATED,arguments=start)
             return dict(structuredContent=dict(hits=items,truncated=more,partial=more,
-                                                **({"nextCursor":"next"} if more else {})))
+                                                **(dict(nextCursor="next",next=step) if more else {})))
         pilot = Mock()
         pilot.rpc.side_effect = [reply(rows[:20],True),reply(rows[20:])]
         lab.paged_links(pilot,pairs)

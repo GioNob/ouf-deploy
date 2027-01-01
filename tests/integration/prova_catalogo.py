@@ -732,10 +732,17 @@ def review(pilot, ref, card, scenarios, lab, since):
                 publish.click()
             result = approved.value.json()
             require(result["choice"]=="APPROVED" and result["hash"]==plan["hash"],"Pubblicazione non decisa")
+        while True:
+            done = pilot.get(plan_path)
+            require(not approval_pending(done,progress["plan"]),"Pubblicazione non decisa")
+            if done["state"]=="DONE":
+                break
+            # The page moves the publication, the open chat sends the refreshed proposal.
+            delay = pilot.keep_chat() if done.get("awaitingCsv") else 0
+            pilot.pause(0)
+            page.wait_for_timeout(1000*max(5,delay))  # Unlike sleep, it serves the routes of the page.
         page.locator("#meaning-"+str(adoption)+"-0").wait_for()
-        done = pilot.get(plan_path)
-        approval_pending(done,progress["plan"])
-        require(done["state"]=="DONE" and done["published"] and done["replacementChallengeId"]!=ref,
+        require(done["published"] and done["replacementChallengeId"]!=ref,
                 "Revisione pubblicata assente")
         new = pilot.card(done["replacementChallengeId"],new_catalog=True)["card"]
         column = new["meaningReview"]["columns"][adoption]

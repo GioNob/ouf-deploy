@@ -148,7 +148,8 @@ class Sample:
     def references(self):
         # One multivalued citation exercises a real page boundary. Keep
         # the source key, the public row and its date independently visible.
-        values = [digest((self.name+str(i)).encode())[7:21] for i in range(REFERENCE_LIMIT+1)]
+        # A digits-only code would read as a phone number.
+        values = ["v"+digest((self.name+str(i)).encode())[7:20] for i in range(REFERENCE_LIMIT+1)]
         self.rows[2][self.header.index(LABEL)] = SEPARATOR.join(values)
         self.freeze()
         return self
@@ -1396,6 +1397,25 @@ class Pilot:
             require(int(long or short) == int(self.sample.faults), "Conteggio dei valori dubbi in chat")
             self.told_pending = True
 
+    open_chat = None
+
+    def keep_chat(self):
+        """The open chat waits while the person is on the page. The mandate moves only with a chat that asks."""
+        card = "source.onboarding.review.prepare"
+        steps = (WAIT,READ,"source.onboarding.read",card)
+        step = self.open_chat or self.next_step
+        require(step and step["tool"] in steps, "La chat non aspetta la scheda")
+        if step["tool"] == card:
+            args = step["arguments"]
+            require((args["sourceId"],args["onboardingVersionId"]) == self.practice and args["analysisId"] == self.analysis
+                    and args["unitProfileRef"] == self.unit, "Scheda di altra pratica")
+        result = self.rpc("tools/call", name=step["tool"], arguments=step["arguments"])
+        body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        nxt = body.get("next") or {}
+        # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
+        self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
+        return poll_delay(body,nxt)
+
     def follow(self, reopen=False):
         step = (dict(tool=READ, arguments=dict(analysisId=self.analysis, view="ROW_MODEL")) if reopen
                 else dict(tool=UPLOAD, arguments={}))
@@ -1947,25 +1967,6 @@ class TermPilot(Pilot):
         if previous:
             self.catalog = previous.catalog
             self.previous_concepts = previous.concepts
-
-    open_chat = None
-
-    def keep_chat(self):
-        """The open chat waits while the person is on the page. The mandate moves only with a chat that asks."""
-        card = "source.onboarding.review.prepare"
-        steps = (WAIT,READ,"source.onboarding.read",card)
-        step = self.open_chat or self.next_step
-        require(step and step["tool"] in steps, "La chat non aspetta la scheda")
-        if step["tool"] == card:
-            args = step["arguments"]
-            require((args["sourceId"],args["onboardingVersionId"]) == self.practice and args["analysisId"] == self.analysis
-                    and args["unitProfileRef"] == self.unit, "Scheda di altra pratica")
-        result = self.rpc("tools/call", name=step["tool"], arguments=step["arguments"])
-        body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
-        nxt = body.get("next") or {}
-        # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
-        self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
-        return poll_delay(body,nxt)
 
     def terms(self, ref, view):
         url = REVIEW+"api/"+ref+"/term-plan"

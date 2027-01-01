@@ -1980,7 +1980,7 @@ def paged_links(pilot, pairs):
         cursors.add(cursor)
         args = dict(args,continuation=cursor)
         nxt = page.get("next") or {}
-        require(nxt.get("tool",RELATED) == RELATED and nxt.get("arguments",args) == args,
+        require((nxt.get("action"),nxt.get("tool"),nxt.get("arguments")) == ("CALL_TOOL",RELATED,args),
                 "Continuazione MCP cambiata")
         pilot.pause(poll_delay(page,nxt))
 
