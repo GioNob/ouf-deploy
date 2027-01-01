@@ -89,7 +89,7 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_aggiornamenti_macchina \
+          printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_produzione_locale integration/test_aggiornamenti_macchina \
             test_collaudo test_collaudo_prova test_collaudo_accessi \
             test_vps_workflows_manual_only test_repository_hygiene test_configuration_register test_first_recovery \
             test_a5_machine test_a5_services test_a5_consegna integration/test_orologio |

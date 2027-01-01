@@ -30,7 +30,6 @@ jobs:
             test_chatbot_semantic_policy_binding_reader
             test_file_cohort_runc_diagnosis
             test_module_install
-            test_produzione_locale
             test_release_approval
             test_rilascio_locale
             test_semantic_t2_activation_runbook
