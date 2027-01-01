@@ -35,7 +35,7 @@ class Semantic:
         plan, step = self.plan("start")
         row = step["observation"]
         if row["startedAt"] == before and row["running"]:
-            self.ctl.level("stop", [step], dict(plan=plan, events=[]), {}, {}, set())
+            self.ctl.level("stop", [step], dict(plan=plan, events=[]), {}, {})
             plan, step = self.plan("start")
         try:
             scoped = dict(plan, steps=[step])

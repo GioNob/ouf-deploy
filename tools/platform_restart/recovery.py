@@ -219,9 +219,9 @@ def recover(controller, name, end, now):
             report = dict(plan=plan, events=[], recovery=True)
             if weekly:
                 from . import mirror
-                if mirror.ordered(controller, step, report, set()):
+                if mirror.ordered(controller, step, report):
                     return True
-            controller.level("start", [step], report, {}, {}, set())
+            controller.level("start", [step], report, {}, {})
             return True
     return False
 
