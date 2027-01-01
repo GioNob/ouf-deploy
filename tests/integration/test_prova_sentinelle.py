@@ -328,6 +328,7 @@ class IntegrationTests(unittest.TestCase):
             return dict(commandId=body.get("commandId"), result="WITHDRAWING")
         p.post = post
         p.withdraw()
+        self.assertEqual(sent[0].keys(), {"practice","commandId"})  # Onboarding refuses anything else.
         self.assertEqual(sent[-1].keys(), set("practice commandId baseNumber baseHash cardId cardHash reason".split()))
         self.assertEqual(events, [check.path.OPEN+"/stop", "wait", "GET", "HEAD", *(["check"]*8),
                                   check.path.DATA+"api/withdraw", "GET", "HEAD"])

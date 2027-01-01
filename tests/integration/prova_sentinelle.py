@@ -488,8 +488,8 @@ class Pilot(path.Pilot):
             page = self.state(lambda p: p["state"].get("published"))
             state = page["state"]
             require(state["published"]["url"] == self.base+"/opendata/"+self.sample.name, "Identita internet")
-            self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=self.command_id("stop"),
-                      baseHash=state["stateHash"], baseNumber=state["number"]))
+            # As on the page: the stop never depends on what the person was looking at.
+            self.post(path.OPEN+"/stop", page, dict(practice=practice, commandId=self.command_id("stop")))
             self.state(lambda p: not p["state"].get("published"))
             self.check_withdrawn_object()
             # Check anonymous access before withdrawal could hide a failed stop.
@@ -572,8 +572,12 @@ class Pilot(path.Pilot):
             self.withdraw()
         except TimeoutError:
             raise
-        except Exception:
+        except Exception as exc:
+            # Nothing was withdrawn: waiting for it would only hide the reason.
+            print("Ritiro non riuscito", type(exc).__name__, flush=True)
             self.audit.issue("ths_righe", "stato")
+            self.checkpoint()
+            return
         self.after_withdrawal()
         self.checkpoint()
 
