@@ -1343,6 +1343,19 @@ class FirstInstall(unittest.TestCase):
         with patch.dict(first_features.FEATURES, external=(False,*first_features.FEATURES["external"][1:])):
             self.assertEqual(lab.template(functional=True),lab.template())
 
+    def test_boot_reads_the_rehearsal_receipt(self):
+        from tools.platform_restart import identity
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)/"lab"
+            base = root/"new"
+            base.mkdir(parents=True)
+            pins = {"ca.pem":"a"*64, "truststore":"b"*64}
+            (base/"machine.json").write_text(json.dumps(lab.machine_receipt(root, dict(files=pins))))
+            binds = [dict(source=str(base/name), mode="ro", sha256=pin) for name, pin in pins.items()]
+            profile = dict(module="mcp", generation={}, install=dict(binds=binds, bindRoots=[str(base)]))
+            with patch.object(identity, "custody"), patch.object(identity, "TLS_STATE", Path(folder)):
+                self.assertEqual(identity.installed_mounts(profile, "s", [], destination=True), (binds, []))
+
     def test_incomplete_profile_cannot_close_on_readiness(self):
         log = io.StringIO()
         with contextlib.redirect_stdout(log), self.assertRaises(ValueError):

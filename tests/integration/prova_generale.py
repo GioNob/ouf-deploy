@@ -121,6 +121,11 @@ def collect(root, source, cfg):
     save(gateway/"control-endpoints.json", artifacts.control_inventory(cfg))
 
 
+def machine_receipt(root, site):
+    """Same fields the boot reads from the receipt of scripts/a5/machine.py."""
+    return dict(generation=root.name, root=str(root/"new"), files={k:site["files"][k] for k in ("ca.pem", "truststore")})
+
+
 def certificates(root, site, pg_uid):
     base = root/"new"
     pki = root/"pki"
@@ -145,7 +150,7 @@ def certificates(root, site, pg_uid):
         put(base/name, data, mode=0o444)
         put(base/"inbox"/name, data)
         site["files"][name] = d213.sha(data)
-    save(base/"machine.json", dict(generation=root.name, files={k:site["files"][k] for k in ("ca.pem","truststore")}))
+    save(base/"machine.json", machine_receipt(root, site))
     (base/"clients").mkdir(exist_ok=True)
     for name, (raw, gid) in machine.materials(site["access"]["iamKind"], existing=base,
                                                 meaning=first_features.live_catalog(site)).items():

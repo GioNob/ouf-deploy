@@ -213,7 +213,7 @@ class Opening(unittest.TestCase):
             path = self.base/role/stamp
             path.mkdir(parents=True)
             terminals[role] = path/"receipt.json"
-            store.save(terminals[role], dict(imageId="image", frameSha256=stamp))
+            store.save(terminals[role], dict(operation="module-install", imageId="image", frameSha256=stamp))
             if role == "mcp":
                 (self.state/run).mkdir()
                 store.save(self.state/run/"maintenance.proof", dict(cid=cid, planSha256=stamp,

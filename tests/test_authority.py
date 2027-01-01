@@ -158,8 +158,10 @@ class Authority(unittest.TestCase):
             adapters.save(folder/"giornale.json", log)
             for pem, store in product((start, end), repeat=2):
                 with self.subTest(phase=phase, pem=len(pem), store=len(store)):
-                    adapters.atomic(root/"ca.pem", pem)
-                    adapters.atomic(root/"truststore", store)
+                    for name, raw in (("ca.pem", pem), ("truststore", store)):
+                        mode = (root/name).stat().st_mode
+                        adapters.atomic(root/name, raw)
+                        (root/name).chmod(mode)  # As trust.replace does.
                     entries.return_value = {ca.digest(k) for raw,k in ((old,b"a"),(new,b"b"),(fresh,b"c")) if raw in store}
                     boot()
                     cold.module_mounts(policy, [root])
