@@ -114,10 +114,10 @@ class Network(unittest.TestCase):
             instance.hba_rules(profile)
 
     def test_command(self):
-        cfg = dict(self.cfg, dataTarget="/data", volumeMB=32, maxVolumes=128)
+        cfg = dict(self.cfg, dataTarget="/data", tmpTarget="/tmp", volumeMB=32, maxVolumes=128)
         cmd = generation.command(cfg, dict(destination="/config", tlsDir="tls"), 9002)
         self.assertIn("-ip.bind=127.0.0.1", cmd)
-        self.assertEqual(cmd[4:6], ["10.8.0.61", "9002"])
+        self.assertEqual(cmd[4:7], ["10.8.0.61", "9002", "/tmp"])
         self.assertIn("-s3.port=9002", cmd)
         self.assertIn('-container-ip 127.0.0.1 -container-port "$port"', cmd[2])
         self.assertNotIn("0.0.0.0", " ".join(cmd))
