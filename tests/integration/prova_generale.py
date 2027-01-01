@@ -2361,13 +2361,13 @@ def main():
         print(json.dumps(template(),indent=2))
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=[*STEPS,"finestra"])
+    parser.add_argument("step", choices=[*STEPS,"finestra","recuperi"])
     parser.add_argument("--name", required=True)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--initial-ca", action="store_true")
     parser.add_argument("--prepare-after", help="ID della scheda conclusa da sostituire")
     args = parser.parse_args()
-    require(not args.initial_ca or args.step in ("controlla", "percorso", "sentinelle", "estensioni"), "Fase con CA iniziale")
+    require(not args.initial_ca or args.step in ("controlla", "percorso", "sentinelle", "estensioni", "recuperi"), "Fase con CA iniziale")
     import fcntl
     root = lab_root(args.name)
     os.umask(0o077)
@@ -2412,6 +2412,10 @@ def main():
             if args.step == "finestra":
                 return prova_a2.verify_window(host)
         hostnames(root,site)
+        if args.step == "recuperi":
+            import prova_percorso
+            verified_authority(root, site, initial=args.initial_ca)
+            return prova_percorso.recuperi(root, site, refresh)
         if (root/"created/d213.json").exists():
             for role in ("onboarding","semantic"):
                 lettura.revoke(load(root/"created/d213.json"), role)
@@ -2523,7 +2527,7 @@ def position(exc):
     from tools.collaudo.report import Drift
     if isinstance(exc, Drift):
         reason(str(exc))
-    if sys.argv[1:2] in (["percorso"], ["sentinelle"], ["estensioni"]):
+    if sys.argv[1:2] in (["percorso"], ["sentinelle"], ["estensioni"], ["recuperi"]):
         for frame in reversed(frames):
             name = Path(frame.filename).name
             if name in ("prova_generale.py","prova_percorso.py","prova_sentinelle.py","prova_catalogo.py","public_objects.py"):
@@ -2548,7 +2552,7 @@ def position(exc):
     if prova_postgres.valid(message) or diagnostics.public(message):
         print("Motivo", message, flush=True)
         return
-    if sys.argv[1:2] in (["percorso"],["sentinelle"],["estensioni"]):
+    if sys.argv[1:2] in (["percorso"],["sentinelle"],["estensioni"], ["recuperi"]):
         reason("Verificare il percorso funzionale")
         return
     reason(message)

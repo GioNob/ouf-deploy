@@ -8,6 +8,10 @@ Il banco isolato richiede la verifica locale anche dopo riavvio e stacco. Le des
 senza indirizzi ammessi restano in attesa. La copia a freddo include anche la coppia della porta.
 Prove locali senza rete e senza Docker. Da eseguire la macchina su Linux e da confermare
 grafo e sonda del profilo europeo CDM con una ricerca e una lettura dal sito.
+1 gennaio 2027 - Task 1446, viaggio facoltativo `recuperi`.
+Il pilota segue la quarantena parziale e il riesame delle anomalie, legge il promemoria THS
+e verifica la fermata da una nuova chat. Solo prove locali. Sul banco verificare il passaggio
+del bearer HUMAN a MCP e del correlationId della revoca a Onboarding.
 
 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali.
 Prove di accensione e spegnimento, acquisizione di A2, certificati, posta e copia manuale

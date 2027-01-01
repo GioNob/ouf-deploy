@@ -20,6 +20,13 @@
       "European CDM graph and probe against the live service"
     ]
   },
+  "recoveries1446": {
+    "dateLocal": "2027-01-01",
+    "journey": "tests/integration/prova_percorso.py#recuperi",
+    "live": "NOT_RUN",
+    "reminder": "THS_READ_ONLY",
+    "pending": ["CSV_PARTIAL_REVIEW", "CSV_VISIBLE_ANOMALIES", "MINE_STOP", "REMINDER_READ"]
+  },
   "operatorLocks1430": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

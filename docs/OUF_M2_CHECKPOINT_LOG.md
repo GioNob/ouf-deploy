@@ -2048,3 +2048,9 @@ Su Windows 430 prove superate su 432. Ripresa con successo la prova sul contratt
 nella copia indicata, resta esclusa la prova dei permessi POSIX. Verificata con simulazione
 la scomparsa dell’avviso al ritorno del DNS. Nessuna esecuzione su VM, Docker o rete.
 Il grafo e la sonda europei restano da confermare sul servizio.
+## 1 gennaio 2027 - Task 1446, recuperi
+
+Il campione lascia una chiave vuota e una data illeggibile. La prova richiede 25 righe
+visibili e una ferma, con riscontro della ricevuta THS. Per la seconda analisi verifica
+il diniego al lettore e due riletture dopo la revoca. Il promemoria si consulta una volta.
+Scambi simulati in locale. Restano da verificare sul banco il trasporto HUMAN e la revoca.

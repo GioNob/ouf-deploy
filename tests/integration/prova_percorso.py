@@ -1,4 +1,5 @@
 """D-213 synthetic owner. Public Gateway routes and synthetic, private lab state."""
+from contextlib import redirect_stdout
 import csv
 import hashlib
 import html
@@ -593,6 +594,7 @@ class Pilot:
               "selector challenge receipt next_step pending handoff chat_rows row_sheet told_rows told_pending "
               "continuation catalog published_terms concepts lost_decision restarts "
               "meaning term_job publication preview finished").split()
+    recoveries = False
     progress_file = next_step = handoff = pending = meaning = term_job = publication = None
     fields += ["selection","rename_command","renamed"]
     fields += ["exclusion","file_preview","observed","rule_command","rule_receipt","pair"]
@@ -646,9 +648,9 @@ class Pilot:
         self.chat, self.ths, self.anonymous = (Lab(root, site) for _ in range(3))
         self.base = self.chat.public
         self.batch = load(root/"live/d213.json")
-        self.catalog = self.batch["ontopia"]
+        self.catalog = None if self.recoveries else self.batch["ontopia"]
         catalog_file = root/"catalogo-collegamenti.json"
-        if catalog_file.exists():
+        if not self.recoveries and catalog_file.exists():
             acknowledged = load(catalog_file)
             require(acknowledged["binding"] == ontopia.hash_json(self.batch),"Catalogo di altra installazione")
             pin = acknowledged["pin"]
@@ -750,6 +752,10 @@ class Pilot:
             if reader is not None:
                 told = result.get("result",{})
                 seen = told.get("structuredContent") or {}
+                if params["name"] == DECIDE and params["arguments"].get("stopConfirmed"):
+                    require(result.get("id") == body["id"] and seen.get("outcome") == "UNAVAILABLE"
+                            and set(seen) == {"outcome","next"}, "Fermata non negata al lettore")
+                    return
                 # A refusal may repeat the identifier that the reader sent, and nothing else of the analysis.
                 # Only names and codes in the message. Never the text of the reply.
                 require(result.get("id") == body["id"] and told.get("isError") is True
@@ -767,6 +773,8 @@ class Pilot:
                 return result
             require(result.get("id") == body["id"] and "result" in result, "Risposta RPC")
             return result["result"]
+        if params.get("arguments",{}).get("stopConfirmed"):
+            return send()  # Never replay a revocation after a transport timeout.
         return self.retry(send)
 
     def discover(self):
@@ -1154,6 +1162,10 @@ class Pilot:
                 and source["observed"]["fileHash"] == self.sample.table_hash
                 and source["observed"]["rowCount"] == len(self.sample.rows)
                 and source["projection"]["header"] == self.sample.header, "Profilo CSV")
+        if self.catalog is None:
+            # Recuperi follows the current THS catalogue, including earlier journeys' changes.
+            pin = model["catalog"]
+            self.catalog = dict(publicationSetId=uuid(pin["publicationSetId"]), catalogHash=hash_ref("sha256:"+pin["hash"].removeprefix("sha256:")))
         if new_catalog:
             # Follow only the replacement offered on the page.
             pin = model["catalog"]
@@ -1165,7 +1177,7 @@ class Pilot:
                 and model["plan"]["roots"]["record"] == ADDRESS
                 and model["catalog"]["hash"].removeprefix("sha256:") ==
                 self.catalog["catalogHash"].removeprefix("sha256:"), "Pratica o catalogo")
-        if self.sample.terms or self.catalog.get("liveFiles"):
+        if self.sample.terms or self.catalog.get("liveFiles") or self.recoveries:
             require(model["catalog"]["publicationSetId"] == self.catalog["publicationSetId"], "Pubblicazione catalogo")
         return view
 
@@ -1418,7 +1430,7 @@ class Pilot:
         self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
         return poll_delay(body,nxt)
 
-    def follow(self, reopen=False):
+    def follow(self, reopen=False, *, until_started=False):
         step = (dict(tool=READ, arguments=dict(analysisId=self.analysis, view="ROW_MODEL")) if reopen
                 else dict(tool=UPLOAD, arguments={}))
         selector = pending = None
@@ -1464,6 +1476,12 @@ class Pilot:
             result = self.rpc("tools/call", name=name, arguments=args)
             body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
             obs = (body.get("observation") or {}) if name == WAIT else body
+            if (until_started and name in ("source.analysis.plan", WAIT, READ)
+                    and obs.get("analysisId") and not result.get("isError")):
+                require(self.upload_started and self.asset and body["next"]["action"] != "DONE",
+                        "Analisi non avviata")
+                self.analysis = obs["analysisId"]
+                return
             data = obs.get("data") or {}
             for part in (obs,data):
                 if "rowOutcome" in part:
@@ -1576,6 +1594,9 @@ class Pilot:
                     self.pause(max(20,poll_delay(body,nxt,step)))
                     continue
                 self.handoff = humans[0]
+                if self.recoveries and self.handoff["decisionKind"] != "CHOOSE_FILE":
+                    expected = "CSV_VISIBLE_ANOMALIES" if self.approved else "CSV_PARTIAL_REVIEW"
+                    require(nxt.get("reasonCode") == expected, "Passo di quarantena assente")
                 self.remember()
                 self.human(self.handoff)
                 self.answered = humans[0]["reviewUrl"]
@@ -2144,6 +2165,101 @@ def receipts(pilot):
     if getattr(pilot,"continuation",None):
         require(all(progress[k] == v for k,v in pilot.continuation.items()), "Revisione o ricevuta cambiata")
     return progress
+
+
+class RecoveryPilot(Pilot):
+    recoveries = True
+
+    def call(self, name, args):
+        result = self.rpc("tools/call", name=name, arguments=args)
+        require(not result.get("isError"), "Richiesta di recupero rifiutata")
+        return result["structuredContent"]
+
+    def mine(self, analysis):
+        args, seen = dict(view="MINE"), set()
+        while True:
+            page = self.call(READ, args)
+            require(page["outcome"] in ("LIST","MORE","EMPTY"), "Elenco analisi non disponibile")
+            if page["outcome"] == "EMPTY":
+                require(not page.get("items"), "Elenco incoerente")
+                return None
+            require(page.get("items"), "Pagina analisi vuota")
+            for item in page["items"]:
+                if item["analysisId"] == analysis:
+                    return dict(args, analysisId=analysis)
+            if page["outcome"] != "MORE":
+                return None
+            cursor = page["nextAfterAnalysisId"]
+            require(cursor and cursor not in seen, "Cursore analisi")
+            seen.add(cursor)
+            args = dict(view="MINE", afterAnalysisId=cursor)
+
+    def stop(self, original):
+        analysis = original.analysis
+        require(analysis and not original.approved, "Analisi da fermare assente")
+        selected = self.mine(analysis)
+        require(selected, "Analisi assente dalla nuova chat")
+        choice = self.call(READ, selected)
+        require(choice["outcome"] == "CONFIRM", "Conferma assente")
+        option, = choice["next"]["alternatives"]
+        args = choice["confirmation"]
+        require(option["action"] == "WAIT_FOR_HUMAN" and option["tool"] == DECIDE
+                and option["arguments"] == args and args["analysisId"] == analysis
+                and set(args) == {"analysisId","confirmUntil","commandKey"}, "Conferma discordante")
+        command = dict(args, stopConfirmed=True)
+        self.rpc("tools/call", reader=Lab(self.ths.root,self.ths.site), name=DECIDE, arguments=command)
+        require(self.mine(analysis), "Fermata dal lettore")
+        try:
+            result = self.call(DECIDE, command)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            result = self.call(READ, dict(view="MINE",analysisId=analysis))
+        require(result["outcome"] in ("REVOKED","ALREADY_REVOKED"), "Fermata non confermata")
+        for delay in (0, max(5,poll_delay(result,result["next"]))):
+            self.pause(delay)
+            require(self.call(READ, dict(view="MINE",analysisId=analysis))["outcome"] == "ALREADY_REVOKED"
+                    and self.mine(analysis) is None, "Mandato ancora attivo")
+            status = original.call(READ, dict(view="STATUS",analysisId=analysis))
+            require(status["analysisId"] == analysis and status["next"]["action"] == "BLOCKED"
+                    and status["next"]["reasonCode"] in ("MANDATE_REVOKED","ANALYSIS_MANDATE_REVOKED"),
+                    "Analisi non ferma nella chat originale")
+
+
+def recuperi(root, site, refresh):
+    # The bench also traces whole THS pages. Emit only fixed stage names here.
+    def start(sample):
+        pilot = RecoveryPilot(root,site,refresh,sample=sample)
+        pilot.discover()
+        return pilot
+
+    stage = "quarantena"
+    before = time.monotonic()
+    try:
+        with redirect_stdout(None):
+            pilot = start(Sample(single=True))
+            pilot.follow()
+            require(pilot.approved and getattr(pilot,"continuation",None) and pilot.receipt,
+                    "Riesame delle anomalie assente")
+            receipts(pilot)
+        print("Percorso quarantena",round(time.monotonic()-before,2),"s",flush=True)
+        stage = "promemoria"
+        before = time.monotonic()
+        with redirect_stdout(None):
+            notice = pilot.get(REVIEW+"recoveries/api/reminders")
+            require(isinstance(notice["items"],list) and notice["month"], "Promemoria assente")
+        print("Percorso promemoria",round(time.monotonic()-before,2),"s",flush=True)
+        stage = "fermata"
+        before = time.monotonic()
+        with redirect_stdout(None):
+            original = start(Sample(single=True))
+            original.follow(until_started=True)
+            start(original.sample).stop(original)
+        print("Percorso fermata",round(time.monotonic()-before,2),"s",flush=True)
+    except Exception as exc:
+        frame = exc.__traceback__
+        while frame.tb_next and frame.tb_next.tb_frame.f_code.co_filename == __file__:
+            frame = frame.tb_next
+        print("Motivo Recuperi",stage,"riga",frame.tb_lineno,flush=True)
+        raise ValueError("Recuperi") from None
 
 
 def extended(root, site, lab):
