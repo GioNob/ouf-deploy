@@ -1394,3 +1394,13 @@ class PathTest(unittest.TestCase):
         self.assertEqual(p.post.call_args.args[2]["decision"],"APPROVE")
         self.assertEqual([c["header"] for c in p.post.call_args_list[0].args[2]["input"]["columns"]],pilot.PUBLIC)
 
+
+class OfferShape(unittest.TestCase):
+    def test_only_closed_codes(self):
+        step = dict(action="BLOCKED", reasonCode="TABLE_ROW_CLASS_REQUIRED", userMessage="PRIVATO", alternatives=[
+            dict(tool="source.analysis.decide", userMessage="PRIVATO",
+                 arguments=dict(analysisId="privato", rowClassChoice=dict(action="ABSTAIN", reason="PRIVATO"))),
+            dict(tool="Nome Privato", arguments=dict(rowAction="parole private", csvPlan={}))])
+        self.assertEqual(pilot.offer_shape("source.analysis.read", step),
+                         ("source.analysis.read","BLOCKED","TABLE_ROW_CLASS_REQUIRED",
+                          "source.analysis.decide:-:ABSTAIN:rowClassChoice","-:-:-:csvPlan"))

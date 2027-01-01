@@ -395,6 +395,20 @@ def cited(args):
     return (args.get("csvPlan") or {}).get("key") == ["csvPlan"]
 
 
+def offer_shape(name, step):
+    """Closed codes of an offer that the pilot cannot answer. Never words, names or arguments."""
+    def code(value, form="[A-Z][A-Z0-9_]{1,63}"):
+        return value if isinstance(value, str) and re.fullmatch(form, value) else "-"
+    def kind(option):
+        args = option.get("arguments") or {}
+        known = [k for k in ("rowClassChoice","decisions","csvPlan","csvChoice","destination","view","waitRef") if k in args]
+        choice = args.get("rowClassChoice")
+        return ":".join([code(option.get("tool"), "[a-z]+(?:[._][a-z]+){1,5}"), code(args.get("rowAction")),
+                         code(choice.get("action")) if isinstance(choice, dict) else "-", *known])
+    return (code(name, "[a-z]+(?:[._][a-z]+){1,5}"), code(step.get("action")), code(step.get("reasonCode")),
+            *[kind(o) for o in step.get("alternatives") or [step]])
+
+
 def choose(step, previous, *, replace=False, identity=None):
     """Only complete offered templates. Never derive an operation from free text."""
     options = step.get("alternatives") or [step]
@@ -1446,7 +1460,11 @@ class Pilot:
                 require(name == "source.analysis.plan" and not reopen, "CSV_REF")
                 step = self.destination(nxt,args)
             else:
-                step = choose(nxt, self.plan, replace=bool(self.predecessor), identity=getattr(self.sample,"identity",None))
+                try:
+                    step = choose(nxt, self.plan, replace=bool(self.predecessor), identity=getattr(self.sample,"identity",None))
+                except ValueError:
+                    print("Motivo scelta", *offer_shape(name, nxt), flush=True)
+                    raise
             if "csvChoice" in step["arguments"] and step["arguments"] != args and not pending:
                 answer = step["arguments"]
                 require(nxt.get("reasonCode") == "DESTINATION_REQUIRED" and name == "source.analysis.plan"
