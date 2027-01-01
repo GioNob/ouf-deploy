@@ -542,7 +542,9 @@ class ReferenceInstallation(unittest.TestCase):
         calls = []
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            lab.save(root/"owner","offline")
+            # The runner is not root, and only root may give a file away.
+            with patch.object(lab.os,"fchown",create=True):
+                lab.save(root/"owner","offline")
             samples.append(csv.discovery_sample(root,lab.load(lab.REPO/"tests/fixtures/catalog-lab.json")))
             for sample in samples:
                 identity = getattr(sample,"identity",None)
@@ -620,8 +622,9 @@ class ReferenceInstallation(unittest.TestCase):
             source_dir = Path(os.environ["OUF_MCP_SOURCE"]).resolve()
             overlay = root/"overlay.json"
             name = "pilot_schema_test.go"
-            lab.save(overlay,dict(Replace={str(source_dir/"internal/kernel"/name):str(Path(__file__).with_name(name).resolve())}))
-            lab.save(root/"calls.json",calls)
+            with patch.object(lab.os,"fchown",create=True):
+                lab.save(overlay,dict(Replace={str(source_dir/"internal/kernel"/name):str(Path(__file__).with_name(name).resolve())}))
+                lab.save(root/"calls.json",calls)
             subprocess.run(["go","test","-mod=readonly","-overlay",str(overlay),"./internal/kernel",
                             "-count=1","-v","-run","^TestRehearsalArguments$"], cwd=source_dir,check=True,
                            env=dict(os.environ,OUF_PILOT_CALLS=str(root/"calls.json")),timeout=600)
