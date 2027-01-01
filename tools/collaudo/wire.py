@@ -6,6 +6,7 @@ import subprocess
 import time
 from typing import NamedTuple
 
+from scripts.a5.diagnostics import module_http
 from tools.cert_autorenew import flow
 from .report import BAD, OK, UNKNOWN, Drift
 
@@ -32,15 +33,18 @@ class Patience:
             started = time.monotonic()
             try:
                 result = work(*args)
-            except ResumeLater:
-                raise
             except WAITS as exc:
-                if getattr(exc, "retry_after", None) is not None:
+                # The service says when: a full minute of calls ends within the minute. Longer waits belong to a new run.
+                asked = getattr(exc, "retry_after", None)
+                if asked is None and isinstance(exc, ResumeLater):
                     raise
-                self.left -= time.monotonic()-started+pause
+                if asked is not None and not (str(asked).isdecimal() and int(asked) < self.left):
+                    raise
+                delay = pause if asked is None else max(1, int(asked))
+                self.left -= time.monotonic()-started+delay
                 if self.left <= 0:
-                    raise TimeoutError from None
-                self.sleep(pause)
+                    raise TimeoutError(*(exc.args if module_http(exc) else ())) from None
+                self.sleep(delay)
                 pause = min(2*pause, 20)
             else:
                 self.renew()
@@ -84,11 +88,11 @@ class Endpoint(NamedTuple):
                     if response.status >= 500 and fields.get("x-ouf-retryable") == "false":
                         raise Drift(f"errore definitivo del servizio, HTTP {response.status}")
                     if response.status >= 400 and "retry-after" in fields:
-                        error = ResumeLater()
+                        error = ResumeLater(f"HTTP {response.status}")
                         error.retry_after = fields["retry-after"]
                         raise error
                     if response.status >= 500 or response.status in (408, 425, 429):
-                        raise TimeoutError
+                        raise TimeoutError(f"HTTP {response.status}")
                     return Reply(response.status, fields, response.read(4 << 20))
 
     def call(self, method, path, headers=None, body=None, host=None):
@@ -98,8 +102,8 @@ class Endpoint(NamedTuple):
             raise Drift("certificato non valido, controllare catena e nome") from None
         except ResumeLater:
             raise
-        except (OSError, http.client.HTTPException):
-            raise TimeoutError from None
+        except (OSError, http.client.HTTPException) as error:
+            raise TimeoutError(*(error.args if module_http(error) else ())) from None
 
     def knock(self, path="/", method="GET", context=None):
         """Status, or None when the peer closes the TLS session. An unreachable port is a wait."""

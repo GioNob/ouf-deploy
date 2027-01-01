@@ -154,7 +154,7 @@ UNIT = f"(?:{UNIT}|{MISSING})"
 
 
 MODULE_CODE = r"[A-Z][A-Z0-9_]{2,59}"
-MODULE_HTTP = rf"HTTP 4[0-9]{{2}}(?: {MODULE_CODE})?"
+MODULE_HTTP = rf"HTTP [45][0-9]{{2}}(?: {MODULE_CODE})?"
 
 
 def module_http(exc):

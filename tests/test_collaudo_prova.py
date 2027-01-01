@@ -15,12 +15,12 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from tools.collaudo import main, people, prove_data, prove_network, readers, samples
 from tools.collaudo.report import BAD, OK, UNKNOWN, Drift, Report
-from tools.collaudo.wire import ADMITTED, REFUSED, UNCLEAR, Endpoint, Patience, twin
+from tools.collaudo.wire import ADMITTED, REFUSED, UNCLEAR, Endpoint, Patience, ResumeLater, twin
 
 ISSUER_KEY = b"only this fake issuer"
 HUMAN_CODE = "if claims.ouf_actor_type ~= 'HUMAN' then return ngx.exit(403) end"
@@ -665,6 +665,26 @@ class Common(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 patience(never)
         self.assertLess(sum(slept), 14)
+
+    def test_patience_waits_as_long_as_the_service_says(self):
+        def refused(after):
+            error = ResumeLater("HTTP 429")
+            error.retry_after = after
+            return error
+        slept = []
+        calls = iter([refused("40"), None])
+        def work():
+            error = next(calls)
+            if error:
+                raise error
+            return "fatto"
+        self.assertEqual(Patience(240, sleep=slept.append)(work), "fatto")
+        self.assertEqual(slept, [40])
+        for after in ("900", "Fri, 01 Jan 2027 05:00:00 GMT", None):
+            with self.assertRaisesRegex(ResumeLater, "429"):
+                Patience(240, sleep=self.fail)(Mock(side_effect=refused(after)))
+        with self.assertRaisesRegex(TimeoutError, "HTTP 503"):
+            Patience(3, sleep=lambda _: None)(Mock(side_effect=TimeoutError("HTTP 503")))
 
     def test_samples_follow_the_declaration(self):
         for pattern in (r"^/a/[0-9a-fA-F-]{36}/x$", r"^sha256:[0-9a-f]{64}$", r"^(?:one|two)-[A-Z]{2}\d+$"):
