@@ -159,6 +159,7 @@ class Access:
 
     def connector(self):
         """Use the installed tool census, independent of the denial returned by MCP."""
+        self.scopes("human", reading=True)  # Reads the declared scopes used below.
         private = "codelist.doubt.decide"
         expect(private in self.plan["scopes"]["ths"], "Scope della pagina dei dubbi assente")
         with self.report.reading(1, "scope THS richiesto dal chatbot"):
