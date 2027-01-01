@@ -150,6 +150,29 @@ class Delivery(unittest.TestCase):
             self.assertEqual(ontopia.calculate(data.getvalue(), b"", self.policy["search"],
                                                required=self.policy["terms"]), "1"*64)
 
+    def test_calculator_gets_the_switch_of_the_container(self):
+        from tools.ontopia_egress import projection
+        from tools.site_profile import first_features
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as jar:
+            jar.writestr("META-INF/build-info.properties", b"build.version=1")
+        seen = []
+
+        def run(cmd, cwd, env, **_):
+            seen.append({k: v for k, v in env.items() if k not in ("PATH", "LANG")})
+            return subprocess.CompletedProcess(cmd, 0, b'D213-LOCAL\nD213-BIND={}\nD144='+b"1"*64+b"\n", b"")
+        files = {"live.json": b'{"ouf":{"semantic":{"providers":{}}}}', "live.properties": b"a=b\n"}
+        with patch.object(ontopia.shutil, "which", side_effect=lambda name: "/"+name), \
+                patch.object(ontopia.subprocess, "run", side_effect=run), \
+                patch.object(projection, "indexed", return_value=["a=b\n"]), \
+                patch("tools.site_profile.ontopia_check.registered"):
+            for live in (None, files):
+                seen.clear()
+                ontopia.calculate(data.getvalue(), projection.IMPORT.encode(), self.policy["search"], live=live)
+                expected = first_features.discovery_environment({"liveCatalog": {"a": 1}} if live else {}, "semantic", "")
+                self.assertEqual(seen, [expected]*2)
+        self.assertEqual(expected, {"OUF_SEM_CSV_EXTERNAL_DISCOVERY_V2_ENABLED": "true"})
+
     def test_stage_replay(self):
         root = self.root / "next"
         root.mkdir()

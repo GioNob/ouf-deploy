@@ -193,13 +193,17 @@ def calculate(content, raw, probe, *, required=None, live=None):
             build.parent.mkdir(parents=True, exist_ok=True)
             build.write_bytes(jar.read("META-INF/build-info.properties"))
         cp = "BOOT-INF/classes:BOOT-INF/lib/*"
+        # The container receives this switch as a variable, and Semantic counts its effect in the frame.
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        if first_features.discovery_v2(live is not None):
+            env[first_features.DISCOVERY_ENV["semantic"]] = "true"
 
         def run(*cmd):
             check_memory()
             executable = shutil.which(cmd[0])
             require(executable, "Calcolatore D-144, serve JDK 21 nel PATH")
             try:
-                result = subprocess.run([executable, *cmd[1:]], cwd=work, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                result = subprocess.run([executable, *cmd[1:]], cwd=work, env=env,
                                         capture_output=True, timeout=900)
             except subprocess.TimeoutExpired:
                 raise TimeoutError from None
