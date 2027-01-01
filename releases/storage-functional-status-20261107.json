@@ -5,6 +5,16 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "ordinaryRelationRehearsal1386": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_RELAZIONE_ORDINARIA_1386.md",
+    "scope": "OFFLINE",
+    "pythonPassed": 215,
+    "pythonSkipped": 1,
+    "goPassed": 1,
+    "javaPostgresPassed": 2,
+    "integratedOrdersVerified": false
+  },
   "liveCatalogRehearsal1377": {
     "dateLocal": "2027-01-01",
     "document": "docs/OUF_RICERCA_DAL_VIVO_1377.md",

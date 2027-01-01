@@ -2,6 +2,10 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - [Task 1386, relazioni ordinarie](OUF_RELAZIONE_ORDINARIA_1386.md).
+Il laboratorio propone tramite il client THS del titolare e aspetta la classe pubblicata.
+Verificati offline catalogo MCP e ciclo delle due relazioni in Semantic. Restano i due ordini della prova integrata.
+
 1 gennaio 2027 - [Task 1377, ricerca dal vivo](OUF_RICERCA_DAL_VIVO_1377.md).
 Il laboratorio controlla le destinazioni, riconcilia EXCLUDE e lega il riavvio alla seconda ricerca.
 Le due parole sono ammesse nella prova Java locale. MCP aggiunge proposte generiche anche dopo una ricerca per titolo vuota.

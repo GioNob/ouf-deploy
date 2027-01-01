@@ -104,6 +104,14 @@ class ExternalDiscovery(unittest.TestCase):
                 lab.artifacts.gateway_inventory(bundle,live=False)
             else:
                 from tools.site_profile import human, surfaces
+                public = lab.access.published(bundle["resources"],source=True)
+                self.assertTrue(set(human.PROPOSALS.values()).isdisjoint(public))
+                for op,scope in human.PROPOSALS.items():
+                    route, = [r["body"] for r in bundle["resources"] if r["id"]=="semantic-human-proposal-"+op]
+                    self.assertEqual(route["uri"],"/api/semantic/v1/proposal-commands/"+op)
+                    self.assertEqual(route["labels"]["ouf-exposure"],"internal")
+                    self.assertIn("ouf-ths-client-id",route["labels"])
+                    self.assertEqual(route["plugins"]["openid-connect"]["required_scopes"],[scope])
                 page, = [r["body"] for r in bundle["resources"] if r["id"]==human.REVIEW]
                 path = "/trusted-human/onboarding/api/"+self.doc("offers-v2")["view"]["challengeId"]+"/discovery"
                 # A partially upgraded publisher must be rejected even with all service routes.
@@ -838,6 +846,123 @@ class ReferenceInstallation(unittest.TestCase):
         pilot.post.assert_not_called()
         target.post.assert_not_called()
 
+    def test_relation_proposals_use_the_installed_ths_scopes(self):
+        from tools.site_profile import authorization, csv_config, human
+        from uuid import uuid4
+        import prova_percorso as csv
+        terms = csv_config.term_settings("api.ouf-lab-prova.test", {})
+        spec = next(lab.ordinary_relations({"access":{"csvTerms":terms}}))
+        caps = list(human.PROPOSALS.values())
+        scopes = authorization.tool_scopes(
+            [dict(toolName=c[4:],requiredAuthorizationCapability=c) for c in caps],
+            {c:dict(allowedActors=["HUMAN"],requiredScope=c) for c in caps})
+        self.assertEqual(scopes,["mcp.connect"])
+        roles = authorization.role_specs({"operatore":"operator"})
+        self.assertTrue(set(caps) <= set(roles["titolare"][-1].split()))
+        pilot = Mock(tools=set(), scopes=scopes, ordinary_reviews={}, base="https://api.ouf-lab-prova.test")
+        pilot.chat.internal = "https://private.ouf-lab-prova.test:8443"
+        pilot.chat.authorize.return_value = {"access_token":"synthetic"}
+        pilot.retry.side_effect = lambda operation: operation()
+        pilot.command_id.side_effect = lambda op: csv.Pilot.command_id(pilot,op)
+        pilot.sample = csv.Sample(single=True)
+        revision,run,challenge = [str(uuid4()) for _ in range(3)]
+        draft = dict(revisionId=revision,rowVersion=0,state="DRAFT")
+        valid = dict(draft,state="VALIDATED",currentValidationRunId=run)
+        review = dict(draft,state="UNDER_REVIEW",currentChallenge=dict(challengeId=challenge))
+        pilot.chat.send.side_effect = [Mock(status_code=200,json=Mock(return_value=x)) for x in (draft,valid,review)]
+        pilot.get.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            lab.publish_relation(pilot,spec)
+        pilot.rpc.assert_not_called()
+        self.assertEqual(pilot.ordinary_reviews[spec["semanticId"]],dict(revision=revision,challenge=challenge))
+        version = dict(revisionId=revision,expectedRowVersion=0)
+        for call,op,body in zip(pilot.chat.send.call_args_list,("create","validate","review"),
+                                (spec,version,dict(version,validationRunId=run)),strict=True):
+            self.assertEqual(call.args,(pilot.chat.internal+"/api/semantic/v1/proposal-commands/"+op,"POST"))
+            self.assertEqual(call.kwargs["json"],body)
+            self.assertEqual(call.kwargs["headers"]["Idempotency-Key"],
+                             pilot.command_id(human.PROPOSALS[op][4:]+"/"+spec["semanticId"]))
+            self.assertEqual(call.kwargs["headers"]["Authorization"],"Bearer synthetic")
+        for call in pilot.chat.authorize.call_args_list:
+            self.assertEqual(set(call.args[0]),set(caps)-{human.PROPOSALS["read"]})
+            self.assertEqual(call.args[1:],("titolare","ths",pilot.base+"/login/oauth2/code/ouf-ths"))
+        pilot.post.assert_not_called()
+
+    def test_relation_ths_refusal_reports_only_the_operation_and_codes(self):
+        from tools.site_profile.csv_config import term_settings
+        _,spec = lab.ordinary_relations({"access":{"csvTerms":term_settings("api.ouf-lab-prova.test",{})}})
+        pilot = Mock(tools=set(),scopes=["mcp.connect"],ordinary_reviews={},base="https://api.ouf-lab-prova.test")
+        pilot.chat.internal = "https://private.ouf-lab-prova.test:8443"
+        pilot.chat.authorize.return_value = {"access_token":"synthetic"}
+        pilot.retry.side_effect = lambda operation: operation()
+        pilot.chat.send.return_value = Mock(status_code=403,json=Mock(return_value={
+            "status":403,"code":"SEM_FORBIDDEN","detail":spec["semanticId"]}))
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+            lab.publish_relation(pilot,spec)
+        self.assertIn("semantic.propose diretta state HTTP_403 code SEM_FORBIDDEN",out.getvalue())
+        self.assertNotIn(spec["semanticId"],out.getvalue())
+        self.assertNotIn("synthetic",out.getvalue())
+        pilot.rpc.assert_not_called()
+
+    def test_relation_waits_keep_the_key_and_print_only_codes(self):
+        from uuid import uuid4
+        from tools.site_profile.csv_config import term_settings
+        terms = term_settings("api.ouf-lab-prova.test",{})
+        for spec,side in zip(lab.ordinary_relations({"access":{"csvTerms":terms}}),("inversa","diretta")):
+            pilot = Mock(tools={"semantic.propose"},ordinary_reviews={})
+            pilot.command_id.return_value = str(uuid4())
+            pilot.rpc.side_effect = [
+                dict(isError=True,content=[dict(text=json.dumps(dict(
+                    code="ADMISSION_WINDOW_BUDGET_EXHAUSTED",retryAfterSeconds=31)))]),
+                dict(isError=True,structuredContent=dict(retryable=True,code="BUSY",retryAfterSeconds=12)),
+                dict(structuredContent=dict(next=dict(action="POLL",pollAfterSeconds=8))),
+                dict(isError=True,structuredContent=dict(state="BLOCKED",code="REQUEST_INVALID",
+                     retryable=False,message=spec["semanticId"],next=dict(reasonCode="INVALID_SHAPE")))]
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+                lab.publish_relation(pilot,spec)
+            self.assertEqual([c.args for c in pilot.pause.call_args_list],[(31,),(12,),(8,)])
+            self.assertEqual(pilot.rpc.call_count,4)
+            self.assertTrue(all(c == pilot.rpc.call_args_list[0] for c in pilot.rpc.call_args_list))
+            pilot.command_id.assert_called_once()
+            for value in (side,"semantic.propose","BLOCKED","REQUEST_INVALID","INVALID_SHAPE","false"):
+                self.assertIn(value,out.getvalue())
+            self.assertNotIn(spec["semanticId"],out.getvalue())
+            pilot.post.assert_not_called()
+
+    def test_relation_terminal_errors_never_echo_content(self):
+        from tools.site_profile.csv_config import term_settings
+        terms = term_settings("api.ouf-lab-prova.test",{})
+        spec = next(lab.ordinary_relations({"access":{"csvTerms":terms}}))
+        for result in (dict(isError=True,content=[dict(text="segreto privato")]),
+                       dict(isError=True,structuredContent=dict(code="segreto",state="BAD segreto",
+                            reasonCode=["segreto"],retryable="segreto",next="segreto")),
+                       dict(isError=True,structuredContent=dict(code="ORCHESTRATION_BUDGET_EXHAUSTED",
+                            retryable=False,reasonCode="R"*81))):
+            pilot = Mock(tools={"semantic.propose"},ordinary_reviews={})
+            pilot.rpc.side_effect = [result]
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+                lab.publish_relation(pilot,spec)
+            self.assertIn("semantic.propose",out.getvalue())
+            self.assertNotIn("segreto",out.getvalue())
+            self.assertNotIn("R"*81,out.getvalue())
+            pilot.pause.assert_not_called()
+
+    def test_relation_validation_failure_is_not_an_approval(self):
+        from uuid import uuid4
+        from tools.site_profile.csv_config import term_settings
+        spec = next(lab.ordinary_relations({"access":{"csvTerms":term_settings("api.ouf-lab-prova.test",{})}}))
+        pilot = Mock(tools={"semantic.propose","semantic.review.prepare"},ordinary_reviews={})
+        draft = dict(state="DRAFT",revisionId=str(uuid4()),rowVersion=0)
+        failed = dict(draft,state="VALIDATION_FAILED",status="FAIL",currentValidationRunId=str(uuid4()),
+                      issues=[dict(rule_id="VAL-002",message="segreto")])
+        pilot.rpc.side_effect = [dict(structuredContent=doc) for doc in (draft,failed)]
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+            lab.publish_relation(pilot,spec)
+        self.assertIn("semantic.review.prepare",out.getvalue())
+        self.assertIn("VALIDATION_FAILED",out.getvalue())
+        self.assertNotIn("segreto",out.getvalue())
+        pilot.post.assert_not_called()
+
     def test_governed_pair_and_reconciliation(self):
         from uuid import uuid4
         from prova_percorso import ADDRESS
@@ -879,6 +1004,42 @@ class ReferenceInstallation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     lab.publish_relation(pilot,spec)
                 pilot.post.assert_not_called()
+
+    def test_companion_waits_for_published_address_before_either_order(self):
+        import prova_percorso as csv
+        from tools.site_profile.csv_config import term_settings
+        from uuid import uuid4
+        site = {"access":{"csvTerms":term_settings("api.ouf-lab-prova.test",{})}}
+        for order in ("source","target"):
+            pilot = Mock(sample=csv.Sample(single=True).references(), batch={}, rule_command=None,
+                         ordinary_reviews={},tenant="lab")
+            def publish(owner, spec):
+                self.assertEqual(query.call_count,6)
+                self.assertEqual(spec["definition"]["domainRefs"],[csv.ADDRESS])
+                owner.ordinary_reviews[spec["semanticId"]] = dict(revision=str(uuid4()))
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,OUF_REFERENCE_ORDER=order), \
+                    patch.object(lab,"lab_query",side_effect=["t"]*4+["f","t"]) as query, \
+                    patch.object(lab,"publish_relation",side_effect=publish) as proposals, \
+                    patch.object(lab,"reference_catalog") as catalog, patch.object(csv,"Pilot") as target, \
+                    patch.object(lab,"publish_target") as start, patch.object(lab,"save",side_effect=lambda p,d:p.write_text(json.dumps(d))):
+                root = Path(tmp)
+                (root/"seme.json").write_text(json.dumps("f"*32))
+                target.return_value.sample = lab.reference_target(pilot.sample,csv.sample_tag(root,"destinazione"))
+                result = lab.companion(root,site,pilot)
+                self.assertIn(csv.ADDRESS,query.call_args.args[2])
+                self.assertIn("PUBLISHED",query.call_args.args[2])
+                self.assertIn("ACTIVE",query.call_args.args[2])
+                pilot.pause.assert_called_once_with(5)
+                self.assertEqual([c.args[1]["localName"] for c in proposals.call_args_list],
+                                 ["indirizzoCitatoDa","citaIndirizzo"])
+                catalog.assert_called_once_with(root,pilot,list(pilot.ordinary_reviews.values())[-1]["revision"])
+                self.assertIs(result,target.return_value)
+                result.resume.assert_called_once_with(root,"destinazione")
+                self.assertEqual(start.called,order=="target")
+                query.side_effect = [""]
+                with self.assertRaises(ValueError):
+                    lab.companion(root,site,pilot)
+                self.assertEqual(proposals.call_count,2)
 
     def test_catalogue_waits_for_ack_on_current_revision(self):
         from uuid import uuid4

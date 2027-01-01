@@ -1511,23 +1511,81 @@ def ordinary_relations(site):
                    semanticVersion="1.0.0",labels={"it":label},definition=definition)
 
 
+def human_proposal(pilot, tool, key, args):
+    """Same owner commands via the private Gateway, on sites reserving proposals to THS."""
+    from tools.site_profile.human import PROPOSALS
+    routes = {PROPOSALS[op]:op for op in ("create","validate","review")}
+    require(routes.keys().isdisjoint(pilot.scopes), "Scope proposte discordanti")
+    operation = routes["ouf."+tool]
+
+    def send():
+        # authorize clears cookies. Keep the session used to review the card intact.
+        session = pilot.chat
+        token = session.authorize(list(routes),"titolare","ths",pilot.base+"/login/oauth2/code/ouf-ths")
+        response = session.send(session.internal+"/api/semantic/v1/proposal-commands/"+operation,"POST",
+                                headers={"Authorization":"Bearer "+token["access_token"],"Idempotency-Key":key},
+                                json=args,expected=(400,401,403,404,409,412,422))
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if response.status_code != 200:
+            body = body if isinstance(body,dict) else {}
+            body.setdefault("state","HTTP_"+str(response.status_code))
+            return True,body
+        return False,body
+
+    return pilot.retry(send)
+
+
+def relation_reply(result):
+    body = result.get("structuredContent")
+    if not body:
+        try:
+            body = json.loads(result["content"][0]["text"])
+        except (ValueError,TypeError,KeyError,IndexError):
+            body = None
+    return result.get("isError",False),body
+
+
 def publish_relation(pilot, proposal):
-    """Ordinary single-revision MCP proposal, followed by the owner's two THS actions."""
+    """Ordinary single revision followed by the owner's two THS actions."""
     from prova_percorso import uuid
     iri = proposal["semanticId"]
     error = "Revisione della relazione ordinaria discordante"
 
     def command(tool, **args):
-        require(tool in pilot.tools, "Strumento semantico assente")
         key = pilot.command_id(tool+"/"+iri)
-        result = pilot.rpc("tools/call",name=tool,arguments=dict(commandKey=key,**args))
-        require(not result.get("isError"),error)
-        return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+        side = "diretta" if "inverseRef" in proposal["definition"] else "inversa"
+        while True:
+            if tool in pilot.tools:
+                failed,body = relation_reply(pilot.rpc("tools/call",name=tool,arguments=dict(commandKey=key,**args)))
+            else:
+                failed,body = human_proposal(pilot,tool,key,args)
+            body = body if isinstance(body,dict) else {}
+            nxt = body["next"] if isinstance(body.get("next"),dict) else {}
+            state = body.get("state")
+            reason_code = body.get("reasonCode") or nxt.get("reasonCode")
+            retry = body.get("retryable")
+            wait = (retry is True or nxt.get("action") == "POLL" or
+                    any(value in ("ADMISSION_WINDOW_BUDGET_EXHAUSTED","SEMANTIC_READ_WINDOW_BUDGET_EXHAUSTED")
+                        for value in (body.get("code"),reason_code)))
+            if not wait and not failed and state in ("DRAFT","VALIDATED","UNDER_REVIEW"):
+                return body
+            diagnostic = ["Attesa" if wait else "Verificare",tool,side]
+            for name,value in (("state",state or body.get("status")),("code",body.get("code")),("reasonCode",reason_code)):
+                if isinstance(value,str) and re.fullmatch("[A-Z][A-Z0-9_]{2,79}",value):
+                    diagnostic.extend((name,value))
+            if type(retry) is bool:
+                diagnostic.extend(("retryable",str(retry).lower()))
+            print("Motivo",*diagnostic,flush=True)
+            require(wait,error)
+            delays = (source.get(field) for source in (body,nxt) for field in ("retryAfterSeconds","pollAfterSeconds"))
+            pilot.pause(max((d for d in delays if type(d) is int and d > 0),default=5))
 
     if iri not in pilot.ordinary_reviews:
         draft = command("semantic.propose",**proposal)
         revision = uuid(draft["revisionId"])
-        require(draft["state"] in ("DRAFT","VALIDATED","UNDER_REVIEW"),error)
         version = dict(revisionId=revision,expectedRowVersion=0)
         if draft["state"] == "DRAFT":
             require(draft["rowVersion"] == 0,error)
@@ -1619,6 +1677,23 @@ def companion(root, site, pilot):
         save(marker,initial)
     require(load(marker) == initial, "Ordine o installazione cambiati")
     pilot.discover()
+    # D-180 publishes the class from the mirror. A failed validation would itself
+    # become a durable receipt, so wait before issuing either proposal.
+    address = f"""
+        SELECT EXISTS (
+          SELECT FROM ouf_sem.semantic_artifact a
+          JOIN ouf_sem.artifact_active_revision ar USING (artifact_id)
+          JOIN ouf_sem.artifact_revision r USING (artifact_id,revision_id)
+          JOIN ouf_sem.semantic_publication_member m USING (revision_id,semantic_id)
+          WHERE a.semantic_id='{csv.ADDRESS}' AND a.artifact_type='CLASS'
+            AND a.retired_at IS NULL AND r.lifecycle_status='ACTIVE'
+            AND m.publication_set_id=(SELECT publication_set_id FROM ouf_sem.semantic_publication_set
+                                      WHERE status='PUBLISHED' ORDER BY publication_no DESC LIMIT 1))
+    """
+    while (published := lab_query(root,"semantic",address)) != "t":
+        require(published == "f", "Stato della classe non verificato")
+        print("Motivo Attesa ADDRESS_NOT_PUBLISHED",flush=True)
+        pilot.pause(5)
     if not hasattr(pilot,"ordinary_reviews"):
         pilot.ordinary_reviews = {}
     for proposal in relations:

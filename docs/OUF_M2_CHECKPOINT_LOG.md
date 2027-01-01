@@ -1966,3 +1966,9 @@ Sette prove mirate superate. Registro dei vuoti verificato per modulo.
 Verificati offline il lessico delle due colonne sintetiche e la compatibilità delle proposte generiche.
 Corretti il controllo della porta, la versione della scheda e la ripresa del pilota. 241 test superati e uno saltato per i permessi Linux.
 La colonna senza proposte e il riavvio durante una ricerca restano da provare nel laboratorio.
+
+## 1 gennaio 2027 - [Task 1386, relazioni ordinarie](OUF_RELAZIONE_ORDINARIA_1386.md)
+
+Riprodotti il filtro degli scope MCP e la validazione fallita senza la classe. Corretto il pilota del laboratorio.
+215 test Python superati, uno saltato per permessi Linux. Un test Go e due test Java con PostgreSQL superati in copie temporanee.
+Nessuna esecuzione integrata o modifica dei quattro moduli.
