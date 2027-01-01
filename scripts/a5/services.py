@@ -136,9 +136,11 @@ def parameters(cfg):
     if isinstance(cfg, dict) and isinstance(cfg.get("runner"),dict) and cfg["runner"].get("mode") == "locale":
         r = cfg["runner"]
         if (r.keys() != {"mode","ambiente","custode","windowHours","label","unit"}
-                or r.get("ambiente") != "laboratorio" or r.get("custode") != "laboratorio"
+                or r.get("ambiente") not in ("laboratorio", "produzione")
+                or not m.matches(r"[a-z_][a-z0-9_-]{0,31}", r.get("custode"))
+                or (r["ambiente"] == "laboratorio") != (r["custode"] == "laboratorio")
                 or type(r.get("windowHours")) is not int or r["windowHours"] <= 0):
-            errors.append("Runner locale riservato al custode laboratorio in ambiente laboratorio")
+            errors.append("Senza runner serve un custode nominativo in produzione, laboratorio solo nella prova isolata")
         cfg = dict(cfg, runner={k:r.get(k) for k in ("label","unit")})
         spec["runner"] = dict(label="", unit="")
     check(cfg, spec, "")
@@ -535,8 +537,8 @@ class Host:
 
     def routing(self):
         a2, r = self.a2, self.r
-        require(not self.local or self.c["custodian"] == self.r["custode"] == "laboratorio",
-                "Verificare il custode del laboratorio")
+        require(not self.local or self.c["custodian"] == self.r["custode"],
+                "Verificare il custode locale")
         runner.binding(dict(self.c, runnerName=a2["runnerName"], runnerRepository=a2["repository"],
                             runnerLabel=r["label"], runnerUnit=r["unit"]))
         routes = self.inputs["routes"]

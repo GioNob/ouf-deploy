@@ -50,7 +50,7 @@ class Versione(unittest.TestCase):
         with contextlib.redirect_stderr(out):
             self.assertEqual(kit.main(["parametri", str(target)]), 2)
         for key in ("admin", "tenant", "deploy.repositoryId", "deploy.environmentId", "deploy.reviewerIds",
-                    "runner", "custode", "address", "subnet", "callback", "rawRetentionDays",
+                    "custode", "address", "subnet", "callback", "rawRetentionDays",
                     "postgres.memoryMiB", "reprocessing", "tls.catena", "tls.chiave"):
             self.assertIn(key, out.getvalue())
         self.assertNotIn("riservato", out.getvalue())

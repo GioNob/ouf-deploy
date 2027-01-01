@@ -10,9 +10,9 @@ from tools.site_profile import access, authorization, csv_config, first_site, on
 
 ORIGIN = {
     "ambiente":"responsabile installazione, laboratorio isolato o produzione",
-    "runner":"gestore GitHub, true obbligatorio in produzione",
+    "runner":"gestore GitHub, false se le impronte le deposita il custode sul server",
     "generation":"sistemista, nome nuovo per percorsi, reti e runner",
-    "custode":"sistemista, nuovo account Linux di custodia, laboratorio per esecuzione locale",
+    "custode":"sistemista, nuovo account Linux di custodia, laboratorio nella prova isolata",
     "runnerAccount":"sistemista, nuovo account Linux separato per il runner",
     "zone":"gestore DNS, dominio base",
     "dnsName":"hostname completo del server registrato nel DNS",
@@ -213,7 +213,7 @@ def errors(p, defaults):
     if p.get("ambiente") not in ("laboratorio", "produzione"):
         fail("ambiente")
     if p.get("ambiente") != "laboratorio":
-        if p.get("runner") is not True:
+        if type(p.get("runner")) is not bool:
             fail("runner")
         if value("custode") == "laboratorio":
             fail("custode")

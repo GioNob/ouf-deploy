@@ -605,6 +605,27 @@ class Delivery(unittest.TestCase):
         s["runner"] = dict(mode="locale",custode="laboratorio",ambiente="produzione",label="l",unit="u",windowHours=1)
         self.assertIn("laboratorio"," ".join(kit.services.parameters(s)))
 
+    def test_production_without_runner(self):
+        import json
+        p = dict(self.p, ambiente="produzione", custode="custode", runner=False, zone="ente.example",
+                 dnsName="host.ente.example", callback="https://chat.ente.example/callback",
+                 nativeMode="configured", nativeSources={"sha256:"+"a"*64:dict(host="source.ente.example", port=8443)},
+                 deploy=dict(self.p["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
+        kit.validate(p)
+        for change in (dict(custode="laboratorio"), dict(ambiente="laboratorio"), dict(runner="no"),
+                       dict(deploy=self.p["deploy"])):
+            with self.assertRaises(kit.Stop):
+                kit.validate(p | change)
+        data = dict(self.data, images=dict(self.data["images"], caddy="sha256:"+"c"*64))
+        docs = kit.render(p, self.folder, data)
+        cfg, machine = json.loads(docs["servizi.json"]), json.loads(docs["macchina.json"])
+        self.assertEqual(kit.services.parameters(cfg), [])
+        self.assertEqual(cfg["tls"]["profilo"], "acme")  # The public authority, as with the runner.
+        self.assertEqual(machine["custodian"], "custode")
+        self.assertEqual((cfg["runner"]["mode"], cfg["runner"]["custode"]), ("locale", "custode"))
+        for change in (dict(custode="laboratorio"), dict(ambiente="laboratorio"), dict(custode="")):
+            self.assertTrue(kit.services.parameters(dict(cfg, runner=cfg["runner"] | change)))
+
 
 class LiveDelivery(unittest.TestCase):
     live = True

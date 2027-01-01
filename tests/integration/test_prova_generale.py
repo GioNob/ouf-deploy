@@ -2374,7 +2374,7 @@ class Rehearsal(unittest.TestCase):
         def dispatch(owner,batch,flow):
             calls.append(flow)
             if not vote.exists():
-                print("Custode laboratorio, esaminare",path.as_posix(),"e depositare",pin,"in",vote.as_posix())
+                print("Custode locale, esaminare",path.as_posix(),"e depositare",pin,"in",vote.as_posix())
             raise TimeoutError
         flow = dict(next=dict(step="semantic",workflow="module-install.yml"))
         with patch.object(local_a2,"advance",side_effect=dispatch), patch.object(services,"private",lab.load), \

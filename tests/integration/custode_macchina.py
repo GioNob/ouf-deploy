@@ -41,7 +41,7 @@ def guard(identity, machine_id, cloud_id, hostname, c, cfg):
 def request(output, work, pending):
     requests = []
     for line in output.splitlines():
-        match = re.fullmatch(r"(?:Verificare il piano A2|Esaminare le aggiunte IAM in|Custode laboratorio, esaminare)"
+        match = re.fullmatch(r"(?:Verificare il piano A2|Esaminare le aggiunte IAM in|Custode locale, esaminare)"
                              r" (/\S+) e depositare ([a-f0-9]{64}) in (/\S+)", line)
         if match:
             source, pin, target = match.groups()

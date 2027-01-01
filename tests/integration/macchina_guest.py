@@ -629,7 +629,7 @@ def diagnostics(lines):
              ("Controllare input", "input"), ("In attesa", "attesa"),
              ("Esaminare le aggiunte IAM", "iam-voto"), ("Verificare il piano A2", "a2"),
              ("Attesa preparazione", "clock"), ("Verificare HUMAN", "custode"),
-             ("Custode laboratorio,", "a2"), ("Prossimo passo", "a2"))
+             ("Custode locale,", "a2"), ("Prossimo passo", "a2"))
     result = dict(phase="", reason="fase", log=[], containers={}, stopped={})
     for line in lines:
         if re.fullmatch("Fase [a-z]+", line):

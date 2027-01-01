@@ -121,7 +121,7 @@ Il kit determina ambito, quota, sonde e limiti. Dopo la copia locale viene il ca
 
 | Campi | Da chi prenderli |
 |---|---|
-| `ambiente`, `runner`, `generation`, `custode`, `runnerAccount` | Per il sito usa `produzione`, il booleano `true`, un nome nuovo e i due account concordati. Il custode locale `laboratorio` senza runner vale solo per una prova isolata. `windowHours` è un numero intero positivo. Regola solo la finestra locale. |
+| `ambiente`, `runner`, `generation`, `custode`, `runnerAccount` | Per il sito usa `produzione`, un nome nuovo e i due account concordati. Con `runner` a `false` le impronte le deposita il custode sul server: bastano nove depositi e non serve alcun lavoro GitHub. Con `true` ogni fase passa da GitHub Actions. Il custode `laboratorio` vale solo per una prova isolata. Oggi il runner non si può aggiungere a un sito già installato e il rilascio dei singoli moduli lo richiede. `windowHours` è un numero intero positivo. Regola solo la finestra locale. |
 | `zone`, `dnsName`, `address`, `subnet`, `storageSubnet`, `etcdSubnet`, `tls` | Piano di rete e certificati. Con `zone` uguale a `ouf.example` i nomi predefiniti sono `api.ouf.example` e `iam.ouf.example`. |
 | `deploy` | Dall'amministratore GitHub ottieni repository, ramo, ID numerici del repository, dell'ambiente e dei revisori. Sostituisci tutti gli ID di prova. |
 | `tenant`, `realm`, `admin`, `adminRole`, `operatorRole`, `callback` | Gestori IAM e chatbot. Distingui l'account di amministrazione Keycloak dal ruolo della persona che decide i permessi. Scegli due ruoli distinti, diversi da quelli riservati e da `csv`, `esperto`, `lettore` e `scadenza`. |
@@ -253,7 +253,7 @@ Il primo comando mostra i file interessati e `planSha256`. Il secondo legge le r
 (umask 077; set -C; printf '%s\n' "${DIGEST:?}" > "${DESTINAZIONE:?}")
 ```
 
-La stessa modalità vale per le richieste successive di deposito di un'impronta. I file devono essere root, modo 0600. Se un file esiste già confronta il piano e l'esito precedente. Non sovrascriverlo. Il programma riprende, ricalcola l'impronta e applica il piano. In laboratorio con runner locale attendi le richieste `Custode laboratorio` al posto dei lavori GitHub. Anche con TLS interno e senza runner segui i passi 7–9 per le decisioni personali. La consegna installa la risoluzione interna di API e IAM locale sul server. Per IAM esterno resta il DNS del gestore.
+La stessa modalità vale per le richieste successive di deposito di un'impronta. I file devono essere root, modo 0600. Se un file esiste già confronta il piano e l'esito precedente. Non sovrascriverlo. Il programma riprende, ricalcola l'impronta e applica il piano. Con `runner` a `false` attendi le richieste `Custode locale` al posto dei lavori GitHub e salta le parti del passo 6 e seguenti che li avviano. Anche con TLS interno e senza runner segui i passi 7–9 per le decisioni personali. La consegna installa la risoluzione interna di API e IAM locale sul server. Per IAM esterno resta il DNS del gestore.
 
 ### 6. Crea le banche e l'accesso riservato
 

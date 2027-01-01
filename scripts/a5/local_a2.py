@@ -17,7 +17,7 @@ from tools.site_profile import foundation
 def vote(work, name, pin, plan):
     path = work/("rilascio-"+name+".sha256")
     if not path.exists():
-        print("Custode laboratorio, esaminare", plan, "e depositare", pin, "in", path)
+        print("Custode locale, esaminare", plan, "e depositare", pin, "in", path)
         raise TimeoutError
     m.checked_file(path, mode=0o600)
     require(path.read_text().strip() == pin, "Riesaminare piano e impronta in "+str(path))
@@ -149,8 +149,8 @@ def private_opening(host, state):
 def advance(host, batch, flow):
     import fcntl
     from scripts.a5.services import A2
-    require(host.local and host.c["custodian"] == host.r["custode"] == host.r["ambiente"] == "laboratorio"
-            and os.geteuid() == 0 and sys.flags.isolated, "Richiesto custode locale laboratorio")
+    require(host.local and host.c["custodian"] == host.r["custode"]
+            and os.geteuid() == 0 and sys.flags.isolated, "Richiesto custode locale")
     with contextlib.ExitStack() as stack:
         installation = os.open(A2.parent, os.O_DIRECTORY)
         stack.callback(os.close, installation)
@@ -197,7 +197,7 @@ def execute(host, cfg, batch, flow, state):
             foundation.put(path, m.seed.canonical(dict(binding, until=end.strftime("%Y-%m-%dT%H:%M:%SZ"))))
         record = store.read(path)
         fields["until"] = record["until"]
-        require(record == dict(binding, until=fields["until"]), "Riesaminare la finestra di laboratorio")
+        require(record == dict(binding, until=fields["until"]), "Riesaminare la finestra locale")
     elif name != "apertura":
         fields["windowRun"] = parent
     request = dict(fields, commit=cfg["commit"], attempt="1", run=run, phase="plan")
