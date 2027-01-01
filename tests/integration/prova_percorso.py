@@ -51,6 +51,7 @@ INTEGER = "http://www.w3.org/2001/XMLSchema#integer"
 QUANTITY, DURATION, ENUM = NEW = ("ampiezza_lunaria", "durata_lunaria", "fascia_lunaria")
 LABELS = {field:field.replace("_"," ") for field in NEW}
 ENTRIES = ("Alba", "Vespro")
+GENERIC = "Proposta generica · "  # Words that fit any record: shown last, never a meaning found for the column.
 UNITS = {QUANTITY:"metri", DURATION:"ore"}
 # One letter away from an entry: a person must decide. A word unlike any entry is refused without a question.
 UNKNOWN = "Vespra"
@@ -1855,7 +1856,7 @@ class TermPilot(Pilot):
         if not self.term_job:
             offered = view["card"]["meaningReview"]["columns"]
             require([c["title"] for c in offered] == self.sample.header
-                    and all(not c["options"] for c in offered if c["title"] in NEW)
+                    and all(o["label"].startswith(GENERIC) for c in offered if c["title"] in NEW for o in c["options"])
                     and any(c["options"] for c in offered if c["title"] in PUBLIC),
                     "Servono tre colonne senza proposta e una scheda esistente")
             require(plan["canPropose"] and plan["canSearch"] and plan["canReview"] and plan["canPublish"],
