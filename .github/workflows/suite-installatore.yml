@@ -133,7 +133,7 @@ jobs:
             test_r3_renewal
           - >-
             test_chatbot_semantic_policy_refresh_reader
-            test_copie_1098
+            test_copie_1098 test_operator_locks
             test_gateway_operations_store_group_write_20261207
             test_tls_pubblico
           - >-
