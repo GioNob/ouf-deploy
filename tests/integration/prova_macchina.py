@@ -1,8 +1,10 @@
 """D-237/D-238, solo macchine e consegne sintetiche. Python >= 3.11.
 
 Usare --lavoro DIR (o OUF_VM) fuori Git, un banco per directory.
+modello [--variante laboratorio|produzione-locale] > parametri.json
 immagine [--motore hyperv]
 crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
+Per produzione-locale ripetere --variante su crea. Custodia solo manuale.
 installa [--stacca-durante deposito]    ripetere installa dopo il taglio o 75
 verifica, riavvia, verifica, riavvia, verifica, stacca, verifica
 oppure, con custode sintetico, verifica, aggiorna, verifica, riavvia,
@@ -15,7 +17,7 @@ ouf-lab è riservato. La consegna completa deve includere il checkout con
 tests/integration. L'installatore deve poter operare senza uscita Internet.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import hashlib
 import json
 import math
@@ -121,12 +123,31 @@ def diagnosis(value):
                         for k,v in row.get("stopped", {}).items() if k in ROLES})
 
 
+def model(variant):
+    from scripts.a5 import consegna, parametri
+    lab = consegna.model()
+    catalog = consegna.read(consegna.CATALOG_DEFAULTS)["example"]
+    catalog.update(bridge="10.76.3.0/29", uplink="ens3", resolver="192.0.2.2", exclude_cidrs=["10.0.2.0/24"])
+    production = variant == "produzione-locale"
+    p = parametri.template(consegna.normalized(lab), "produzione" if production else "laboratorio", catalog)
+    if production:
+        # Completare il modello ufficiale con i soli dati sintetici del banco.
+        p.update({k:v for k,v in lab.items() if p[k] == ""})
+        p.update(custode=guest.CUSTODIAN, runner=False,
+                 deploy=dict(lab["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
+        p["tls"].update(guest.SUPPLIED)
+    p.update(address="10.0.2.15/24", dnsName="banco.vm.test")
+    return consegna.normalized(p)
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--lavoro", type=Path, default=os.getenv("OUF_VM"))
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("immagine").add_argument("--motore", choices=MOTORS, default="qemu")
     create = commands.add_parser("crea")
+    for sub in (commands.add_parser("modello"), create):
+        sub.add_argument("--variante", choices=("laboratorio", "produzione-locale"), default="laboratorio")
     media = create.add_mutually_exclusive_group(required=True)
     media.add_argument("--minima", action="store_true")
     media.add_argument("--consegna", type=Path)
@@ -164,7 +185,8 @@ def report(s):
     # Proiezione positiva, mai copiare eccezioni, stdout, percorsi o dati del guest.
     def enum(key, choices):
         return s.get(key) if s.get(key) in choices else "-"
-    return dict(tagli=[x for x in s.get("cuts", []) if x in PHASES],
+    return dict(variante=enum("variant", ("laboratorio", "produzione-locale")),
+                tagli=[x for x in s.get("cuts", []) if x in PHASES],
                 custodeSintetico={k:v for k,v in s.get("votes", {}).items()
                                   if k in VOTES and re.fullmatch("[a-f0-9]{64}", v)},
                 motore=enum("motor", MOTORS), prova=enum("mode", ("minima", "completa")),
@@ -205,10 +227,11 @@ class Bench:
     def create(self, args):
         require(16 <= args.disco <= 16384 and 1024 <= args.porta <= 65535)
         dns, root = "banco.vm.test", "-"
-        if args.custode_sintetico:
+        production = args.variante == "produzione-locale"
+        if production or args.custode_sintetico:
             require(args.consegna and self.s["motor"] == "qemu")
-            self.s["synthetic"] = True
-            self.s["mediaPin"] = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
+            require(not (production and args.custode_sintetico))
+            pin = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
         if args.consegna:
             cfg = json.loads((args.consegna/"macchina.json").read_bytes())
             dns, root = cfg["dnsName"], cfg["paths"]["root"]
@@ -217,8 +240,21 @@ class Bench:
             require(re.fullmatch("/[A-Za-z0-9_./-]+", root) and ".." not in root.split("/"))
             if self.s["motor"] == "qemu":
                 require(cfg["address"] == "10.0.2.15/24")
+            if production:
+                from scripts.a5 import consegna
+                p = consegna.parameters(args.consegna/consegna.PARAM)
+                with open(os.devnull, "w") as quiet, redirect_stderr(quiet):
+                    require(consegna.encode(p) == consegna.encode(model(args.variante)))
+                guest.production_site(cfg, p, guest.read(args.consegna/"servizi.json"))
+            elif args.custode_sintetico:
+                require(cfg["custodian"] == "laboratorio")
+            elif (args.consegna/"ingressi/parametri.json").is_file():
+                require(guest.read(args.consegna/"ingressi/parametri.json")["ambiente"] == "laboratorio")
         args.ram = args.ram or (3072 if args.minima else 16384)
         require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
+        if production or args.custode_sintetico:
+            self.s.update(synthetic=args.custode_sintetico, mediaPin=pin)
+        self.s["variant"] = args.variante
         self.save(state="creazione", dns=dns, root=root, port=args.porta, ram=args.ram,
                   mode="minima" if args.minima else "completa")
         self.vm.create(args)
@@ -338,7 +374,9 @@ class Bench:
             if state == "immagine":
                 self.create(args)
             else:
-                require(state == "avvio" and args.minima == (s["mode"] == "minima"))
+                require(state == "avvio" and args.minima == (s["mode"] == "minima")
+                        and args.variante == s.get("variant", "laboratorio")
+                        and args.custode_sintetico == s.get("synthetic", False))
             self.save(state="pronta", boot=self.vm.boot())
         elif state in ("spenta", "attesa"):
             require(cmd == s["event"])
@@ -448,6 +486,10 @@ def main(argv=None, engines=MOTORS):
     args = parser().parse_args(argv)
     bench = None
     try:
+        if args.command == "modello":
+            from scripts.a5 import consegna
+            print(consegna.encode(model(args.variante)).decode(), end="")
+            return 0
         require(args.lavoro)
         work = args.lavoro.resolve()
         with locked(work):
@@ -475,6 +517,8 @@ def main(argv=None, engines=MOTORS):
                 bench.save(result="errore")
                 raise
             summary = report(bench.s)
+            if args.command == "installa" and code == 75 and bench.s.get("variant") == "produzione-locale":
+                summary["motivo"] = "Consultare /var/lib/prova977/installazione.log nel guest. Custodia manuale."
             if code == 75 and summary["esito"] == ERRORS[38]:
                 summary.update(esito="attesa", motivo=ERRORS[38])
             if code:
@@ -486,6 +530,8 @@ def main(argv=None, engines=MOTORS):
     except Exception as exc:
         summary = dict(comando=args.command, esito="errore") if bench is None else report(bench.s)
         summary["motivo"] = diagnostics.reason(exc)
+        if args.command == "crea" and args.variante == "produzione-locale" and args.custode_sintetico:
+            summary["motivo"] = "Custode sintetico riservato al laboratorio. In produzione-locale serve la custodia manuale."
         if bench is not None:
             installation_diagnosis(bench, summary)
             action_diagnosis(bench, summary)

@@ -5,6 +5,17 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "localProductionMachine1456": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PROVA_MACCHINA_1456.md",
+    "variant": "produzione-locale",
+    "runner": false,
+    "tls": "catena-fornita",
+    "syntheticCustodian": "REFUSED",
+    "qemu": "NOT_RUN",
+    "pending": ["Manual approvals on isolated QEMU", "THS login probe", "Backup availability without runner"]
+  },
   "liveCatalogMachine1445": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1456, [produzione senza runner sul banco QEMU](OUF_PROVA_MACCHINA_1456.md).
+La variante `produzione-locale` prepara una consegna sintetica con catena fornita e custodia manuale.
+Il custode automatico resta riservato al laboratorio. Prove offline, nessun avvio della macchina.
+Prossimo passo su Linux con kit v2 e operatore. Da verificare anche la sonda THS dopo il primo accesso.
+
 1 gennaio 2027 - Task 1445, cataloghi dal vivo alla prima installazione.
 Entrambi i percorsi della macchina completa usano il [modello con la porta](INSTALLARE_OUF.md).
 Il banco isolato richiede la verifica locale anche dopo riavvio e stacco. Le destinazioni

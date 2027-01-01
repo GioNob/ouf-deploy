@@ -2054,3 +2054,10 @@ Il campione lascia una chiave vuota e una data illeggibile. La prova richiede 25
 visibili e una ferma, con riscontro della ricevuta THS. Per la seconda analisi verifica
 il diniego al lettore e due riletture dopo la revoca. Il promemoria si consulta una volta.
 Scambi simulati in locale. Restano da verificare sul banco il trasporto HUMAN e la revoca.
+
+## 1 gennaio 2027 - Task 1456, produzione locale sul banco
+
+Il [confronto dei percorsi](OUF_PROVA_MACCHINA_1456.md) distingue la consegna di produzione
+senza runner dalle autorizzazioni del custode sintetico. Verificati offline modello, composizione
+con dati sintetici, certificato con due nomi e rifiuto della custodia automatica. Restano la prova
+su QEMU con custodia manuale e la verifica delle copie, escluse dall'installazione in modo locale.

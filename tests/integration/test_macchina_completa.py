@@ -262,7 +262,7 @@ class Lab(unittest.TestCase):
         kit = self.work/"kit"
         kit.mkdir()
         (kit/"SHA256SUMS").write_bytes(b"synthetic")
-        (kit/"macchina.json").write_text(json.dumps(dict(dnsName="host.example.test", address="10.0.2.15/24",
+        (kit/"macchina.json").write_text(json.dumps(dict(dnsName="host.example.test", address="10.0.2.15/24", custodian="laboratorio",
                                                            paths=dict(root="/srv/demo"))))
         def go(*args):
             command = bench.parser().parse_args(list(args))
