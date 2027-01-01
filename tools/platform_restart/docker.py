@@ -31,6 +31,9 @@ BASELINE_INSPECT = "[" + ",".join("{{json ." + field + "}}" for field in BASELIN
 IMAGE_LAUNCH = '[{{json .Id}},{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Config.Env}}]'
 
 
+SETTLE = 2
+
+
 class GateHeld(Held):
     def __init__(self, detail):
         super().__init__("GATE_HELD")
@@ -180,6 +183,21 @@ class Docker:
         return dict(Entrypoint=entry, Cmd=cmd, Env=env)
 
     def gate_state(self, step, gate, deadline):
+        """Right after a start PID 1 is still the runtime, and the next exec changes its argv in two steps.
+
+        Read everything again for a short time. A command that stays different is still refused.
+        """
+        limit = time.monotonic() + SETTLE
+        while True:
+            try:
+                return self._gate_state(step, gate, deadline)
+            except GateHeld as held:
+                now = time.monotonic()
+                if held.detail != "PID1_COMMAND_MISMATCH" or now >= limit or deadline is not None and now >= deadline:
+                    raise
+            time.sleep(0.05)
+
+    def _gate_state(self, step, gate, deadline):
         cid = step["observation"]["cid"]
         require(HEX.fullmatch(cid), "INVALID_CID")
         try:

@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 from tools.platform_restart.controller import Controller, http_ready
 from tools.module_release import frame as release_frame
-from tools.platform_restart.docker import Docker, GATE_INSPECT, pid1_state
+from tools.platform_restart.docker import Docker, GATE_INSPECT, GateHeld, pid1_state
 from tools.platform_restart import identity, install
 from tools.platform_restart.profile import GATE_LOOP, Held, canonical, load_profile, sha
 
@@ -381,6 +381,7 @@ def gated_member():
 
 class GatedEngine(Engine):
     gate_state = Docker.gate_state
+    _gate_state = Docker._gate_state
 
     def _command(self, args, deadline, *, stderr):
         # A power cut can leave a log that Docker no longer reads. No start may depend on it.
@@ -851,6 +852,24 @@ class GatedRestartTests(unittest.TestCase):
             cmd.return_value = argv(gate["entrypoint"] + gate["command"] + ["unexpected"])
             with self.assertRaisesRegex(Held, "GATE_HELD"):
                 pid1_state(4321, gate)
+
+    def test_a_process_read_before_its_exec_is_read_again(self):
+        gate = gated_member()["gate"]
+        docker, step = Docker({}), dict(observation=dict(cid="a"*64), containerName="sample-0")
+        row = json.dumps(["a"*64, "/sample-0", "running", "now", 4321, gate["imageId"], gate["entrypoint"], gate["command"]])
+        early = GateHeld("PID1_COMMAND_MISMATCH")
+        def read(*states, seconds=2):
+            with (patch.object(docker, "command", return_value=row) as inspect, patch("time.sleep"),
+                  patch("tools.platform_restart.docker.SETTLE", seconds),
+                  patch("tools.platform_restart.docker.pid1_state", side_effect=states)):
+                try:
+                    return docker.gate_state(step, gate, None), inspect.call_count
+                except GateHeld as held:
+                    return held.detail, inspect.call_count
+        self.assertEqual(read(early, early, "arming"), ((("now", 4321), "arming"), 3))
+        # A command that stays different, and every other refusal, still stop the start.
+        self.assertEqual(read(early, "arming", seconds=0), ("PID1_COMMAND_MISMATCH", 1))
+        self.assertEqual(read(GateHeld("PID1_UNVERIFIED"), "arming"), ("PID1_UNVERIFIED", 1))
 
     def test_http_requires_bounded_json_and_top_level_up(self):
         probe = gated_member()["readiness"]
