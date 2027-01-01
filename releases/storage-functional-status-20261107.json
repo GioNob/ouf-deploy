@@ -5,6 +5,27 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "stillProcessTree1399": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_LINUX_TESTS",
+    "cause": "STORAGE_SUPERVISOR_FORKED_EVERY_SECOND",
+    "pythonPassed": 20,
+    "counterproofRed": true,
+    "liveRetirementVerified": false
+  },
+  "acceptanceRepeatedQuestion1400": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS_AND_TEST_MACHINE",
+    "pythonPassed": 81,
+    "liveMatrixVerified": true,
+    "fullAcceptanceVerified": false
+  },
+  "processReadAgain1398": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 64,
+    "liveVerified": false
+  },
   "referenceLists1389": {
     "dateLocal": "2027-01-01",
     "document": "docs/OUF_COLLEGAMENTI_1389.md",
