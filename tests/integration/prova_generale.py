@@ -1880,7 +1880,7 @@ def active_index(root, source, target, receipt):
 
 
 def read_postings(root,source,target,head,rule,decision,version,key,plan):
-    from prova_percorso import hash_ref
+    from prova_percorso import positive
     binding, spec = plan["binding"], plan["binding"]["spec"]
     require(plan["version"] == version and plan["id"] == rule and plan["keyId"] == key
             and plan["rule"]["attiva"] is True and plan["rule"]["decisionRef"] == decision
@@ -1889,7 +1889,10 @@ def read_postings(root,source,target,head,rule,decision,version,key,plan):
             and spec["target"]["sourceId"] == target.practice[0] == target.receipt[0],
             "Piano attivo diverso dalla consegna")
     pin = H(plan)
-    a,b = hash_ref(source.receipt[4]),hash_ref(target.receipt[4])
+    # The receipt's visibleHash is what readers see. UDP keys its rows with another
+    # hash and never shows it: pin the published sequence of each list instead.
+    a,b = source.receipt[3],target.receipt[3]
+    require(positive(a) and positive(b), "Versione di un elenco")
     # Both sides must be current in the same statement. Only hashes and
     # object identities leave the posting index. No raw CSV cells.
     snapshot = lab_query(root,"udp",f"""
@@ -1897,9 +1900,10 @@ def read_postings(root,source,target,head,rule,decision,version,key,plan):
                     json_build_array(l.offered,l.origin,x.canonical_type,l.key_hash)), '[]'::json)
             FROM ouf_udp.lot_reference_posting l
             JOIN ouf_udp.lot_visible_object x ON x.visible_hash=l.visible_hash AND x.urban_object_id=l.origin
+            JOIN ouf_udp.lot_current c ON c.tenant_id=x.tenant_id AND c.source_id=x.source_id AND c.visible_hash=l.visible_hash
             WHERE l.plan='{pin}' AND x.tenant_id=h.tenant_id
-              AND ((NOT l.offered AND l.visible_hash='{a}' AND x.source_id=h.source_id)
-                OR (l.offered AND l.visible_hash='{b}' AND x.source_id=h.payload#>>'{{binding,spec,target,sourceId}}'))))
+              AND ((NOT l.offered AND c.seq={a} AND x.source_id=h.source_id)
+                OR (l.offered AND c.seq={b} AND x.source_id=h.payload#>>'{{binding,spec,target,sourceId}}'))))
         {head} AND h.version={version} AND i.active=p.spec AND i.pending IS NULL
           AND p.checked_no=p.change_no AND p.status='PREPARING' AND NOT i.held
     """)

@@ -818,8 +818,11 @@ class ReferenceInstallation(unittest.TestCase):
             self.assertIn("version=7",query.call_args_list[0].args[2])
             sql = query.call_args.args[2]
             self.assertIn(csv.digest(json.dumps(plan,sort_keys=True,separators=(",",":")).encode()),sql)
-            for x in [source.receipt[4],target.receipt[4],"l.plan="]:
+            # visibleHash is the readers' hash, never the key of the rows.
+            for x in ["c.seq=2","c.seq=1","c.visible_hash=l.visible_hash","l.plan="]:
                 self.assertIn(x,sql)
+            for shown in (source.receipt[4],target.receipt[4]):
+                self.assertNotIn(shown,sql)
         follow = dict(plan["binding"]["spec"],visibility="FOLLOW_COLUMNS")
         for bad in [dict(active,active=dict(plan,binding=dict(plan["binding"],spec=follow))),
                     dict(active,version=8),dict(active,status="NEEDS_REVIEW"),dict(active,decision=rule),
