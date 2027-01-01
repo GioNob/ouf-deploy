@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable Linux VM only. Root, systemd, local Docker labelled ouf.rehearsal=tls968.
 Preload APISIX (as in prova_generale) and python:3.12-slim. No registry access.
+Reserves /opt/ouf-a2 for the stand-in's installation archive until cleanup.
 """
 import argparse
 from contextlib import ExitStack
@@ -15,8 +16,10 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from tools.cert_autorenew import adapters, authority, common, identity, manager, runtime, table
-from tools.module_release import protections, supervised_gate
+from tools.module_release import history, install_operation, protections, public_output, supervised_gate
+from tools.module_release.contract import digest
 from tools.module_release.docker import Docker
+from tools.platform_restart import identity as restart_identity
 from tools.site_profile import access, d213, foundation, minima, renew
 from tools.site_profile.foundation import APISIX_START, apisix_mounts
 
@@ -151,11 +154,76 @@ def module_request(inv, stamp):
     root = Path(inv["root"])
     mounts = [dict(Type="bind", Source=str(root/name), Target=dest, ReadOnly=True)
               for name, dest in (("mcp", app["mount"]), ("ca.pem", "/trust/ca.pem"))]
-    return dict(Image=app["imageId"], User="10005:10005", Labels={"ouf.install.plan":stamp},
+    return dict(Image=app["imageId"], User="10005:10005", Labels={install_operation.LABEL:stamp},
                 Entrypoint=supervised_gate.ENTRY, Cmd=app["command"],
                 Env=[k+"="+v for k, v in app["env"].items()],
                 HostConfig=dict(NetworkMode=inv["network"], Mounts=mounts, ReadonlyRootfs=True,
                                 **protections.host("mcp", minima.LIMITS["mcp"][0] << 20)))
+
+
+def reserve_executor(cleanup):
+    root = restart_identity.EXECUTOR
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError:
+        raise ValueError("A2_EXISTS") from None
+    cleanup.callback(shutil.rmtree, root)
+
+
+def plan_module(inv):
+    """Single standalone apply, with the same empty label slot as ModuleInstall."""
+    app = inv["docker"]["mcp"]
+    root = restart_identity.EXECUTOR
+    key = root/"fingerprint.key"
+    adapters.atomic(key, os.urandom(32))
+    request = module_request(inv, install_operation.EMPTY_LABEL)
+    profile = dict(module="mcp", container=app["name"], journal=app["journal"], dockerSocket=inv["socket"],
+                   ci=dict(imageId=app["imageId"]), install=dict(user=request["User"]), readiness=app["readiness"])
+    adapters.save(root/"profile.json", dict(modules=dict(mcp=profile), fingerprintKeyFile=str(key)))
+    with public_output.scope(profile, run="tls968/1", key_path=key):
+        public_output.begin(profile, {}, request)
+        plan = dict(module="mcp", operation=history.INSTALL, ci=profile["ci"], **public_output.run_fields(),
+                    profileSha256=public_output.binding("profile", profile),
+                    requestSha256=public_output.binding("install.request", request))
+    stamp = digest(plan)
+    request["Labels"][install_operation.LABEL] = stamp
+    run = root/"state"/"1"
+    run.parent.mkdir(mode=0o700)
+    run.mkdir(mode=0o700)
+    apply = dict(module="mcp", operation=history.INSTALL, run=run.name, phase="apply", digest=stamp)
+    adapters.save(run/"plan", dict(status="PLANNED", plan=plan, planSha256=stamp))
+    adapters.save(run/"approvals", ["apply"])
+    adapters.save(run/"apply.review", dict(request=apply, review=digest(apply)))
+    return request
+
+
+def archive_module(cid, doc):
+    """Publish the stand-in's READY installation once, after its loopback check."""
+    root = restart_identity.EXECUTOR
+    run = root/"state"/"1"
+    policy = json.loads((root/"profile.json").read_bytes())
+    profile = policy["modules"]["mcp"]
+    plan = json.loads((run/"plan").read_bytes())["plan"]
+    stamp = digest(plan)
+    check(doc["Id"] == cid and doc["Image"] == plan["ci"]["imageId"]
+          and doc["Config"]["Labels"][install_operation.LABEL] == stamp, "MODULE")
+    with public_output.scope(profile, key_path=policy["fingerprintKeyFile"]):
+        public_output.use_plan(plan)
+        frame = install_operation.snapshot(doc)
+    directory = Path(profile["journal"])/stamp
+    directory.parent.mkdir(mode=0o700)
+    directory.mkdir(mode=0o700)
+    binding = dict(cid=cid, planSha256=stamp, frameSha256=frame)
+    receipt = dict(binding, operation=history.INSTALL, status="READY", imageId=doc["Image"], readyHttp=204)
+    adapters.save(directory/"plan.json", plan)
+    adapters.save(directory/"created.json", dict(cid=cid))
+    for name in ("generation.json", "signal.json"):
+        adapters.save(directory/name, dict(cid=cid, generation=frame))
+    adapters.save(directory/"receipt.json", receipt)
+    adapters.save(run/"apply.result", receipt)
+    # The Python stand-in has no maintenance worker. This witness belongs only to the fixture.
+    adapters.save(run/"maintenance.proof", dict(binding, status="SUCCEEDED"))
+    adapters.save(run.parent/"module-mcp.installed", dict(run=run.name, phase="apply", planSha256=stamp))
 
 
 def launch(cleanup, data, role, image):
@@ -173,8 +241,8 @@ def launch(cleanup, data, role, image):
         args += ["--user", f"{UID[role]}:{UID[role]}", "--read-only",
                  "--entrypoint", command(role)[0], image, *command(role)[1:]]
     if role == "mcp":
-        stamp = authority.binding(app)
-        cid = Docker(dict(dockerSocket=SOCKET)).create(app["name"], module_request(inv, stamp))
+        engine = Docker(dict(dockerSocket=SOCKET))
+        cid = engine.create(app["name"], plan_module(inv))
     else:
         cid = docker("create", "--pull=never", *args)
     cleanup.callback(docker, "rm", "-fv", cid)
@@ -196,10 +264,8 @@ def launch(cleanup, data, role, image):
             except ValueError:
                 check(time.monotonic() < deadline, "READINESS")
                 time.sleep(.2)
-        # Receipt of the fixture installation, bound to the real CID after readiness.
-        directory = Path(app["journal"])/stamp
-        directory.mkdir(parents=True)
-        adapters.save(directory/"receipt.json", dict(cid=cid, imageId=image, planSha256=stamp, status="READY"))
+        archive_module(cid, engine.inspect(cid))
+        runtime.installed(inv, app, cid)
     return cid
 
 
@@ -222,6 +288,7 @@ def run(cleanup, apisix, python):
     check("ouf.rehearsal=tls968" in (json.loads(docker("info", "-f", "{{json .Labels}}")) or []), "ENGINE")
     images = [docker("image", "inspect", "-f", "{{.Id}}", ref) for ref in (apisix, python)]
     os.umask(0o077)
+    reserve_executor(cleanup)
     base = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="tls968-", dir="/var/lib")))
     gen = base.name.replace("_", "0")
     state = base.parent/("ouf-"+gen+"-tls")

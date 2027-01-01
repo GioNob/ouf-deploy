@@ -5,6 +5,15 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "tlsInstallationArchive1426": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 62,
+    "tlsModelSweeps": 8640,
+    "archive": "MCP sostitutivo, piano prima di CREATE, approvazione e maintenance.proof di prova, giornale e puntatore A2 dopo readiness",
+    "checks": "Lettura da un secondo processo Python isolato, riavvio e cambio CA simulati, rifiuto di CID, immagine o etichetta diversi e ricevuta mancante",
+    "pending": "CI Linux per custodia root, Docker e systemd con rinnovi ripetuti e cambio di CA"
+  },
   "certificateInterruption1422": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",
