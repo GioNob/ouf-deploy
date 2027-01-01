@@ -273,6 +273,17 @@ class Operazioni(unittest.TestCase):
             self.assertEqual(aggiorna.main(cmd),0)
             self.assertEqual(aggiorna.main(cmd),0)
             self.assertEqual(kit.read(dest/"distributore.json"),dict(policy,commit="b"*40))
+            host.local = True
+            self.assertEqual(aggiorna.main(cmd),2)
+            host.archive.reset_mock()
+            host.r = dict(ambiente="produzione", custode="anna")
+            host.c["custodian"] = "anna"
+            host.state["done"]["runner"] = "locale"
+            with patch.object(kit, "parameters", return_value=dict(generation="demo", runner=False,
+                                                                   ambiente="produzione", custode="anna")):
+                self.assertEqual(aggiorna.main(cmd),0)
+                host.archive.assert_not_called()
+            host.local = False
             host.waits = ["retry"]
             self.assertEqual(aggiorna.main(cmd),75)
             self.assertEqual(aggiorna.main(cmd[:-1]+["0"*64]),2)

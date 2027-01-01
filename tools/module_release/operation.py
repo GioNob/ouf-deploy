@@ -571,7 +571,6 @@ def load_package(p, rt, body, root):
 
 
 def execute(p, rt, body, old, root, result, defer_migration):
-    new = None
     result["predecessorCid"] = old["Id"]
     saved = {key: old[key] for key in ("Id", "Name", "NetworkSettings", "RestartCount")}
     saved["State"] = {key: old["State"][key] for key in ("Running", "Pid", "StartedAt")}
@@ -580,40 +579,63 @@ def execute(p, rt, body, old, root, result, defer_migration):
     if not (p.get("sameSchema") and p["module"] == "mcp"):
         load_package(p, rt, body, root)
     require(snapshot(rt.inspect(old["Id"])) == body["oldFrameSha256"], "PRE_STOP_DRIFT")
-    image = p["ci"]["imageId"]
-    req = reviewed.request(p, old, rt.image_defaults(image) if "candidate" in p else None) if reviewed.enabled(p) else request(old, image, provenance_labels(p), candidate=p.get("candidate"),
-                  image_defaults=rt.image_defaults(image) if "candidate" in p else None)
-    require(public_output.binding("request", req) == body["requestSha256"], "CREATE_REQUEST_CHANGED")
-    networks = old["NetworkSettings"]["Networks"]
+    req = candidate_request(p, rt, old, body)
     if "database" in p["migration"] and "generation" not in p:
         state = postgres.observe(rt, old)
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
-        record(root, "database.private.json", state)
+        publish = confirm if getattr(rt, "local_resume", False) is True else record
+        publish(root, "database.private.json", state)
     verify_before_stop(p, rt, old, body, req, root)
     record(root, "stop-intent.json", {"cid": old["Id"]})
     if "generation" in p: return apply_generation(p, rt, body, old, root, result)
     try:
-        park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
-        if p.get("sameSchema") and p["module"] == "mcp":
-            rt.end_admission()
-        before_create(p, rt, old, body, req)
-        record(root, "create-intent.json", {"requestSha256": public_output.binding("request", req)})
-        new = rt.create(p["container"], reviewed.stamp_request(req, root) if reviewed.enabled(p) else req)
-        require(matches(SHA, new) and new != old["Id"], "CREATE_ID_UNCONFIRMED")
-        result["successorCid"] = new
-        record(root, "created.json", {"cid": new})
-        doc = rt.inspect(new)
-        require(doc["Id"] == new and doc["Name"] == old["Name"] and doc["State"]["Status"] == "created"
-                and not doc["State"]["Running"], "CREATED_IDENTITY_CHANGED")
-        check_body(*reviewed.body_args(p, old, doc, image, image, False), created=True, labels=reviewed.labels(p),
-                   image_defaults=reviewed.defaults(p, rt.image_defaults(image), False), candidate=p.get("candidate"))
-        verify_created(p, rt, old, body, doc, root)
-        start_candidate(p, rt, old, new, root)
+        switch_candidate(p, rt, old, body, req, root, result)
+        new = result["successorCid"]
         finish_apply(p, rt, body, old, new, root, result, defer_migration)
     except SignalRetry:
         raise
     except Exception as exc:
         rollback(p, rt, old, root, result, exc)
+
+
+def candidate_request(p, rt, old, body):
+    image = p["ci"]["imageId"]
+    defaults = rt.image_defaults(image) if "candidate" in p else None
+    req = reviewed.request(p, old, defaults) if reviewed.enabled(p) else request(
+        old, image, provenance_labels(p), candidate=p.get("candidate"), image_defaults=defaults)
+    require(public_output.binding("request", req) == body["requestSha256"], "CREATE_REQUEST_CHANGED")
+    return req
+
+
+def switch_candidate(p, rt, old, body, req, root, result, *, continuing=False, new=None):
+    image = p["ci"]["imageId"]
+    networks = old["NetworkSettings"]["Networks"]
+    if continuing and rt.inspect(old["Id"])["Name"] == "/" + p["retainedName"]:
+        retained(p, rt, old)
+    else:
+        park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
+    if p.get("sameSchema") and p["module"] == "mcp":
+        rt.end_admission()
+    before_create(p, rt, old, body, req)
+    publish = confirm if continuing else record
+    publish(root, "create-intent.json", {"requestSha256": public_output.binding("request", req)})
+    if new is None:
+        new = rt.create(p["container"], reviewed.stamp_request(req, root) if reviewed.enabled(p) else req)
+    require(matches(SHA, new) and new != old["Id"], "CREATE_ID_UNCONFIRMED")
+    result["successorCid"] = new
+    publish(root, "created.json", {"cid": new})
+    doc = rt.inspect(new)
+    if continuing and doc["State"]["Running"]:
+        require(read(root, "start-intent.json") == {"cid": new}, "START_GENERATION_CHANGED")
+        generation, _ = checked_generation(p, rt, old, new)
+        reviewed.started(rt, root, new, generation)
+        return
+    require(doc["Id"] == new and doc["Name"] == old["Name"] and doc["State"]["Status"] == "created"
+            and not doc["State"]["Running"], "CREATED_IDENTITY_CHANGED")
+    check_body(*reviewed.body_args(p, old, doc, image, image, False), created=True, labels=reviewed.labels(p),
+               image_defaults=reviewed.defaults(p, rt.image_defaults(image), False), candidate=p.get("candidate"))
+    verify_created(p, rt, old, body, doc, root)
+    start_candidate(p, rt, old, new, root)
 
 
 def rollback(p, rt, old, root, result, exc):

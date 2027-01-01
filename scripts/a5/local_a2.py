@@ -146,33 +146,45 @@ def private_opening(host, state):
         sys.path.pop(0)
 
 
-def advance(host, batch, flow):
+@contextlib.contextmanager
+def locked():
+    """Same installation and executor locks for both local owners."""
     import fcntl
     from scripts.a5.services import A2
-    require(host.local and host.c["custodian"] == host.r["custode"]
-            and os.geteuid() == 0 and sys.flags.isolated, "Richiesto custode locale")
     with contextlib.ExitStack() as stack:
         installation = os.open(A2.parent, os.O_DIRECTORY)
         stack.callback(os.close, installation)
         fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
         sys.path.insert(0, str(A2/"lib"))
         stack.callback(sys.path.pop, 0)
-        import store
         import mandate
-        lock = stack.enter_context(store.trusted(A2/"lock", private=True).open("rb"))
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cfg = store.complete_policy(A2)
+        import store
+        try:
+            lock = stack.enter_context(store.trusted(A2/"lock", private=True).open("rb"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            cfg = store.complete_policy(A2)
+        except mandate.Held as exc:
+            raise refused(A2/"state", exc) from None
+        yield cfg, A2/"state"
+
+
+def advance(host, batch, flow):
+    require(host.local and host.c["custodian"] == host.r["custode"]
+            and os.geteuid() == 0 and sys.flags.isolated, "Richiesto custode locale")
+    with locked() as (cfg, state):
+        import mandate
+        import store
         phase = host.draft if batch["status"] == "DRAFT" else (
             host.live if batch["ontopia"]["phase"] == "ACKED" else host.created)
         require(cfg == store.read(phase/"a2.json") and batch == store.read(phase/"d213.json"),
                 "Verificare il profilo A2 installato e la distinta")
         try:
-            execute(host, cfg, batch, flow, A2/"state")
+            execute(host, cfg, batch, flow, state)
         except mandate.Held as exc:
             # Only the installed contract recognizes frames under A2/lib.
             from module_release.contract import diagnostic as installed_location
             context = getattr(exc, "public_context", None)  # Already free of values.
-            raise refused(A2/"state", exc, context, locate=installed_location) from None
+            raise refused(state, exc, context, locate=installed_location) from None
 
 
 def execute(host, cfg, batch, flow, state):

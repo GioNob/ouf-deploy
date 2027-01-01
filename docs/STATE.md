@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+2 gennaio 2027 - Task 1455, [rilascio locale di un modulo](INSTALLARE_OUF.md#rilascio-locale-senza-runner).
+In produzione con `runner=false` il custode verifica i materiali firmati e approva il piano A2.
+UDP passa da Flyway a schema invariato, MCP termina in apply. Prove isolate su Windows
+con servizi simulati. Resta la prova su un sito Linux con custodia root e servizi effettivi.
+
 1 gennaio 2027 - Task 1445, cataloghi dal vivo alla prima installazione.
 Entrambi i percorsi della macchina completa usano il [modello con la porta](INSTALLARE_OUF.md).
 Il banco isolato richiede la verifica locale anche dopo riavvio e stacco. Le destinazioni

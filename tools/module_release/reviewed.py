@@ -113,10 +113,15 @@ def apply(p, stamp, runtime, previous, defer):
     try:
         require(matches(SHA, stamp), "PLAN_DIGEST_REQUIRED")
         lock = lock_path(p)
-        require(not lock.exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
         rt = runtime or op.Docker(p)
         root = lock.parent / stamp
-        require(not root.exists(), "PLAN_ALREADY_CONSUMED")
+        continuing = getattr(rt, "local_resume", False) is True and lock.exists()
+        if continuing:
+            owner(lock, stamp)
+            require(not (root/"stop-intent.json").exists(), "PLAN_ALREADY_CONSUMED")
+        else:
+            require(not lock.exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
+            require(not root.exists(), "PLAN_ALREADY_CONSUMED")
         try:
             body, old = op.observe(p, rt, previous)
             require(digest(body) == stamp, "PLAN_CHANGED")
@@ -130,8 +135,9 @@ def apply(p, stamp, runtime, previous, defer):
             if p.get("sameSchema") and (transient(exc) or op.reason(exc) == "PREDECESSOR_NOT_READY"):
                 return dict(result, status="RETRY", reason=op.reason(exc), waiting=True)
             raise
-        acquire(lock, stamp, body)
-        root.mkdir(mode=0o700)
+        if not continuing:
+            acquire(lock, stamp, body)
+        root.mkdir(mode=0o700, exist_ok=continuing)
         op.sync_dir(root.parent)
         if "configDeltaSha256" in body:
             result.update(dossier.receipt(body))
@@ -736,6 +742,10 @@ def resume(p, rt, stamp):
     plan = op.read(root, "plan.json")
     old = op.load_predecessor(p, rt, root)
     receipt = op.read(root, "receipt.json") if (root / "receipt.json").exists() else {}
+    local = getattr(rt, "local_resume", False) is True
+    if local:
+        require(digest(plan) == stamp and op.read(root, "stop-intent.json") == {"cid": old["Id"]},
+                "STOP_CLAIM_CHANGED")
     require(frame.snapshot(old) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
     cid = return_state(p, rt, old, root, plan)
     if receipt.get("status") == "READY":
@@ -762,10 +772,22 @@ def resume(p, rt, stamp):
         result.update(status="GATED", migrationSha256=op.public_output.migration_binding(stage))
         op.confirm(root, "stage.json", result)
         return result
-    if (not receipt and cid and (root / "start-generation.json").is_file() and rt.inspect(cid)["State"]["Running"]
-            and not (root / "rollback-intent.json").exists()):
-        op.retained(p, rt, old)
+    started = (root/"start-generation.json").is_file()
+    if (not receipt and not (root/"rollback-intent.json").exists()
+            and (local and not started or started and cid and rt.inspect(cid)["State"]["Running"])):
+        if started:
+            op.retained(p, rt, old)
+        else:
+            require(not cid or (root/"create-intent.json").is_file(), "RECOVERY_CREATE_CHANGED")
+            req = op.candidate_request(p, rt, old, plan)
+            if p["module"] == "mcp" and rt.inspect(old["Id"])["State"]["Running"]:
+                rt.begin_admission(old)
+            op.verify_database(p, rt, old, root)
+            op.verify_before_stop(p, rt, old, plan, req, root)
         try:
+            if not started:
+                op.switch_candidate(p, rt, old, plan, req, root, result, continuing=True, new=cid)
+                cid = result["successorCid"]
             op.finish_apply(p, rt, plan, old, cid, root, result, True)
         except op.SignalRetry as exc:
             return dict(result, status="RETRY", reason=op.reason(exc))
@@ -773,6 +795,14 @@ def resume(p, rt, stamp):
             rollback(p, rt, old, root, result, exc)
         publish_result(rt, root, result)
         if result["status"] == "READY" or result.get("rollback") == "ROLLED_BACK":
+            unlock(lock_path(p), stamp)
+        return result
+    if local and cid:
+        if (root/"stage.json").exists():
+            result["migrationSha256"] = op.read(root, "stage.json")["migrationSha256"]
+        rollback(p, rt, old, root, result, op.Held("INTERRUPTED_RELEASE_RESTORED"))
+        publish_result(rt, root, result)
+        if result.get("rollback") == "ROLLED_BACK":
             unlock(lock_path(p), stamp)
         return result
     final = return_run(p, stamp, rt)

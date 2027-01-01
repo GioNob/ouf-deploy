@@ -1780,6 +1780,14 @@ group("Copia del sito", "servizio richiesto non disponibile",
       "controllare la causa del rinvio registrata per la copia", "SERVICE")
 
 
+group("Rilascio locale", "installazione locale o custode non confermati",
+      "verificare modalità del runner, consegna e giornale A5", "LOCAL_RELEASE_SITE")
+group("Rilascio locale", "materiali o firma del custode discordanti",
+      "confrontare candidato, profilo installato e richiesta firmata", "LOCAL_RELEASE_MATERIAL")
+group("Rilascio locale", "decisione o giornale discordante",
+      "verificare piano, impronte del custode e ricevute A2", "LOCAL_RELEASE_REVIEW")
+
+
 def explain(value):
     code = value.partition("/")[0].partition(" ")[0] if isinstance(value, str) else ""
     subject, reason, action = CATALOG.get(code, (

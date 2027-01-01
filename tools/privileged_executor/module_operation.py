@@ -461,15 +461,17 @@ class ModuleInstall:
         return {"status": result["status"], "digest": stamp, "receipt": result}
 
 
-def same_review(path, phase, claim):
-    # Only a recorded RETRY lets the same approval continue its own journal.
-    if not (path / (phase + ".retry")).is_file():
+def same_review(path, phase, claim, local_resume=False):
+    # Actions needs a recorded RETRY. A local restart rechecks the deposited vote and claim.
+    if not local_resume and not (path / (phase + ".retry")).is_file():
         return False
     need(read(path / (phase + ".review")) == claim, "MODULE_RETRY_DRIFT")
     return True
 
 
 class ModuleRelease:
+    local_resume = False
+
     def __init__(self, cfg, root, req):
         from module_release.contract import ordinary_release
         self.profile = ordinary_release(cfg, req["module"])
@@ -505,6 +507,8 @@ class ModuleRelease:
                     confirm()
                 rt.begin_admission = begin
                 rt.end_admission = locks.close
+            if self.local_resume and (Path(p["journal"])/stamp/"stop-intent.json").exists():
+                return operation.reviewed.resume(p, rt, stamp)
             return operation.apply(p, stamp, rt, defer_migration=True, previous_release=self.previous_release)
 
     def image_ids(self, plan):
@@ -704,11 +708,11 @@ class ModuleRelease:
             need(req["digest"] == stamp, "APPROVED_PLAN_DRIFT")
             image_ids = self.image_ids(proposal["plan"])
             claim = {"request": req, "review": review}
-            if not same_review(path, "apply", claim):
+            if not same_review(path, "apply", claim, self.local_resume):
                 save(path / "apply.review", claim)
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
-            if ((path / "apply.retry").is_file() and not read(path/"apply.retry").get("waiting")
+            if (not self.local_resume and (path / "apply.retry").is_file() and not read(path/"apply.retry").get("waiting")
                     and operation.reviewed.enabled(self.profile)
                     and ("sourcePlan" in proposal["plan"] or "generation" not in self.profile)):
                 source = proposal["plan"].get("sourcePlan", stamp)
@@ -726,13 +730,17 @@ class ModuleRelease:
                  and stage["planSha256"] == source and req["digest"] == stage["migrationSha256"],
                  "APPROVED_MIGRATION_DRIFT")
             claim = {"request": req, "review": review}
-            if not same_review(path, "migrate", claim):
+            if not same_review(path, "migrate", claim, self.local_resume):
                 save(path / "migrate.review", claim)
             if "receiptSigning" in self.profile:
                 module_receipt.signing_key(self.profile["receiptSigning"])
             try:
-                result = operation.migrate(self.profile, source, req["digest"], self.runtime,
-                                           recover="sourcePlan" in proposal["plan"] or (path / "migrate.retry").is_file())
+                if self.local_resume and (Path(self.profile["journal"])/source/"rollback-intent.json").exists():
+                    result = operation.reviewed.resume(self.profile, self.runtime, source)
+                else:
+                    result = operation.migrate(self.profile, source, req["digest"], self.runtime,
+                                               recover=self.local_resume or "sourcePlan" in proposal["plan"]
+                                               or (path / "migrate.retry").is_file())
             except ReleaseHeld as error:
                 result = {"status": "HELD", "reason": str(error)}
         if result["status"] == "RETRY":
@@ -844,7 +852,15 @@ class ModuleRelease(_ModuleRelease):
         operation.confirm(run, "migrate.review", claim)
         return issuer
 
-    def execute(self, review):
+    def execute(self, review, *, local_resume=False):
+        if local_resume:
+            phase = self.req["phase"]
+            claim = dict(request=self.req, review=review)
+            need(phase in ("apply", "migrate") and self.profile.get("sameSchema")
+                 and read(self.path.parent/("module-"+phase+"-"+self.req["digest"])) == claim
+                 and read(self.path/(phase+".review")) == claim
+                 and not (self.path/(phase+".result")).exists(), "MODULE_APPROVAL_DRIFT")
+            self.local_resume = self.runtime.local_resume = True
         with operation.public_output.scope(self.profile, self.req["run"], key_path=self.key_path):
             return super().execute(review)
 
