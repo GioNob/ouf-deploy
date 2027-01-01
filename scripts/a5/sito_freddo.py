@@ -1,4 +1,5 @@
 """Dedicated A5. Preserve the installed generation, including PostgreSQL OIDs and Engine IDs."""
+from contextlib import ExitStack
 from copy import deepcopy
 import json
 import os
@@ -20,6 +21,7 @@ UNITS = Path("/etc/systemd/system")
 BOOT = "ouf-platform-start.service"
 BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
+LOCK_WAIT = 120
 JOURNAL = m.RESTORE
 STAGE = Path("/.ouf-ripristino")
 RESUME = ripresa.MARKER
@@ -77,6 +79,12 @@ def backup_paths(gen, *, health, units=()):
             *(["/etc/ouf/salute", "/usr/local/sbin/ouf-salute", "/var/lib/ouf-salute"]
               if health else []),
             *ENGINE]
+
+
+def covered(source, root):
+    """Machine programs come back with the packages. Any other mounted file must be in the copy."""
+    return (source.as_posix() in ("/usr/bin/busybox","/usr/bin/docker-proxy") or
+            any(source.is_relative_to(path) for path in (root, *backup_paths(root.name, health=False))))
 
 
 def selected(gen, units):
@@ -424,8 +432,7 @@ def catalogue(root, *, verify=False, locked=False):
                 volumes.add(mount["Name"])
             elif mount["Type"] == "bind":
                 source = Path(mount["Source"]).resolve(strict=True)
-                require(source.is_relative_to(root) or str(source) in ("/usr/bin/busybox","/usr/bin/docker-proxy")
-                        or source.is_relative_to("/opt/ouf-a2"), "EXTERNAL_BIND")
+                require(covered(source, root), "EXTERNAL_BIND")
             else:
                 require(mount["Type"] == "tmpfs", "EXTERNAL_MOUNT")
     site = read_json(root/"inbox/sito.json")
@@ -641,10 +648,23 @@ def backup(cfg, folder):
     return pin
 
 
-def stopped_copy(cfg, folder, info):
+def reserve(stack):
+    """The guardian and MCP timers hold these locks for moments. The site still runs, so waiting is free."""
     from tools.platform_restart.identity import maintenance_lock
+    limit = time.monotonic()+LOCK_WAIT
+    while True:
+        try:
+            return stack.enter_context(maintenance_lock(site=True))
+        except BlockingIOError:
+            if time.monotonic() >= limit:
+                raise
+            time.sleep(1)
+
+
+def stopped_copy(cfg, folder, info):
     try:
-        with maintenance_lock(site=True) as locks:
+        with ExitStack() as stack:
+            locks = reserve(stack)
             pin = capture_locked(cfg, folder, info, locks)
             # Il rilascio successivo può partire solo dopo la seconda misura.
             verify_site(generation(info["generation"]), info, restoring=False)

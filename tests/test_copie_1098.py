@@ -543,6 +543,7 @@ class Guasti(unittest.TestCase):
                     with self.assertRaises(host.MirrorBusy):
                         host.capture_locked({},self.root,info,(1,2))
                     with patch("tools.platform_restart.identity.maintenance_lock",side_effect=BlockingIOError), \
+                            patch.object(host,"LOCK_WAIT",0), \
                             self.assertRaises(host.MirrorBusy):
                         host.stopped_copy({},self.root,info)
                 command.assert_not_called()
@@ -550,6 +551,29 @@ class Guasti(unittest.TestCase):
             (self.root/"ontopia-updates"/active["manifestSha256"]/"resources.json").write_bytes(b"3")
             with self.assertRaisesRegex(ValueError,"resources"):
                 host.mirror(self.root,batch,service)
+
+    def test_mounted_program_files_are_in_the_copy(self):
+        from pathlib import PurePosixPath as Posix
+        from tools.site_profile import foundation
+        code = Path(foundation.__file__).resolve().parents[2]
+        root = Posix("/srv/site")
+        assets = Posix("/opt/site-deploy")/foundation.ASSETS.relative_to(code).as_posix()
+        for target in foundation.LUA:
+            self.assertTrue(host.covered(assets/Posix(target).name, root))
+            self.assertFalse(host.covered(assets/Posix(target).name, Posix("/srv/other")))
+        for path, expected in {"/srv/site/ca.pem":True, "/opt/ouf-a2/state":True, "/usr/bin/docker-proxy":True,
+                               "/srv/site-2/ca.pem":False, "/etc/passwd":False, "/usr/bin/docker":False}.items():
+            self.assertEqual(host.covered(Posix(path), root), expected, path)
+
+    def test_copy_waits_for_short_maintenance(self):
+        from contextlib import nullcontext
+        tries = [BlockingIOError(), BlockingIOError(), nullcontext((1,2))]
+        with patch("tools.platform_restart.identity.maintenance_lock",side_effect=tries) as lock, \
+                patch.object(host.time,"sleep") as sleep, patch.object(host,"capture_locked",return_value="pin") as copy, \
+                patch.object(host,"generation"), patch.object(host,"verify_site"):
+            self.assertEqual(host.stopped_copy({},self.root,dict(generation="test")),"pin")
+        self.assertEqual((lock.call_count,sleep.call_count),(3,2))
+        self.assertEqual(copy.call_args.args[-1],(1,2))
 
     def test_current_mirror(self):
         from tools.site_profile import ontopia_refresh as refresh

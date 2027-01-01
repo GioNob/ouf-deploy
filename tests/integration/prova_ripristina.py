@@ -639,7 +639,8 @@ class Interruzioni(unittest.TestCase):
 
     def test_release_busy_before_stop(self):
         command = self.use(patch.object(host,"command",return_value="inactive"))
-        with patch.object(identity,"maintenance_lock",side_effect=BlockingIOError), self.assertRaises(BlockingIOError):
+        with patch.object(identity,"maintenance_lock",side_effect=BlockingIOError), patch.object(host,"LOCK_WAIT",0), \
+                self.assertRaises(BlockingIOError):
             host.stopped_copy({},self.root,self.info)
         command.assert_not_called()
         self.assertFalse(host.RESUME.exists())
