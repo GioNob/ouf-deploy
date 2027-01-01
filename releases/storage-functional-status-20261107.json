@@ -13,6 +13,31 @@
     "offlineTests": ["UDP Flyway gate", "MCP without migration", "Ed25519", "resume", "automatic rollback"],
     "liveReleaseVerified": false
   },
+  "localProductionMachine1459": {
+    "dateLocal": "2027-01-02",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PROVA_MACCHINA_1456.md",
+    "variant": "produzione-locale",
+    "runner": false,
+    "syntheticCustodian": "EXPLICIT_QEMU_ONLY",
+    "defaultCustody": "MANUAL",
+    "publicPort": 443,
+    "backupProfile": "SALUTE_IF_RECIPIENT_CONFIGURED",
+    "excluded": ["aggiorna", "ritorno", "copia"],
+    "qemu": "NOT_RUN",
+    "pending": ["Kit with updated code", "Installation, THS and Caddy", "Reboots, power cut and acceptance checks"]
+  },
+  "localProductionMachine1456": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PROVA_MACCHINA_1456.md",
+    "variant": "produzione-locale",
+    "runner": false,
+    "tls": "catena-fornita",
+    "syntheticCustodian": "REFUSED",
+    "qemu": "NOT_RUN",
+    "pending": ["Manual approvals on isolated QEMU", "THS login probe", "Backup availability without runner"]
+  },
   "liveCatalogMachine1445": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

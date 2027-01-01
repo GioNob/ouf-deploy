@@ -12,12 +12,17 @@ import socket
 import ssl
 import subprocess as sp
 import sys
+import tempfile
 import time
 
 MEDIA = Path("/mnt/ouf977")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 PROFILE = Path("/opt/ouf-platform/profile.json")
 LAB = Path("/var/lib/prova977")
+CUSTODIAN = "mario_rossi"
+SUPPLIED = dict(profilo="catena-fornita", catena="/var/lib/prova977/tls/catena.pem",
+                chiave="/var/lib/prova977/tls/chiave.pem")
+ANCHOR = Path("/usr/local/share/ca-certificates/ouf-banco.crt")
 
 
 def read(path):
@@ -165,15 +170,78 @@ def serve_time():
                 sock.sendto(reply, peer)
 
 
-def lab_session(identity, pin):
+def require_qemu():
+    require(Path("/sys/class/dmi/id/sys_vendor").read_text().strip() == "QEMU"
+            and run("systemd-detect-virt", "--vm") in ("kvm", "qemu"))
+
+
+def machine_session(identity, pin):
     cfg = read(MEDIA/"macchina.json")
     params = read(MEDIA/"ingressi/parametri.json")
     require(uuid.UUID(identity).version == 4 and uuid.UUID(
         Path("/sys/class/dmi/id/product_uuid").read_text().strip()).hex == identity
         and Path("/var/lib/cloud/data/instance-id").read_text().strip() == identity
         and hashlib.sha256((MEDIA/"SHA256SUMS").read_bytes()).hexdigest() == pin
-        and params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio"
+        and params["runner"] is False
         and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
+    return cfg, params
+
+
+def lab_session(identity, pin):
+    _, params = machine_session(identity, pin)
+    require(params["ambiente"] == params["custode"] == "laboratorio")
+
+
+def production_site(cfg, params, services):
+    runner = services["runner"]
+    require(params["runner"] is False and runner["mode"] == "locale"
+            and params["ambiente"] == runner["ambiente"] == "produzione"
+            and params["custode"] == runner["custode"] == cfg["custodian"] == CUSTODIAN
+            and runner["windowHours"] == params["windowHours"]
+            and all(cfg[k] == params[k] for k in ("generation", "runnerAccount"))
+            and cfg["networks"][cfg["network"]] == params["subnet"]
+            and cfg["iamKind"] == params["iamKind"] == "keycloak-ouf"
+            and services["iam"] == dict(admin=params["admin"], callback=params["callback"],
+                                        profile="", snapshot="", receipt="")
+            and cfg["address"] == params["address"] == "10.0.2.15/24"
+            and cfg["dnsName"] == params["dnsName"] == "banco.vm.test"
+            and cfg["domain"] == "api.ouf.test" and cfg["iamHost"] == "iam.ouf.test"
+            and params["zone"] == "ouf.test"
+            and params["tls"] == dict(SUPPLIED, api="", iam="", contatto="", directory="")
+            and services["tls"] == dict(params["tls"], ambiente="produzione", api=cfg["domain"], iam=cfg["iamHost"]))
+
+
+def generate_chain(folder):
+    # La chiave della CA non lascia la directory temporanea. Pubblicare la coppia insieme.
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        pair = Path(tmp)/"tls"
+        pair.mkdir(mode=0o700)
+        def openssl(*args):
+            sp.run(["openssl", *args], cwd=tmp, check=True, capture_output=True, timeout=15)
+        key = ("-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1")
+        openssl("req", "-x509", *key, "-days", "120", "-keyout", "ca.key", "-out", "tls/ca.crt",
+                "-subj", "/CN=OUF QEMU", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        openssl("req", *key, "-keyout", "tls/chiave.pem", "-out", "csr", "-subj", "/CN=api.ouf.test")
+        (pair/"chiave.pem").chmod(0o600)
+        (Path(tmp)/"san").write_text("subjectAltName=DNS:api.ouf.test,DNS:iam.ouf.test\n"
+                                    "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n")
+        openssl("x509", "-req", "-in", "csr", "-CA", "tls/ca.crt", "-CAkey", "ca.key",
+                "-CAserial", "serial", "-CAcreateserial", "-out", "tls/catena.pem", "-extfile", "san", "-days", "90")
+        pair.rename(folder)
+
+
+def prepare_chain():
+    folder = LAB/"tls"
+    if not folder.exists():
+        generate_chain(folder)
+    if not ANCHOR.exists():
+        with ANCHOR.open("xb") as out:
+            out.write((folder/"ca.crt").read_bytes())
+    require(ANCHOR.read_bytes() == (folder/"ca.crt").read_bytes())
+    if not (folder/"pronta").exists():
+        run("update-ca-certificates")
+        (folder/"pronta").touch()
 
 
 def effect(root, phase):
@@ -215,13 +283,27 @@ def custody():
     return Path(chosen.read_text())
 
 
-def install(small, phase, prepare=False, identity="-", pin="-"):
+def install(small, phase, prepare=False, identity="-", pin="-", variant="laboratorio", custody_mode="manuale"):
+    synthetic = custody_mode == "sintetico"
+    require(custody_mode == "manuale" or (synthetic and identity != "-" and not small and not prepare))
+    require(variant == "laboratorio" or
+            (variant == "produzione-locale" and identity != "-" and not small and not prepare))
+    if synthetic:
+        require_qemu()
     mount()
+    if identity == "-" or variant == "produzione-locale":
+        sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
+               cwd=MEDIA, stdout=sp.DEVNULL, check=True, timeout=600)
     if identity != "-":
         require(not small)
         os.umask(0o077)
         LAB.mkdir(mode=0o700, exist_ok=True)
-        lab_session(identity, pin)
+        if variant == "produzione-locale":
+            cfg, params = machine_session(identity, pin)
+            production_site(cfg, params, read(MEDIA/"servizi.json"))
+            prepare_chain()
+        else:
+            lab_session(identity, pin)
         cfg = read(MEDIA/"macchina.json")
         if not (Path(cfg["paths"]["bundle"]).parent/"macchina.pronta").exists():
             try:
@@ -234,9 +316,6 @@ def install(small, phase, prepare=False, identity="-", pin="-"):
                     os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") < 14 << 30):
                 LOG.write_text("Risorse insufficienti\n")
                 return 2
-    else:
-        sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
-               cwd=MEDIA, stdout=sp.DEVNULL, check=True, timeout=600)
     folder = MEDIA if small else custody()
     args = ["bash", "./installa.sh"]
     if small:
@@ -273,13 +352,13 @@ def install(small, phase, prepare=False, identity="-", pin="-"):
             if identity != "-":
                 log.write(b"\nIn attesa del servizio o della ricevuta\n")
             return 75
-    if rc == 75 and identity != "-" and (root/"journal/servizi.json").exists():
+    if rc == 75 and synthetic and (root/"journal/servizi.json").exists():
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
         sys.path.insert(0, str(code/"tests/integration"))
         import custode_macchina
         with LOG.open("a") as out, redirect_stdout(out):
             try:
-                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"))
+                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"), variant=variant, pin=pin)
             except (TimeoutError, ConnectionError, sp.TimeoutExpired):
                 return 75
             except Exception as exc:
@@ -429,9 +508,51 @@ def release_register(code):
     return json.loads(run(sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"))
 
 
+def probe_user(root, site, cfg, installed):
+    from prova_iam import Lab
+
+    class User(Lab):
+        def read(self, role):
+            if role.startswith("user-"):
+                return (root/"servizi"/role).read_text()
+            return super().read(role)
+
+    user = User(root/"servizi", site, base=root, callback=cfg["iam"]["callback"], admin=cfg["iam"]["admin"])
+    require(("tls" in cfg) == ("caddy" in site.get("recovery", {})))
+    if "tls" in cfg:
+        # /etc/hosts è riservato ai servizi interni, anche dopo l'apertura.
+        # Solo le origini pubbliche passano dal bordo. Master, admin e mTLS restano privati.
+        from requests.adapters import HTTPAdapter
+        from urllib.parse import urlsplit
+
+        class Edge(HTTPAdapter):
+            def send(self, request, **kwargs):
+                request.headers["Host"] = urlsplit(request.url).hostname
+                kwargs["verify"] = str(ANCHOR)
+                return super().send(request, **kwargs)
+
+            def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+                return self.get_connection(request.url, proxies)
+
+            def get_connection(self, url, proxies=None):
+                target = urlsplit(url)
+                name = target.hostname
+                require(not proxies and name in (site["domain"], site["iamHost"]) and target.port is None)
+                return self.poolmanager.connection_from_host("10.0.2.15", 443, scheme="https",
+                    pool_kwargs=dict(server_hostname=name, assert_hostname=name))
+
+        for role, origin, name in (("public", user.public, site["domain"]), ("iam", user.issuer, site["iamHost"])):
+            peer = installed.ingress(role)
+            require((peer.address, peer.port, peer.host) == ("10.0.2.15", 443, name)
+                    and origin == "https://"+name+("/realms/"+site["realm"] if role == "iam" else ""))
+            user.http.mount(origin+"/", Edge())
+    return user
+
+
 def site_checks(root, targets=None):
     # Report the failing probe by its stable number, never its raw exception.
     point = 22
+    user = None
     try:
         site = read(root/"inbox/sito.json")
         import prova_generale as lab
@@ -441,10 +562,13 @@ def site_checks(root, targets=None):
                 lab.health(root/"servizi"/("live" if module == "mcp" else "created"), module,
                            expected_image=(targets or {}).get(module, {}).get("image"))
             point = 29
-            lab.site_access.live(site, root)
+            from tools.collaudo.readers import Installed
+            installed = Installed(root)
+            cfg = read(MEDIA/"servizi.json")
+            user = probe_user(root, site, cfg, installed)
+            lab.site_access.live(site, root, edge=user if "tls" in cfg else None)
             from tools.cert_autorenew import runtime
             from tools.storage import generation
-            from prova_iam import Lab
             from tools.site_profile import authorization_step
             from scripts.a5.endpoints import request
             work = root/"servizi"
@@ -470,7 +594,6 @@ def site_checks(root, targets=None):
                 require(run("systemctl", "is-enabled", name) == "enabled")
                 require(run("systemctl", "is-active", name) == "active")
             control.observed(root, time.time())
-            cfg = read(MEDIA/"servizi.json")
             point = 32
             etcd = site["recovery"]["etcd"]
             status, body = request(cfg["addresses"]["etcd"], etcd["port"], "/health")
@@ -479,17 +602,10 @@ def site_checks(root, targets=None):
             from scripts.a5.endpoints import issuer_key
             from tools.site_profile import keycloak
             keycloak.verify(site, batch["instanceReceipt"])
-            issuer_key(site, cfg["addresses"]["iam"])
-            from tools.collaudo.readers import Installed
-            installed = Installed(root)
+            if "tls" not in cfg:
+                issuer_key(site, cfg["addresses"]["iam"])
             producer = installed.document("tokens-onboarding.json")
             installed.token(producer, "catalog", producer["files"]["catalog"])
-            class User(Lab):
-                def read(self, role):
-                    if role.startswith("user-"):
-                        return (work/role).read_text()
-                    return super().read(role)
-            user = User(work, site, base=root, callback=cfg["iam"]["callback"], admin=cfg["iam"]["admin"])
             login = user.login(user.public+"/oauth2/authorization/ouf-ths",
                                user.public+"/login/oauth2/code/ouf-ths")
             user.send(login)
@@ -527,6 +643,9 @@ def site_checks(root, targets=None):
                 return "attesa" if not all(active.values()) else "ammesse"
     except Exception:
         raise ProbeFailure(point) from None
+    finally:
+        if user is not None:
+            user.http.close()
 
 
 def release_code(root):
@@ -839,7 +958,8 @@ def diagnose(root):
     print(json.dumps(data))
 
 
-def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-"):
+def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-", variant="laboratorio",
+         custody_mode="manuale"):
     small = mode == "minima"
     current = BOOT.read_text().strip()
     if action == "boot":
@@ -851,11 +971,11 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-")
     if action in ("reboot", "poweroff"):
         run("systemctl", action)
     elif action in ("installa", "prepara"):
-        return install(small, phase, action == "prepara", identity, pin)
+        return install(small, phase, action == "prepara", identity, pin, variant, custody_mode)
     elif action == "scrivi":
         writes(small, nonce)
     elif action in ("aggiorna", "ritorno", "copia"):
-        require(not small and identity != "-" and re.fullmatch("[a-f0-9]{32}", nonce))
+        require(variant == "laboratorio" and not small and identity != "-" and re.fullmatch("[a-f0-9]{32}", nonce))
         os.umask(0o077)
         mount()
         lab_session(identity, pin)

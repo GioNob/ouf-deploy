@@ -7,6 +7,16 @@ In produzione con `runner=false` il custode verifica i materiali firmati e appro
 UDP passa da Flyway a schema invariato, MCP termina in apply. Prove isolate su Windows
 con servizi simulati. Resta la prova su un sito Linux con custodia root e servizi effettivi.
 
+2 gennaio 2027 - Task 1459, [custode sintetico opzionale su produzione-locale](OUF_PROVA_MACCHINA_1456.md).
+Prove offline del voto, della persona amministratrice e delle sonde su Caddy. Senza flag resta la custodia manuale.
+Prossima prova su QEMU con kit v2 che includa la modifica, due riavvii, stacco e collaudo.
+Il profilo delle copie senza runner è installato da salute se è configurato un destinatario.
+
+1 gennaio 2027 - Task 1456, [produzione senza runner sul banco QEMU](OUF_PROVA_MACCHINA_1456.md).
+La variante `produzione-locale` prepara una consegna sintetica con catena fornita e custodia manuale.
+Il custode automatico resta riservato al laboratorio. Prove offline, nessun avvio della macchina.
+Prossimo passo su Linux con kit v2 e operatore. Da verificare anche la sonda THS dopo il primo accesso.
+
 1 gennaio 2027 - Task 1445, cataloghi dal vivo alla prima installazione.
 Entrambi i percorsi della macchina completa usano il [modello con la porta](INSTALLARE_OUF.md).
 Il banco isolato richiede la verifica locale anche dopo riavvio e stacco. Le destinazioni

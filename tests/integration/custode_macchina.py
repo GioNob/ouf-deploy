@@ -1,4 +1,5 @@
 """Solo nel guest QEMU sintetico. Nessuna decisione viene importata dall'installatore."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path[:0] = [str(REPO), str(HERE)]
 
+import macchina_guest as guest
 from scripts.a5 import ingresso, local_a2, machine, services
 from tools.iam_profile.profile import digest as iam_digest
 from tools.module_release.contract import digest
@@ -30,12 +32,23 @@ def require(ok):
         raise ValueError("Custodia sintetica rifiutata")
 
 
-def guard(identity, machine_id, cloud_id, hostname, c, cfg):
+def guard(identity, machine_id, cloud_id, hostname, c, cfg, *, variant="laboratorio", params=None):
     require(uuid.UUID(identity).version == 4 and uuid.UUID(machine_id).hex == identity == cloud_id
             and c["dnsName"] == hostname and c["iamKind"] == "keycloak-ouf"
             and all(c[k].endswith(".test") for k in ("dnsName", "domain", "iamHost"))
-            and cfg["runner"]["mode"] == "locale"
-            and cfg["runner"]["ambiente"] == cfg["runner"]["custode"] == c["custodian"] == "laboratorio")
+            and cfg["runner"]["mode"] == "locale")
+    if variant == "produzione-locale":
+        require(params is not None)
+        guest.production_site(c, params, cfg)
+        from ipaddress import IPv4Network
+        from tools.site_profile.first_site import addresses
+        peers = addresses(params["subnet"], params["etcdSubnet"])
+        require(cfg["addresses"] == dict(peers, caddy=str(IPv4Network(params["subnet"])[14])))
+    else:
+        require(variant == "laboratorio"
+                and cfg["runner"]["ambiente"] == cfg["runner"]["custode"] == c["custodian"] == "laboratorio")
+        if params is not None:
+            require(params["runner"] is False and params["ambiente"] == params["custode"] == "laboratorio")
 
 
 def request(output, work, pending):
@@ -208,17 +221,33 @@ def approve(host, request):
     return name, pin
 
 
-def review(identity, media, log):
+def review(identity, media, log, *, variant, pin):
     require(sys.flags.isolated and os.geteuid() == 0)
     os.umask(0o077)
-    c = machine.parse((media/"macchina.json").read_bytes())
-    cfg = machine.parse((media/"servizi.json").read_bytes())
+    guest.require_qemu()
+    sums = (media/"SHA256SUMS").read_bytes()
+    require(hashlib.sha256(sums).hexdigest() == pin)
+    entries = sums.splitlines()
+
+    def checked(name):
+        raw = (media/name).read_bytes()
+        require((hashlib.sha256(raw).hexdigest()+"  "+name).encode() in entries)
+        return machine.parse(raw)
+
+    c, cfg = checked("macchina.json"), checked("servizi.json")
     guard(identity, Path("/sys/class/dmi/id/product_uuid").read_text().strip(),
-          Path("/var/lib/cloud/data/instance-id").read_text().strip(), os.uname().nodename, c, cfg)
+          Path("/var/lib/cloud/data/instance-id").read_text().strip(), os.uname().nodename, c, cfg,
+          variant=variant, params=checked("ingressi/parametri.json"))
     require(not services.parameters(cfg) and cfg == services.private(str(Path(cfg["machine"]).with_name("servizi.json"))))
     host = services.Host(cfg)
     require(not host.errors and host.local and host.c == c and host.state["plan"] == host.plan
             and host.site["access"]["codeRoot"] == str(REPO))
+    if variant == "produzione-locale":
+        links = json.loads(guest.run("ip", "-j", "-4", "addr"))
+        require(any(f"{a['local']}/{a['prefixlen']}" == c["address"] for link in links for a in link["addr_info"]))
+        require(host.site["iamPort"] == host.site["gatewayPort"] == 443 and "caddy" in host.site["recovery"]
+                and host.site["access"]["iamKind"] == c["iamKind"]
+                and all(host.site[k] == c[k] for k in ("domain", "iamHost")))
     return decide(host, log)
 
 
