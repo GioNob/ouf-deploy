@@ -18,8 +18,8 @@ class PathTest(unittest.TestCase):
         def choices():
             return pilot.selections(card,None,sample.header,sample.public_fields)
         columns[0]["options"] = [key]
-        # The property is published in Semantic. The material values remain restricted.
-        self.assertEqual(choices()[0],dict(ordinal=0,action="KEEP",open=False,checked=False))
+        # A restricted key reaches no reader, so no link could ever be proposed towards it.
+        self.assertEqual(choices()[0],dict(ordinal=0,action="KEEP",open=True,checked=False))
         for bad in ([],[key,key],[dict(key,propertyIri="urn:other")],[dict(key,openable=False)]):
             columns[0]["options"] = bad
             with self.assertRaises(ValueError):

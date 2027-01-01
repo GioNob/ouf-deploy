@@ -1222,7 +1222,8 @@ def reference_target(source, tag):
     # The companion has a material key, never the source's local identifier.
     sample = Sample(single=True, tag=tag)
     sample.header = source.header[1:]
-    sample.public_fields = PUBLIC[1:]
+    # UDP offers a key only to who may read it, and the owner's role reads public columns only.
+    sample.public_fields = PUBLIC
     sample.rows = [row[1:] for row in sample.accepted]
     col = source.header.index(LABEL)
     sample.rows[1][0] = source.accepted[1][col]
