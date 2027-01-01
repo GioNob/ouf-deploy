@@ -293,6 +293,18 @@ class PlatformTests(unittest.TestCase):
                 mismatched.append(path)
         self.assertEqual(mismatched, [], "Update both launcher pins after review")
 
+    @unittest.skipUnless(sys.platform == "linux", "serve Bash di Linux")
+    def test_manual_installer_stages_every_file_of_the_boot_archive(self):
+        script = (ROOT / "ops/vps/platform-restart-install.sh").read_text()
+        stage = script[script.index("files=("):script.index("env -i ")]
+        with tempfile.TemporaryDirectory() as work:
+            # HEAD stands for the pin, which a separate commit updates after this one.
+            subprocess.run(["bash", "-euo", "pipefail", "-c", "repo=$1 stage=$2 C=$(git -C \"$1\" rev-parse HEAD)\n" + stage,
+                            "-", str(ROOT), work], check=True)
+            subprocess.run([sys.executable, "-I", "-B", "-c", "import runpy,sys; m=runpy.run_path(sys.argv[1]);"
+                            "assert m['archive']() and m['archive'](recovery=True)",
+                            work + "/tools/platform_restart/install.py"], check=True)
+
     def test_installed_archive_and_enable_proof(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp)
