@@ -1412,6 +1412,7 @@ class Pilot:
         result = self.rpc("tools/call", name=step["tool"], arguments=step["arguments"])
         body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
         nxt = body.get("next") or {}
+        print("Chat", step["tool"], *(body.get("code"),nxt.get("action"),nxt.get("reasonCode"),nxt.get("tool")), flush=True)
         # Only the offered reads and the new card. Anything else belongs to the main loop, after the person's choice.
         self.open_chat = nxt if nxt.get("tool") in steps and isinstance(nxt.get("arguments"),dict) else None
         return poll_delay(body,nxt)
