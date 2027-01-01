@@ -194,7 +194,8 @@ class Composition(TestCase):
                          "fa26470c2f0bf1fec40226ca361827646fb60d721954c3de8811c1d89aa8e4aa")
         for module, names in (("udp", ["V94__lot_row_quarantine.sql","V98__reference_governance.sql", "V99__reference_keys.sql"]),
                               ("onboarding", ["V138__csv_references.sql", "V139__csv_reference_discovery.sql","V140__csv_reference_review_pending.sql"]),
-                              ("semantic", ["V62__reference_definitions.sql", "V63__reference_discovery.sql"])):
+                              ("semantic", ["V62__reference_definitions.sql", "V63__reference_discovery.sql",
+                                            "V64__codelist_local_publication.sql"])):
             d213.required_migrations(module, names)
             for name in names:
                 with self.assertRaises(ValueError):

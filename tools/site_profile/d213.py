@@ -139,7 +139,7 @@ def inputs(site, folder, inbox=None):
 JAVA = {"onboarding": ("ONB", "ouf_onboarding", 141, "144"),
         "udp": ("UDP", "ouf_udp", 98, "99"),
         "ingestion": ("ING", "ouf_ingestion", 39, "41"),
-        "semantic": ("SEM", "ouf_sem", 63, "63")}
+        "semantic": ("SEM", "ouf_sem", 64, "64")}
 
 
 MCP_REQUIRED = "042_iam_probe.sql"
@@ -149,7 +149,8 @@ def required_migrations(module, scripts):
     required = {"onboarding": {"V138__csv_references.sql", "V139__csv_reference_discovery.sql",
                                "V140__csv_reference_review_pending.sql"},
                 "udp": {"V94__lot_row_quarantine.sql", "V98__reference_governance.sql", "V99__reference_keys.sql"},
-                "semantic": {"V62__reference_definitions.sql", "V63__reference_discovery.sql"}}
+                "semantic": {"V62__reference_definitions.sql", "V63__reference_discovery.sql",
+                             "V64__codelist_local_publication.sql"}}
     missing = required.get(module, set()).difference(scripts)
     require(not missing, "Migrazioni mancanti " + module + " " + ", ".join(sorted(missing)))
 

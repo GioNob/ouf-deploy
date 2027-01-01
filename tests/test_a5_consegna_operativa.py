@@ -134,7 +134,8 @@ class Operazioni(unittest.TestCase):
                 paths[93] = root+"lot/V94__lot_row_quarantine.sql"
                 paths[-2:] = [root+"lot/V98__reference_governance.sql", root+"lot/V99__reference_keys.sql"]
             if role == "semantic":
-                paths[-2:] = [root+"migration/V62__reference_definitions.sql", root+"migration/V63__reference_discovery.sql"]
+                paths[-3:] = [root+"migration/V62__reference_definitions.sql", root+"migration/V63__reference_discovery.sql",
+                              root+"migration/V64__codelist_local_publication.sql"]
             def get(endpoint):
                 self.assertEqual(endpoint, "/git/trees/"+"c"*40+"?recursive=1")
                 return dict(truncated=False,tree=[dict(path=p,type="blob",sha="d"*40) for p in paths])

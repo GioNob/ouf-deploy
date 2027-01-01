@@ -348,6 +348,7 @@ def example(root, directories=None, *, certificates=False):
                     files.update({f"migration/V{n}__test.sql": script(n) for n in range(2, 62)})
                     files["migration/V62__reference_definitions.sql"] = script(62)
                     files["migration/V63__reference_discovery.sql"] = script(63)
+                    files["migration/V64__codelist_local_publication.sql"] = script(64)
                 if directories:
                     files = {path.parent.name + "/" + path.name: path.read_bytes()
                              for directory in directories[name] for path in Path(directory).glob("*.sql")}
