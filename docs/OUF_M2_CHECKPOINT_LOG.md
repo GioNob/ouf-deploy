@@ -1972,3 +1972,9 @@ La colonna senza proposte e il riavvio durante una ricerca restano da provare ne
 Riprodotti il filtro degli scope MCP e la validazione fallita senza la classe. Corretto il pilota del laboratorio.
 215 test Python superati, uno saltato per permessi Linux. Un test Go e due test Java con PostgreSQL superati in copie temporanee.
 Nessuna esecuzione integrata o modifica dei quattro moduli.
+
+## 1 gennaio 2027 - [Task 1387, ritiro della CA del deposito](OUF_RITIRO_DEPOSITO_1387.md)
+
+Riprodotti la perdita del motivo, il ritiro durante una ricarica del sito e la fiducia singola residua dopo un errore.
+Verificati ripristino, nuova verifica di tutti i processi e secondo tentativo a 900 secondi con orologio simulato.
+799 prove locali superate e 14 saltate. Mancano il motivo originale del fallimento e la conferma in Actions.

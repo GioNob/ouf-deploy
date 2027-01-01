@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from .identity import future, validate
-from . import flow
+from . import common, flow
 from .flow import MissingAck, NegativeAck
 from tools.site_profile import expiry
 
@@ -299,16 +299,39 @@ class Delegate:
             if (last.get("attempt") == self.tx["attempt"] and last.get("status") in ("RINNOVATO", "OK")
                     and self.confirmed(last)):
                 return
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
             pass
         unit = "ouf-r3-cert-renewal" if self.r3 else "ouf-certificati-storage"
         job = {k: self.tx[k] for k in ("days", "advance", "attempt", "force")}
         job["retryMinutes"] = self.tx.get("retryMinutes", [15, 30, 60])
         job["renewCA"] = self.tx.get("renewCA", False)
+        if not self.r3 and self.tx.get("deferRetirement"):
+            job["deferRetirement"] = True
         if "authority" in self.tx:
             job.update(authority=self.tx["authority"], sitePin=self.tx["sitePin"])
         save(self.state/(unit+".job"), job)
-        run("systemctl", "start", unit+".service", timeout=7300)
+        dispatched = time.time()
+        try:
+            run("systemctl", "start", unit+".service", timeout=7300)
+        except (OSError, subprocess.SubprocessError) as error:
+            if self.r3:
+                raise
+            failed = time.time()
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise flow.StorageError("STORAGE_SERVICE_TIMEOUT", failed) from None
+            if not isinstance(error, subprocess.CalledProcessError):
+                raise flow.StorageError("STORAGE_SERVICE_START", failed) from None
+            # The same attempt id survives retries. A failed start must not
+            # inherit the reason written by a previous invocation.
+            try:
+                receipt = expiry.fresh(self.path, failed)
+                if (receipt.get("attempt") == self.tx["attempt"] and receipt.get("status") == "ERRORE"
+                        and expiry.instant(receipt["completedAt"]) >= dispatched
+                        and common.valid_code(receipt.get("reason"))):
+                    raise flow.StorageError(receipt["reason"], failed) from None
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            raise flow.StorageError("STORAGE_SERVICE_RECEIPT", failed) from None
 
     def verify(self, returning=False):
         receipt = expiry.fresh(self.path, time.time())

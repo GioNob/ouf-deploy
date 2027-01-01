@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from runpy import run_path
 import sys
 import tempfile
@@ -153,12 +154,70 @@ class Timer(unittest.TestCase):
             lab.rotate_authority(self.root)
         self.assertTrue((self.root/"overlap-observed.json").exists())
         now += 15
+        # The site has edited the shared stores. Its JVM reload has not
+        # finished yet. Leave the storage overlap open, even past its deadline.
+        def reloading(folder, role, mode):
+            trust(folder, role, mode)
+            if mode == "loaded":
+                raise manager.flow.Pending("iam", "PROCESS")
+        with patch.object(authority, "trust", reloading):
+            self.wrapped(Path(manager.__file__), tick)
+        self.assertEqual(states()["ca"]["phase"], "verify-single")
+        self.assertEqual((self.base/"ca.pem").read_bytes(), b"new")
+        self.assertEqual(states()["storage"]["caPhase"], "overlap")
+        now += 15
         self.wrapped(Path(manager.__file__), tick)
         with patch("tools.cert_autorenew.identity.validate", return_value="leaf"), \
                 patch("tools.cert_autorenew.runtime.ready", return_value="leaf"):
             lab.rotate_authority(self.root)
         self.stop.assert_called_once_with("systemctl", "stop", "ouf-certificati.timer")
         self.assertEqual(states()["storage"]["caPhase"], "finished")
+
+    def test_storage_receipt_and_scheduled_retry(self):
+        state = self.store/"state"
+        state.mkdir()
+        receipt = state/"status.json"
+        now = 10000
+        tx = dict(role="storage", phase=manager.DUE, attempt="a"*64, force=False, days=90, advance=30)
+        owner = adapters.Delegate(self.state, "storage", self.rows["storage"], self.inventory, tx)
+        code = "STORAGE_VERIFY_SINGLE_UDP_PROCESS"
+        def service(*args, **kwargs):
+            self.assertEqual(args, ("systemctl", "start", "ouf-certificati-storage.service"))
+            stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
+            if now == 10000:
+                adapters.save(receipt, dict(status="ERRORE", attempt=tx["attempt"], completedAt=stamp, reason=code))
+                raise subprocess.CalledProcessError(2, ["private command"], stderr=b"private message")
+            adapters.save(receipt, dict(status="RINNOVATO", attempt=tx["attempt"], completedAt=stamp, caPhase="finished"))
+        output = io.StringIO()
+        with patch.object(adapters, "run", side_effect=service) as start, \
+                patch.object(manager.time, "time", side_effect=lambda: now), contextlib.redirect_stdout(output):
+            def tick(sample):
+                manager.transition(tx, owner, lambda: None, sample, settings.DEFAULTS["retryMinutes"])
+            tick(now-56)  # The site sweep started before the delegated service failed.
+            self.assertEqual((tx["resume"], tx["retry"], tx["reason"]), ("switch", now+900, code))
+            self.assertEqual(lab.authority_progress("storage-ca", tx)["reason"], code)
+            for now in range(10005, 10900, 5):
+                tick(now)
+                with self.assertRaises(TimeoutError):
+                    lab.authority_wait(self.root, tx, "ritiro", manager.deferred(tx, now))
+            start.assert_called_once()
+            now = 10900
+            tick(now)
+            self.assertEqual((start.call_count, tx["phase"], tx["caPhase"]), (2, manager.DONE, "finished"))
+        self.assertNotIn("private", output.getvalue())
+
+    def test_failed_service_cannot_relay_another_receipt_or_command(self):
+        (self.store/"state").mkdir()
+        for attempt, reason, timestamp in (("other", "TLS_LISTENER", 100), ("same", "TLS_LISTENER", 99),
+                                           ("same", "private command", 100), ("same", ["SECRET"], 100)):
+            tx = dict(role="storage", phase=manager.ISSUED, started=100, attempt="same", force=False, days=90, advance=30)
+            owner = adapters.Delegate(self.state, "storage", self.rows["storage"], self.inventory, tx)
+            stamp = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+            adapters.save(owner.path, dict(attempt=attempt, reason=reason, status="ERRORE", completedAt=stamp))
+            with patch.object(adapters, "run", side_effect=subprocess.CalledProcessError(1, ["private"])), \
+                    patch.object(manager.time, "time", return_value=100):
+                manager.transition(tx, owner, lambda: None, 100, [15,30])
+            self.assertEqual(tx["reason"], "STORAGE_SERVICE_RECEIPT")
 
     def test_filtered_diagnostics_and_stagnation(self):
         ca = dict(phase="in regola")

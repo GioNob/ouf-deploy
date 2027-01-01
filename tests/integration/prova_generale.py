@@ -448,6 +448,7 @@ TLS_STALL = 60
 
 def authority_progress(name, tx):
     from tools.cert_autorenew import manager, model
+    from tools.cert_autorenew.common import valid_code
     from tools.site_profile.expiry import IMPACT
     phases = (*model.CA, *model.ROLLBACK, model.REPLACE, manager.OK, manager.DONE, manager.WAIT)
     def field(key, allowed):
@@ -468,7 +469,8 @@ def authority_progress(name, tx):
         label = role if role in IMPACT or role == "root" else "sconosciuto"
         waiting[label] = tls_code(detail.get("reason"))
         print("Motivo TLS", name, label, waiting[label], flush=True)
-    code = tls_code(tx.get("reason"))
+    detail = tx.get("reason")
+    code = detail if name == "storage-ca" and valid_code(detail) else tls_code(detail)
     if tx.get("reason"):
         print("Motivo TLS", name, code, flush=True)
     return dict(phase=phase, caPhase=ca_phase, result=result, reason=code, waiting=waiting,
@@ -476,17 +478,18 @@ def authority_progress(name, tx):
                 completed=len(tx.get("completed", {})), due=bool(tx.get("due")))
 
 
-def storage_reason(inventory):
-    """The storage service tells why it failed only in its own receipt."""
+def storage_reason(inventory, tx):
+    """Only corroborate the current manager failure with its own receipt."""
+    from tools.cert_autorenew.common import valid_code
     path = Path(inventory["storageRoot"])/"state/status.json"
     try:
         receipt = load(path)
     except (OSError, ValueError):
         return
-    if receipt.get("status") in ("ERRORE", "RITORNO"):
-        code = receipt.get("reason")
-        print("Motivo TLS storage", receipt["status"],
-              code if isinstance(code, str) and re.fullmatch("[A-Z][A-Z0-9_]{2,79}", code) else "non riconosciuto", flush=True)
+    if (isinstance(receipt, dict) and tx.get("attempt") and receipt.get("attempt") == tx["attempt"]
+            and receipt.get("status") == "ERRORE" and receipt.get("reason") == tx.get("reason")
+            and valid_code(tx.get("reason"))):
+        print("Motivo TLS storage ERRORE", tx["reason"], flush=True)
 
 
 def authority_wait(root, progress, message, planned=False):
@@ -541,7 +544,7 @@ def rotate_authority(root):
     planned = any(row.get("phase") == manager.WAIT and row.get("retry", 0) > time.time() for row in states.values())
     if planned:
         print("Motivo TLS attende il nuovo tentativo già previsto", flush=True)
-        storage_reason(inv)
+        storage_reason(inv, delegated["storage"])
     services.start_timer(timer)
     source = "Onboarding" if inv.get("certificateSettings") else "locale"
     applied = journal.get("settings") == config

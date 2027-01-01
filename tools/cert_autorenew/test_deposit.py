@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 import deposit as d
+import main as job
 
 
 class Deposit(unittest.TestCase):
@@ -48,6 +49,81 @@ class Deposit(unittest.TestCase):
         d.cycle(Mock(), result, "profile", self.pending, self.timing)
         return result
 
+    def test_retirement_lost_process_restores_dual_and_reproves(self):
+        self.quorum.side_effect = self.live_quorum
+        d.site.SERVER.update(destination="/storage", tlsDir="tls", cid="server")
+        for client in d.site.CLIENTS:
+            client.update(cid=client["label"], trust="/storage/store")
+        stores = [self.home/(c["label"]+".p12") for c in d.site.CLIENTS]
+        votes = []
+        def epoch(raw, cid, files):
+            # The UDP JVM changes between the two observations of verify-single.
+            if cid == "udp" and stores[1].read_bytes() == b"new":
+                votes.append(cid)
+                return len(votes)
+            return 1
+        with patch.object(d.site, "inspect", return_value=(10, {}, {})), \
+                patch.object(d.common, "docker"), patch.object(d.ack, "epoch", side_effect=epoch) as observe, \
+                patch.object(d.change, "java_pids", return_value=[42]), \
+                patch.object(d.probes, "wait_listener", return_value=True), \
+                patch.object(d.probes, "tls", return_value=None), patch.object(d.probes, "get", return_value=None), \
+                patch.object(d.common, "overlap_time", return_value=float("inf")):
+            self.assertEqual(self.advance()["caPhase"], d.m.HOLD)
+            leaf = d.observed()[0]
+            with self.assertRaises(d.flow.MissingAck) as error:
+                self.advance()
+            self.assertEqual([p.read_bytes() for p in stores], [b"dual"]*2)
+            self.assertEqual(d.common.storage_reason(error.exception), "STORAGE_VERIFY_SINGLE_UDP_PROCESS")
+            self.assertTrue(d.read_json(self.pending)["sealed"])
+            observe.side_effect = None
+            observe.return_value = 1
+            self.assertEqual(self.advance()["caPhase"], d.m.DONE)
+            self.assertEqual(d.observed()[0], leaf)
+            self.assertEqual([p.read_bytes() for p in stores], [b"new"]*2)
+
+    def test_partial_removal_preserves_current_site_anchor(self):
+        with patch.object(d.ack, "confirm"), patch.object(d.common, "overlap_time", return_value=float("inf")):
+            self.advance()
+            stores = [self.home/(c["label"]+".p12") for c in d.site.CLIENTS]
+            for path in stores:
+                path.write_bytes(b"site-new dual")
+            offline = False
+            def edit(store, old, new, mode, extra):
+                nonlocal offline
+                if mode == "new" and store == stores[1]:
+                    offline = True
+                if offline:
+                    raise OSError("private command")
+                return store.read_bytes().split()[0]+b" "+mode.encode()
+            with patch.object(d.stores, "reconcile", side_effect=edit), self.assertRaises(OSError):
+                self.advance()
+            self.assertEqual([p.read_bytes() for p in stores], [b"site-new dual"]*2)
+
+    def test_owner_receipt_identifies_missing_epoch_without_exception_text(self):
+        import sys
+        from contextlib import nullcontext
+        with patch.object(d.ack, "confirm"):
+            self.advance()
+        timing = dict(self.timing, days=30, advance=10, authority=dict(days=365, advance=90, overlapDays=31),
+                      attempt="a"*64, sitePin="b"*64)
+        (self.home/"timing").write_text(json.dumps(timing))
+        def epoch(row):
+            raise FileNotFoundError("private process path")
+        with patch.object(d.site, "configure", return_value="profile"), patch.object(d.site, "inspect", epoch), \
+                patch.object(d.common, "overlap_time", return_value=float("inf")), \
+                patch.multiple(job, STATE=self.home, locked=lambda path:nullcontext(), atomic_json=d.atomic_json,
+                               journal=Mock()), patch.object(sys, "argv", ["main.py"]), \
+                patch.object(job.signal, "signal"), patch.object(os, "umask"), \
+                patch.object(os, "geteuid", create=True, return_value=0), \
+                patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.home)):
+            self.assertEqual(job.main(), 2)
+        receipt = job.read_json(self.home/"status.json")
+        self.assertEqual(receipt["attempt"], timing["attempt"])
+        self.assertEqual(receipt["status"], "ERRORE")
+        self.assertEqual(receipt["reason"], "STORAGE_PROVE_STORAGE_PROCESS")
+        self.assertNotIn("private", json.dumps(receipt))
+        self.assertEqual(d.read_json(self.pending)["phase"], d.m.PROVE)
+
     def test_storage_observes_both_jvms_and_checks_tls_and_s3(self):
         self.quorum.side_effect = self.live_quorum
         d.site.SERVER.update(destination="/storage", tlsDir="tls", cid="server")
@@ -64,11 +140,36 @@ class Deposit(unittest.TestCase):
             for check in (get, tls):
                 self.assertEqual({call.args[1]["label"] for call in check.call_args_list}, {"udp","onboarding"})
             self.assertTrue(all(call.args[4] is True for call in tls.call_args_list))
+            for probe, code in ((tls, "CLIENT_JSSE"), (get, "CLIENT_S3_GET")):
+                probe.return_value = "private detail"
+                with patch.object(d.common, "overlap_time", return_value=float("inf")), \
+                        self.assertRaises(d.common.Held) as error:
+                    self.advance()
+                self.assertEqual(d.common.storage_reason(error.exception), "STORAGE_PROVE_ONBOARDING_"+code)
+                probe.return_value = None
             java.return_value = [42, 43]
             with patch.object(d.common, "overlap_time", return_value=float("inf")), self.assertRaises(d.ack.Reload):
                 self.advance()
             self.assertTrue(restart.called)
             self.assertEqual((self.home/"udp.p12").read_bytes(), b"dual")
+
+    def test_interrupted_single_reloads_dual_before_fresh_quorum(self):
+        stores = [self.home/(c["label"]+".p12") for c in d.site.CLIENTS]
+        with patch.object(d.ack, "confirm"), patch.object(d.common, "overlap_time", return_value=float("inf")):
+            self.advance()
+            def interrupted(*args):
+                if all(p.read_bytes() == b"new" for p in stores):
+                    raise KeyboardInterrupt
+            with patch.object(d.ack, "confirm", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+                self.advance()
+            self.assertEqual(d.read_json(self.pending)["phase"], d.m.SINGLE)
+            self.quorum.side_effect = d.flow.MissingAck
+            with self.assertRaises(d.flow.MissingAck):
+                self.advance()
+            self.assertEqual(d.read_json(self.pending)["phase"], d.m.PROVE)
+            self.assertEqual([p.read_bytes() for p in stores], [b"dual"]*2)
+            self.quorum.side_effect = None
+            self.assertEqual(self.advance()["caPhase"], d.m.DONE)
 
     def test_ordinary_interrupted_before_first_issue_promotes_expired_ca(self):
         from datetime import timedelta

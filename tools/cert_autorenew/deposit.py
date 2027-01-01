@@ -1,5 +1,6 @@
 """SeaweedFS effects for the installation certificate manager (D-222)."""
 import os
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -18,6 +19,30 @@ import site_profile as site
 import stores
 from common import need, file, private_dir, sync_dir
 from main import atomic_json, read_json, utc_now, metadata, WINDOW_NAME
+
+
+@contextmanager
+def checking(tx, role, check):
+    """Keep the original exception for the state machine, attach only local labels."""
+    try:
+        yield
+    except Exception as error:
+        if not hasattr(error, "storage_check"):
+            if isinstance(error, ack.Invalid):
+                check = error.args[0] if error.args in (("FILE",), ("MOUNT",), ("PROC",)) else "EPOCH"
+            elif isinstance(error, ack.Reload):
+                check = "RELOAD"
+            elif isinstance(error, flow.MissingAck):
+                check = "PROCESS"
+                if error.args in (("storage",), ("onboarding",), ("udp",)):
+                    role = error.args[0]
+            elif isinstance(error, common.Held):
+                check = common.storage_reason(error)
+            elif isinstance(error, (FileNotFoundError, ProcessLookupError)) and check == "EPOCH":
+                check = "PROCESS"
+            phase = tx["phase"].replace("-", "_").upper()
+            error.storage_check = f"STORAGE_{phase}_{role.upper()}_{check}"
+        raise
 
 
 def validity():
@@ -126,12 +151,31 @@ def cycle(ctx, result, profile_hash, pending, timing):
     def batch(fn):
         flow.each(tx, clients, fn, save, epoch, timing["retryMinutes"])
 
-    def trust(mode):
+    # Only for compensation under this invocation's lock. Never replay a
+    # PKCS12 after another owner may have changed the site anchors.
+    retiring = {}
+
+    def trust(mode, *, restore=False):
         def write(role):
+            with checking(tx, role, "TRUSTSTORE"):
+                edit(role)
+        def edit(role):
+            if restore and role not in retiring:
+                return
             path, uid = site.TARGETS[role+".p12"]
             current = rotation.frame(path, uid, 0o400)
-            # Edit the live store offline, preserving unrelated site CA updates.
-            content = stores.reconcile(path, window/"backup/ca.pem", window/tx["issuer"]/"ca.pem", mode, extra())
+            before = file(path).read_bytes()
+            if restore:
+                # keytool itself may have failed on the second store.
+                content, candidate = retiring[role]
+                need(before in (content, candidate), "STORE_DRIFT")
+            else:
+                content = stores.reconcile(path, window/"backup/ca.pem", window/tx["issuer"]/"ca.pem", mode, extra())
+                if mode == "new":
+                    retiring[role] = before, content
+            if content == before:
+                need(rotation.frame(path, uid, 0o400) == current, "STORE_DRIFT")
+                return
             with tempfile.NamedTemporaryFile(dir=window) as out:
                 out.write(content)
                 out.flush()
@@ -170,6 +214,10 @@ def cycle(ctx, result, profile_hash, pending, timing):
             need(rotation.frame(path, uid, 0o600) == expected, "STORE_READBACK")
 
     def sample(row):
+        with checking(tx, "storage" if row is site.SERVER else row["label"], "EPOCH"):
+            return observe(row)
+
+    def observe(row):
         site.inspect(row)
         if row is site.SERVER:
             dest = row["destination"]+"/"+row["tlsDir"]
@@ -200,15 +248,27 @@ def cycle(ctx, result, profile_hash, pending, timing):
                     if pid > 0:
                         client_checks(client, ca, leaf)
             return
-        verify_store(row, mode)
+        with checking(tx, row["label"], "TRUSTSTORE"):
+            verify_store(row, mode)
         if not staging:
             client_checks(row, ca, leaf)
 
     def client_checks(row, ca, leaf):
         opaque = {tuple(info[:2]) for info in tx["old"].values()}
         opaque.update(tuple(info[:2]) for info in tx["frames"].values())
-        pending = [(probes.tls, (row, ca, leaf, True)), (probes.get, (row, ca, leaf, opaque))]
-        need(probes.await_startup(ctx, row["label"], pending), "CLIENT_TLS")
+        failed = None
+        def probe(fn, check):
+            def run(*args, **kwargs):
+                nonlocal failed
+                error = fn(*args, **kwargs)
+                if error:
+                    failed = check
+                return error
+            return run
+        pending = [(probe(probes.tls, "CLIENT_JSSE"), (row, ca, leaf, True)),
+                   (probe(probes.get, "CLIENT_S3_GET"), (row, ca, leaf, opaque))]
+        with checking(tx, row["label"], "CLIENT_PROBE"):
+            need(probes.await_startup(ctx, row["label"], pending), failed or "CLIENT_PROBE_TIMEOUT")
 
     def confirm(row, mode, staging=False, expected=None):
         server = row is site.SERVER
@@ -219,8 +279,9 @@ def cycle(ctx, result, profile_hash, pending, timing):
             need(not change.restart_container(ctx, row, evidence), "RELOAD_FAILED")
             if server:
                 need(probes.wait_listener(ctx, site.TARGETS["ca.pem"][0], leaf), "TLS_LISTENER")
-        ack.confirm("storage" if server else row["label"], lambda:sample(row),
-                    lambda:checks(row, mode, leaf, staging), restart)
+        role = "storage" if server else row["label"]
+        with checking(tx, role, "CONFIRM"):
+            ack.confirm(role, lambda:sample(row), lambda:checks(row, mode, leaf, staging), restart)
 
     def ordinary():
         # A stopped client cannot prevent refreshing the still-trusted server.
@@ -271,7 +332,8 @@ def cycle(ctx, result, profile_hash, pending, timing):
                         checks(row, "dual", tx["next"])
                 cohort = {"storage": lambda:sample(site.SERVER)}
                 cohort.update({k:lambda row=row:sample(row) for k,row in clients.items()})
-                ack.quorum(cohort, verify)
+                with checking(tx, "COHORT", "QUORUM"):
+                    ack.quorum(cohort, verify)
 
     phase = tx["phase"]
     if phase not in (*m.TERMINAL, m.DISCARD, m.FINISH) and ("issuer" in tx or not authority):
@@ -313,16 +375,41 @@ def cycle(ctx, result, profile_hash, pending, timing):
                     tx["refreshing"] = True
                 flow.move(tx, m.maintenance(phase, expired=True))
             save()
+
+    def retire(effect):
+        try:
+            effect("new")
+        except Exception:
+            # Keep the seal and the served pair. Commit repair intent before
+            # editing either file, then reload and check both clients.
+            flow.move(tx, m.TRUST)
+            save()
+            trust("dual", restore=True)
+            flow.move(tx, m.DUAL)
+            save()
+            batch(lambda k: confirm(clients[k], "dual"))
+            flow.move(tx, m.PROVE)
+            save()
+            raise
+
     effects = {
         m.CREATE: lambda: None, m.PRODUCE: produce,
         m.TRUST: lambda: trust("dual"), m.DUAL: stage,
         m.DELIVER: deliver, m.ACK: prove, m.PROVE: prove,
-        m.REMOVE: lambda: trust("new"), m.SINGLE: lambda: prove("new"),
+        m.REMOVE: lambda: retire(trust), m.SINGLE: lambda: retire(prove),
         m.RETURN: lambda: deliver(True), m.BACK: prove, m.UNDO: lambda: trust("old"),
         m.OLD: lambda: prove("old"), m.FINISH: lambda: None, m.DISCARD: lambda: None,
     }
+    # A previous process may have died after either store changed. Recover
+    # from live stores, never a backup that predates a site CA transition.
+    if tx["phase"] == m.SINGLE:
+        flow.move(tx, m.TRUST)
+        save()
+    elif tx["phase"] == m.PROVE and timing.get("deferRetirement"):
+        flow.move(tx, m.HOLD)
+        save()
     flow.drive(tx, effects, save, authority=authority, can_return=valid,
-               elapsed=lambda: common.overlap_time(epoch) >= tx["until"])
+               elapsed=lambda: not timing.get("deferRetirement") and common.overlap_time(epoch) >= tx["until"])
     result.update(status="RITORNO" if tx["phase"] == m.RETURNED else "RINNOVATO",
                   served=metadata(*observed()), reason=None, caRenewed=authority and tx["phase"] == m.HOLD)
     if authority:

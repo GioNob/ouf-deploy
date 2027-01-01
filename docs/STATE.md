@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - [Task 1387, ritiro della CA del deposito](OUF_RITIRO_DEPOSITO_1387.md).
+Il gestore coordina la ricarica dei truststore condivisi e registra il controllo fallito.
+Il deposito ripristina la doppia fiducia e riprova dopo un ritiro fallito. 799 prove locali superate e 14 saltate.
+Da confermare in Actions il motivo storico e il ritiro con le JVM reali.
+
 1 gennaio 2027 - [Task 1386, relazioni ordinarie](OUF_RELAZIONE_ORDINARIA_1386.md).
 Il laboratorio propone tramite il client THS del titolare e aspetta la classe pubblicata.
 Verificati offline catalogo MCP e ciclo delle due relazioni in Semantic. Restano i due ordini della prova integrata.

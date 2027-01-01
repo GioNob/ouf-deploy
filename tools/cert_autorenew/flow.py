@@ -9,6 +9,13 @@ class MissingAck(OSError):
     pass
 
 
+class StorageError(Exception):
+    """Validated receipt code. Normal retry cadence, including after retirement."""
+    def __init__(self, code, failed_at):
+        super().__init__(code)
+        self.failed_at = failed_at
+
+
 class NegativeAck(ValueError):
     pass
 
@@ -42,6 +49,8 @@ def failure(name, check):
 
 
 def reason(role, error):
+    if isinstance(error, StorageError):
+        return error.args[0]
     if isinstance(error, Pending) and error.args == ("m8", "CLOCK"):
         return "Attesa sincronizzazione orologio"
     if isinstance(error, (Pending, Blocked)):

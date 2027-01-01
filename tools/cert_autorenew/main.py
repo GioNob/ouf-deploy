@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
-from common import Held, file, need, private_dir, reason, sync_dir
+from common import Held, file, need, private_dir, reason, storage_reason, sync_dir
 from probes import served
 from rotation import metadata, preflight
 
@@ -95,10 +95,12 @@ def update_result(result, status, detail, observation=None):
 
 
 def run_cycle(ctx, result, profile, pending, check):
-    profile_hash = site.configure(profile)
     timing = {}
     if os.environ.get("CREDENTIALS_DIRECTORY"):
         timing = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"])/"timing").read_bytes())
+        result["attempt"] = timing["attempt"]
+    profile_hash = site.configure(profile)
+    if timing:
         if "authority" in timing:
             cfg = timing["authority"]
             site.CA_THRESHOLD, site.CA_DAYS = cfg["advance"], cfg["days"]
@@ -109,7 +111,6 @@ def run_cycle(ctx, result, profile, pending, check):
                     row["siteCaSha256"] = timing["sitePin"]
         need(7 <= timing["advance"] < timing["days"] <= 90 and timing["days"] < site.CA_THRESHOLD,
              "INVALID_RENEWAL_INTERVAL")
-        result["attempt"] = timing["attempt"]
         site.LEAF_THRESHOLD, site.LEAF_DAYS = timing["advance"], timing["days"]
     if check:
         need(not pending.exists(), "RENEWAL_PENDING")
@@ -167,7 +168,7 @@ def main():
                 journal("start", check=args.check)
                 window = run_cycle(ctx, result, args.config, pending, args.check)
             except (Exception, KeyboardInterrupt) as exc:
-                update_result(result, "ERRORE", reason(exc))
+                update_result(result, "ERRORE", storage_reason(exc))
             result.setdefault("completedAt", utc_now().isoformat())
             if not args.check:
                 remember_renewal(status_file, result)
@@ -178,7 +179,7 @@ def main():
             journal("result", **result)
         return 2 if result["status"] in ("RITORNO", "ERRORE") else 0
     except (Exception, KeyboardInterrupt) as exc:
-        journal("result", schema=SCHEMA, status="ERRORE", phase=ctx.phase, reason=reason(exc),
+        journal("result", schema=SCHEMA, status="ERRORE", phase=ctx.phase, reason=storage_reason(exc),
                 completedAt=utc_now().isoformat())
         return 2
 

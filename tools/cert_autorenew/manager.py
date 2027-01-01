@@ -79,7 +79,8 @@ def transition(tx, adapter, checkpoint, now, delays, *, publish_only=False):
             return
         if tx["phase"] == LIVE and not internal:
             flow.move(tx, ISSUED)  # Ask the owner for a new receipt on retry.
-        wait(tx, now, delays)
+        # A site sweep may have started minutes before the owner returned.
+        wait(tx, exc.failed_at if isinstance(exc, flow.StorageError) else now, delays)
         if isinstance(exc, flow.Pending):
             tx["retry"] = now + 3
         checkpoint()
@@ -295,6 +296,11 @@ def cycle(table, directory, request=None, returning=False, now=None, initial=Fal
                 state.setdefault("authority", {k: parent[k] for k in ("days", "advance", "overlapDays")})
                 state["sitePin"] = inv.get("caSha256")
                 state["retryMinutes"] = cfg["retryMinutes"]
+                if row["adapter"] == "storage":
+                    # The site and storage edit the same JVM stores. Keep
+                    # refreshing leaves while a trust reload is outstanding.
+                    state["deferRetirement"] = phase in (model.TRUST, model.DUAL, model.REMOVE,
+                                                        model.SINGLE, model.UNDO, model.OLD)
         if deferred(state, now):
             continue
         if (state.get("resume", state["phase"]) == DUE and not state.get("initial")
