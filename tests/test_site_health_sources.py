@@ -157,8 +157,9 @@ class Sources(unittest.TestCase):
             sql.assert_not_called()
 
     def test_maintenance_stale(self):
-        results = [Mock(stdout="ActiveState=active\nLastTriggerUSecMonotonic=1000000"),
-                   Mock(stdout="Result=success\nExecMainStatus=0")]
+        # Copied from systemd 257 on the installed machine.
+        results = [Mock(stdout="ActiveState=active\n"),
+                   Mock(stdout="ExecMainStartTimestampMonotonic=1000000\nExecMainStatus=0\nResult=success\n")]
         with patch.object(site.time, "monotonic", side_effect=[20, 200]), \
                 patch.object(site.subprocess, "run", side_effect=results*2):
             self.assertEqual(site.maintenance().level, 0)

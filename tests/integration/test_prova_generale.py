@@ -1401,15 +1401,28 @@ class FirstInstall(unittest.TestCase):
                 resume()
             self.assertEqual(verify.call_count,len(replies))
 
+    def test_catalog_fault_names_the_point(self):
+        with patch.object(lab,"load",return_value=dict(sources=dict(gateway="/g"))), \
+                patch.object(lab.subprocess,"run",return_value=Mock(stdout="Porta verify live.py 171 RuntimeError")) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            lab.catalog_fault(Path("/lab"))
+            compile(run.call_args.args[0][-1],"sonda","exec")
+            self.assertIn("live.py 171",out.getvalue())
+            run.side_effect = subprocess.TimeoutExpired("x",1)
+            lab.catalog_fault(Path("/lab"))
+            self.assertIn("TimeoutExpired",out.getvalue())
+
     def test_catalog_timeout_explains_inactive_destination(self):
         config = dict(fence=dict(catalogs=[dict(id="one")]))
         with patch.object(lab,"catalog_command",return_value=dict(verified=True,destinations=dict(one=False))) as verify, \
                 patch.object(lab.time,"monotonic",side_effect=[0,119,120,120]), patch.object(lab.time,"sleep"), \
-                patch.object(lab,"run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+                patch.object(lab,"run") as run, patch.object(lab,"catalog_fault") as fault, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaisesRegex(TimeoutError,"destinazioni"):
                 with lab.port_off(self,config):
                     self.fail("Porta non pronta")
             run.assert_not_called()
+            fault.assert_called_once_with(self)
             self.assertEqual(verify.call_args.kwargs["timeout"],1)
             self.assertIn("120 secondi",out.getvalue())
 

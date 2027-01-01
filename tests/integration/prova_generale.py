@@ -1100,6 +1100,33 @@ def catalog_command(root, config, action="verify", *, timeout=100):
     return json.loads(run(sys.executable,"-B","-m","tools.ontopia_egress.live",action,env=env,timeout=timeout))
 
 
+def catalog_fault(root):
+    """Name where each catalogue command stops. The commands themselves print only the error type."""
+    probe = """
+import fcntl, sys, traceback
+from pathlib import Path
+from tools.ontopia_egress import live
+with open("/run/"+live.f.UNIT+".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("Porta avviso", (live.ROOT/"alert").exists())
+    for action in ("refresh", "verify"):
+        try:
+            live.run(action)
+            print("Porta", action, "riuscita")
+        except Exception as error:
+            for frame in traceback.extract_tb(error.__traceback__)[-4:]:
+                print("Porta", action, Path(frame.filename).name, frame.lineno, type(error).__name__)
+"""
+    env = dict(os.environ,PYTHONPATH=load(root/"lock.json")["sources"]["gateway"],
+               DOCKER_HOST="unix:///var/run/docker.sock")
+    try:
+        out = subprocess.run([sys.executable,"-B","-c",probe],env=env,timeout=100,capture_output=True,text=True,
+                             cwd=Path(__file__).resolve().parents[2]).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        out = "Porta diagnosi "+type(error).__name__
+    print(out,flush=True)
+
+
 def catalog_ready(root, config):
     expected = {c["id"] for c in config["fence"]["catalogs"]}
     require(expected, "Nessun catalogo configurato")
@@ -1122,6 +1149,7 @@ def catalog_ready(root, config):
         time.sleep(max(0,min(5,until-time.monotonic())))
     message = "Porta dei cataloghi non pronta dopo 120 secondi, " + reason
     print("Motivo",message,flush=True)
+    catalog_fault(root)
     raise TimeoutError(message)
 
 

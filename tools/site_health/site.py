@@ -315,9 +315,10 @@ def maintenance():
         out = subprocess.run(["/usr/bin/systemctl", "show", "ouf-mcp-maintenance."+unit,
                               "--property="+fields], timeout=3, capture_output=True, check=True, text=True)
         return dict(line.split("=", 1) for line in out.stdout.splitlines())
-    timer = props("timer", "ActiveState,LastTriggerUSecMonotonic")
-    worker = props("service", "Result,ExecMainStatus")
-    when = int(timer["LastTriggerUSecMonotonic"])/1_000_000
+    timer = props("timer", "ActiveState")
+    # systemctl prints the timer's own last trigger as text ("3min 39.01s"), the service's start as a number.
+    worker = props("service", "Result,ExecMainStatus,ExecMainStartTimestampMonotonic")
+    when = int(worker["ExecMainStartTimestampMonotonic"])/1_000_000
     if (timer["ActiveState"] != "active" or not when or not 0 <= time.monotonic()-when < 120
             or worker["Result"] != "success" or worker["ExecMainStatus"] != "0"):
         return Result(1, "riconciliazione MCP ferma o in errore", "il timer richiama il worker",
