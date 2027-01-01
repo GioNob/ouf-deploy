@@ -215,13 +215,14 @@ class Authorization(unittest.TestCase):
             state["contentHash"] = permission.policy_hash(active)
             return policy.observe(self.plan, state, self.routes, now)
         self.assertEqual(observe()["grants"], len(active["grants"]))
+        before = observe()["assignments"]
         assignment = state["roles"][0]["payload"]["assignments"].pop()
         with self.assertRaisesRegex(ValueError, "revoca del ruolo"):
             observe()
         active["grants"] = [g for g in active["grants"]
                             if g["grantId"] != auth.role_grant_id(self.plan["tenant"], assignment["assignmentId"],
                                                                   g["capabilityId"])]
-        self.assertEqual(observe()["assignments"], len(auth.ROLES)-1)
+        self.assertEqual(observe()["assignments"], before-1)
         self.assertNotIn(revoked, active["grants"])
         temporary = next(g for g in active["grants"] if g["capabilityId"] in auth.FIRST)
         temporary["validUntil"] = "2033-01-03T00:00:00Z"
@@ -617,6 +618,150 @@ class Authorization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inseparabili"):
             auth.prepare(self.site, None, None, None)
 
+    def test_reference_grants(self):
+        from tools.site_profile.first_site import first_roles
+        roles = first_roles(dict(operatorRole="operator", adminRole="admin"))
+        roles.update(titolare="owner", recuperoFile="owner", openData="owner", riferimenti="reviewer")
+        self.plan["roles"] = roles
+        auth.compile_policy(self.site, self.plan)
+        card, = self.plan["proposals"]
+        catalogue = card["arguments"]["entries"][0]["roleCatalogue"]
+        members = {g["grantId"]: g for g in card["members"]}
+        self.assertEqual(len(members), len(card["members"]))
+        self.assertIn("Chi carica gli elenchi", card["arguments"]["reason"])
+        groups = {r["roleId"]: r["permissions"] for r in catalogue["roles"]}
+        restricted = []
+        for assignment in catalogue["assignments"]:
+            key = assignment["roleId"]
+            ref = assignment["externalRoleRef"]
+            self.assertEqual(ref, roles[key.split(".")[0]])
+            for p in groups[key]:
+                cap = p["capabilityId"]
+                grant = members[auth.role_grant_id(self.plan["tenant"], assignment["assignmentId"], cap)]
+                limits = dict(effect="ALLOW", externalRoleRef=ref)
+                limits.update(p.get("constraints", {}))
+                self.assertEqual(grant["tenantId"], self.plan["tenant"])
+                self.assertEqual(grant["constraints"], limits)
+                if cap.startswith("urban.") and limits.get("allowedDataLabels"):
+                    self.assertEqual(limits, dict(effect="ALLOW", externalRoleRef=ref,
+                                                  resourceType="relationship", allowedDataLabels=["RESTRICTED"]))
+                    restricted.append((ref, cap))
+        self.assertCountEqual(restricted, [("owner", "urban.relationship.read"),
+                                          ("owner", "urban.object.related_search"),
+                                          ("reviewer", "urban.relationship.read")])
+        groups["titolare"].append(next(p for p in groups["titolare"] if p["capabilityId"] == "urban.relationship.read"))
+        with self.assertRaisesRegex(ValueError, "Permesso duplicato"):
+            auth.check_installation(card["arguments"])
+        with patch.dict(auth.first_features.FEATURES, references=(False, *auth.first_features.FEATURES["references"][1:])):
+            auth.compile_policy(self.site, self.plan)
+        self.assertNotIn("collegamenti riservati", json.dumps(self.plan["proposals"]))
+        self.assertFalse(any(g.get("constraints", {}).get("resourceType") == "relationship"
+                             for g in self.plan["proposals"][0]["members"]))
+
+    def check_reference_permissions(self, plan):
+        # AuthorizationPolicy.evaluate for the selectors used by this installation.
+        bundle = plan["bundle"]
+        grants = bundle["grants"] + plan["proposals"][0]["members"]
+        now = permission.instant(bundle["publishedAt"])
+        descriptors = {d["capabilityId"]: d for d in bundle["capabilities"]}
+        roles = plan["roles"]
+        owner, reviewer = roles["titolare"], roles["riferimenti"]
+        both = {owner, reviewer}
+        csv = dict(sourceMode="CSV", sourceState="APPROVED")
+        self.assertIn("mcp.connect", plan["scopes"]["human"])
+
+        def verify(client, cap, op, resource, expected, label=None, detail=None, **attributes):
+            service = client == "service"
+            actor = "SERVICE" if service else "HUMAN"
+            with self.subTest(client=client, cap=cap, resource=resource, label=label, detail=detail):
+                desc = descriptors[cap]
+                self.assertEqual((desc["operation"], desc["allowedActors"], desc["requiredScope"]),
+                                 (op, [actor], cap))
+                allowed, denied = set(), set()
+                for grant in grants:
+                    if grant["capabilityId"] != cap or grant["tenantId"] != plan["tenant"]:
+                        continue
+                    start, end = permission.window(grant)
+                    if start > now or end is not None and end <= now:
+                        continue
+                    c = grant.get("constraints", {})
+                    if service:
+                        who = next((k for k,v in plan["clients"].items() if v == grant.get("servicePrincipalId")), None)
+                        if resource in ("source", "published-configuration") and not grant["grantId"].startswith("csv-execution-v2:"):
+                            continue
+                    else:
+                        if grant.get("servicePrincipalId"):
+                            continue
+                        who = c.get("externalRoleRef")
+                    if not who or cap not in plan["scopes"][who if service else client]:
+                        continue
+                    if (grant.get("subjectId") or grant.get("organizationId") or c.get("resourceId")
+                            or c.get("resourceType", resource) != resource
+                            or not c.get("resourceAttributes", {}).items() <= attributes.items()):
+                        continue
+                    labels, levels = c.get("allowedDataLabels", []), c.get("allowedDetailLevels", [])
+                    if labels and label not in labels or levels and detail not in levels:
+                        continue
+                    if c.get("effect") == "DENY":
+                        denied.add(who)
+                    elif ((label in (None, "OPEN", "ANONYMOUS") or label in labels)
+                          and (detail in (None, "PUBLIC_OPERATIONAL") or detail in levels)):
+                        allowed.add(who)
+                self.assertEqual(allowed - denied, expected)
+
+        for cap, op in (("ouf.managed-source.onboarding.read","READ"),
+                        ("ouf.managed-source.onboarding.review.prepare","COMMAND"),
+                        ("ouf.onboarding.configuration.write","COMMAND")):
+            verify("ths", cap, op, "source", {owner})
+        for action in ("propose","review.prepare","proposal.read","approval.request","review","approve","publish"):
+            op = "READ" if action in ("proposal.read","review") else "COMMAND"
+            verify("ths", "ouf.semantic."+action, op, "capability", {owner})
+            if action not in ("review","approve","publish"):
+                verify("ths", "ouf.semantic."+action, op, "semantic.proposalcommand", {owner}, module="SEMANTIC")
+        for cap in ("ouf.udp.onboarding.references.preview","ouf.udp.onboarding.references.write",
+                    "ouf.udp.mapping.check","ouf.udp.lot.onboarding.install","ouf.udp.onboarding.decisions.write",
+                    "ouf.udp.onboarding.withdrawals.write"):
+            verify("service", cap, "COMMAND", "source", {"onboarding"}, **csv)
+        for action in ("installed", "head"):
+            verify("service", "ouf.udp.lot.onboarding."+action+".read", "READ", "source", {"onboarding"}, **csv)
+        verify("service", "ouf.onboarding.lot-candidate.read", "READ", "source", {"udp","ingestion"}, **csv)
+        definition = "ouf.semantic.reference-definition.read"
+        verify("service", definition, "READ", "source", {"onboarding"}, **csv)
+        verify("service", definition, "READ", "semantic.reference-definition", {"onboarding","udp"}, module="SEMANTIC")
+        verify("service", "ouf.onboarding.configuration.read", "READ", "published-configuration",
+               {"udp","ingestion"}, module="ONBOARDING", **csv)
+        verify("service", "udp.candidate.write", "COMMAND", "ingestion-intake", {"ingestion"}, module="UDP")
+        for client in ("ths","human"):
+            verify(client, "urban.object.search", "SEARCH", "object", set(), "RESTRICTED")
+            for label in (None,"OPEN","RESTRICTED"):
+                verify(client, "urban.object.read", "READ", "capability" if label is None else "object",
+                       set() if label == "RESTRICTED" else both, label)
+        for client, cap, op, holders in (("ths","urban.relationship.read","READ",both),
+                                          ("human","urban.object.related_search","SEARCH",{owner})):
+            verify(client, cap, op, "capability", holders)
+            for label in ("OPEN","RESTRICTED"):
+                verify(client, cap, op, "relationship", holders, label)
+            verify(client, cap, op, "object", set(), "RESTRICTED")
+            verify(client, cap, op, "relationship", set(), "PERSONAL")
+            verify(client, cap, op, "relationship", set(), "RESTRICTED", "TENANT_OPERATIONAL")
+        for action, op in (("read","READ"), ("decide","COMMAND")):
+            verify("ths", "reference.doubt."+action, op, "source", {reviewer})
+        for cap in ("authority.override","lineage.raw.read"):
+            self.assertNotIn(cap, {g["capabilityId"] for g in grants})
+        verify("ths", "resolution.issue.read", "READ", "resolution-issues", {roles["operatore"]},
+               "RESTRICTED", "TENANT_OPERATIONAL")
+        from tools.site_profile import continuity, human
+        self.assertEqual(continuity.roles(plan, "urban.object.related_search"), {owner})
+        active = dict(bundle, version=2, grants=grants)
+        for page in ("onboarding", "reference-doubts"):
+            human.rights(page, plan, active)
+            for grant in grants:
+                limits = grant.get("constraints", {})
+                if (limits.get("externalRoleRef") == (owner if page == "onboarding" else reviewer)
+                        and grant["capabilityId"] in ("urban.relationship.read", "urban.object.related_search")):
+                    with self.assertRaises(ValueError):
+                        human.rights(page, plan, dict(active, grants=[g for g in grants if g != grant]))
+
     def check_service_contract(self, onboarding, plan):
         # PermissionProposalService.compile checks affected grants after expansion.
         # Base grants and human assignments are outside this uniqueness check.
@@ -691,6 +836,7 @@ class Authorization(unittest.TestCase):
 
         plan = compile_at(self.stage)
         self.check_service_contract(checkouts[0], plan)
+        self.check_reference_permissions(plan)
         # Onboarding also registers functions that are still off. They are expected, never granted.
         off = {row["descriptor"]["capabilityId"] for row in plan["released"]}
         self.assertLessEqual({"ouf.source.api.prepare", "ouf.onboarding.visibility.close-others"}, off)

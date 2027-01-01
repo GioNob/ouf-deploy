@@ -2005,3 +2005,12 @@ concluso nei cicli ordinari. Verificati con Python isolato e keytool locale entr
 Nelle otto suite 207 prove superate su 208. Il riferimento 99dafe008 dei due avviatori differisce
 da HEAD d4559dabf per identity.py, install.py e history.py. Nessun aggiornamento della consegna.
 Restano da verificare sulla macchina lo stacco, le connessioni TLS dei servizi e la copia a freddo.
+
+## 1 gennaio 2027 - Task 1425, permessi dei collegamenti fra elenchi
+
+Il catalogo di Onboarding rifiuta la stessa capacità due volte in un ruolo interno.
+Due assegnazioni aggiuntive conservano i ruoli IAM e concedono tre letture su relazioni riservate.
+La prova confronta il collegamento del pilota e del titolare temporaneo nei due versi e ricontrolla la revoca.
+Verificati offline il piano di installazione e 288 invii MCP. Su 449 prove, 441 superate e 8 saltate.
+Restano il banco e il permesso per la decisione sul singolo gruppo del task 1336.
+[Tabella dei controlli e riscontri](OUF_PERMESSI_COLLEGAMENTI_1425.md).

@@ -803,7 +803,7 @@ class ReferenceInstallation(unittest.TestCase):
         target = Mock(practice=(b,),receipt=(b,None,None,1,csv.digest(b"b"),1))
         key = csv.digest(b"key")
         plan = dict(id=rule,version=7,keyId=key,rule=dict(attiva=True,decisionRef=decision,relazione="urn:test"),
-                    binding=dict(sourceId=a,spec=dict(direction="OUTBOUND",target=dict(sourceId=b))))
+                    binding=dict(sourceId=a,spec=dict(direction="OUTBOUND",visibility="RESTRICTED",target=dict(sourceId=b))))
         active = dict(status="ACTIVE",version=7,decision=decision,active=plan)
         pending = dict(active,status="PREPARING",active=dict(plan,version=6))
         with patch.object(lab,"lab_query",side_effect=[key,json.dumps(dict(active,version=6)),
@@ -815,7 +815,9 @@ class ReferenceInstallation(unittest.TestCase):
             self.assertIn(csv.digest(json.dumps(plan,sort_keys=True,separators=(",",":")).encode()),sql)
             for x in [source.receipt[4],target.receipt[4],"l.plan="]:
                 self.assertIn(x,sql)
-        for bad in [dict(active,version=8),dict(active,status="NEEDS_REVIEW"),dict(active,decision=rule),
+        follow = dict(plan["binding"]["spec"],visibility="FOLLOW_COLUMNS")
+        for bad in [dict(active,active=dict(plan,binding=dict(plan["binding"],spec=follow))),
+                    dict(active,version=8),dict(active,status="NEEDS_REVIEW"),dict(active,decision=rule),
                     dict(active,active=dict(plan,version=6))]:
             with patch.object(lab,"lab_query",side_effect=[key,json.dumps(bad)]), self.assertRaises(ValueError):
                 lab.active_index(None,source,target,receipt)
@@ -885,22 +887,36 @@ class ReferenceInstallation(unittest.TestCase):
         pilot.rpc.side_effect = [result(b),result(None)]
         with self.assertRaises(ValueError):
             lab.related_pair(pilot,pair,True)
-        users = Mock(users={str(i):str(i) for i in range(9)})
-        users.rpc.return_value = (403,{})
-        lab.reference_matrix(users,pair)
+        users = Mock(users={str(i):str(i) for i in range(9)},plan={"roles":{"titolare":"4"}})
+        users.connector_token.side_effect = lambda role: role
+        def replies(token, method, **params):
+            if token == "4":
+                return 200,result(b if params["arguments"]["direction"] == "OUTBOUND" else a)
+            return denied
+        users.rpc.side_effect = replies
+        denied = (403,{})
+        lab.reference_matrix(users,pair,edge)
         self.assertEqual(users.rpc.call_count,18)
-        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(code="INVALID_TOOL_ARGUMENTS")))
         with self.assertRaises(ValueError):
-            lab.reference_matrix(users,pair)
-        users.rpc.return_value = (200,result(b))
-        with self.assertRaises(ValueError):
-            lab.reference_matrix(users,pair)
+            lab.reference_matrix(users,pair,str(uuid4()))
+        for denied in ((200,dict(isError=True,structuredContent=dict(code="INVALID_TOOL_ARGUMENTS"))),
+                       (200,result(b)), (200,dict(isError=True,structuredContent=dict(Status=409,Code="OWNER_REQUEST_FAILED")))):
+            with self.assertRaises(ValueError):
+                lab.reference_matrix(users,pair,edge)
         # A caller admitted by MCP can still have an invisible UDP anchor.
-        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(Status=404,Code="OWNER_REQUEST_FAILED")))
-        lab.reference_matrix(users,pair)
-        users.rpc.return_value = (200,dict(isError=True,structuredContent=dict(Status=409,Code="OWNER_REQUEST_FAILED")))
+        denied = (200,dict(isError=True,structuredContent=dict(Status=404,Code="OWNER_REQUEST_FAILED")))
+        lab.reference_matrix(users,pair,edge)
+        users.rpc.side_effect = None
+        users.rpc.return_value = (403,{})
         with self.assertRaises(ValueError):
-            lab.reference_matrix(users,pair)
+            lab.reference_matrix(users,pair,edge)
+        # Revocation must stop the new call at admission, even an empty success is insufficient.
+        self.assertFalse(lab.related_denied(result(None)))
+        self.assertFalse(lab.related_denied(result(b)))
+        blocked = dict(authorizationPhase="MCP_PRE_ADMISSION")
+        self.assertTrue(lab.related_denied(dict(structuredContent=blocked)))
+        with self.assertRaises(ValueError):
+            lab.related_denied(dict(structuredContent=dict(blocked,hits=[b])))
 
     def test_signed_wait_before_related_search(self):
         pilot = Mock()

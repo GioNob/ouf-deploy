@@ -2,6 +2,12 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - [Task 1425, permessi dei collegamenti fra elenchi](OUF_PERMESSI_COLLEGAMENTI_1425.md).
+Con references attiva il piano aggiunge tre concessioni per le sole relazioni riservate.
+Il titolare può cercarle nei due versi e il responsabile dei riferimenti può leggere i dubbi.
+Le colonne riservate restano chiuse. Per decidere il dubbio serve il permesso sul gruppo del task 1336.
+Da osservare sul banco la scheda THS, i due tipi di visibilità, la revoca e i due ordini di aggiornamento.
+
 1 gennaio 2027 - Task 1422, stacco durante il cambio della CA.
 Riaccensione e copia riconoscono i due file TLS anche tra le scritture registrate nel giornale.
 Le prove locali verificano la ripresa del rinnovo e il nuovo tentativo dopo una lettura temporaneamente fallita.

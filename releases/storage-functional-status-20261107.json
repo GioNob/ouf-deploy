@@ -5,6 +5,21 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "referencePermissions1425": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PERMESSI_COLLEGAMENTI_1425.md",
+    "restrictedRelationshipGrants": {
+      "titolare": ["urban.relationship.read", "urban.object.related_search"],
+      "riferimenti": ["urban.relationship.read"]
+    },
+    "restrictedObjectAccessAdded": false,
+    "groupDecision": "IN_ATTESA_PERMESSO_GRUPPO_1336",
+    "pythonPassed": 441,
+    "pythonSkipped": 8,
+    "mcpCallsValidated": 288,
+    "liveVerified": false
+  },
   "certificateInterruption1422": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",
