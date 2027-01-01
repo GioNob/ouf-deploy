@@ -84,20 +84,37 @@ class Timer(unittest.TestCase):
         self.enterContext(patch.object(d.site, "configure", return_value="profile"))
         self.enterContext(patch.object(d.ack, "confirm"))
         self.store = fixture.home
-        (self.store/"state").mkdir()
+        state = self.store/"state"
+        state.mkdir()
+        pending, receipt = state/"pending.json", state/"status.json"
+        stores = [self.store/(role+".p12") for role in ("onboarding", "udp")]
         self.inventory["storageRoot"] = str(self.store)
         self.rows["storage-ca"]["files"][0]["path"] = str(self.store/"ca.pem")
         adapters.save(self.base/"tls.json", self.table)
         now = int(datetime.now(timezone.utc).timestamp()) + 60
+        def service(*args, **kw):
+            # Include main's receipt publication and removal of terminal pending.json.
+            with patch.object(sys, "argv", ["main.py"]), patch.object(storage_job.signal, "signal"), \
+                    patch.object(os, "umask"), patch.object(os, "geteuid", create=True, return_value=0), \
+                    patch.multiple(storage_job, STATE=state, locked=lambda path: contextlib.nullcontext(),
+                                   journal=Mock(), sync_dir=Mock(), atomic_json=d.atomic_json, utc_now=d.utc_now):
+                self.assertEqual(storage_job.main(), 0)
+
+        dispatched = None
         def delegate(*args, **kw):
+            nonlocal now, dispatched
+            dispatched = states()["storage"]
+            self.assertEqual(dispatched["phase"], manager.ISSUED)
             timing = json.loads((self.state/"ouf-certificati-storage.job").read_bytes())
             self.assertFalse(timing["force"] or timing["renewCA"])
+            if pending.exists() and not timing.get("deferRetirement") and (self.root/"overlap-observed.json").exists():
+                # The poll at 12:47:09 still sees switch. Completion and the
+                # next slot's check both fit before the poll at 12:47:15.
+                self.assertEqual(now, boundary+96)
+                now += 34
             adapters.save(self.state/"timing", timing)
-            result = dict(completedAt=datetime.fromtimestamp(now, timezone.utc).isoformat())
             with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.state)):
-                self.wrapped(lab.REPO/"tools/storage/generation.py",
-                             lambda *a, **k: storage_job.run_cycle(Mock(), result, None, fixture.pending, False))
-            adapters.save(self.store/"state/status.json", result)
+                self.wrapped(lab.REPO/"tools/storage/generation.py", service)
 
         def custody(folder, tx, action):
             if action == "create":
@@ -109,7 +126,8 @@ class Timer(unittest.TestCase):
 
         issued = now
         def dates(path, *args, **kwargs):
-            return iter([issued + (3650 if path.name == "successor.pem" else 365)*authority.DAY])
+            successor = path.name == "successor.pem" or path == self.base/"ca.pem" and path.read_bytes() == b"new"
+            return iter([issued + (3650 if successor else 365)*authority.DAY])
 
         self.enterContext(patch.object(adapters, "run", side_effect=delegate))
         self.enterContext(patch.object(manager.time, "time", side_effect=lambda: now))
@@ -141,19 +159,29 @@ class Timer(unittest.TestCase):
         self.assertEqual(states()["storage"]["authority"]["advance"], 120)
         self.assertNotIn("caPhase", states()["storage"])
         self.assertEqual(json.loads((self.state/"certificate-settings.json").read_bytes()), self.pristine)
-        for _ in range(2):
-            now += 15
+        # Relative to the 12:45 UTC slot boundary. Site staging stalls first.
+        boundary = (now//900+2)*900
+        now = boundary - 402
+        def staging(folder, role, mode):
+            if mode == "stage":
+                raise manager.flow.Pending("gateway", "PROCESS")
+            trust(folder, role, mode)
+        with patch.object(authority, "trust", staging):
             self.wrapped(Path(manager.__file__), tick)
-            items = states()
-            self.assertEqual((items["ca"]["phase"], items["storage"].get("caPhase")),
-                             ("overlap", "overlap"))
+        self.assertEqual(states()["ca"]["phase"], "verify-dual")
+        self.assertEqual(states()["storage"]["caPhase"], "overlap")
+        run = d.read_json(pending)["runId"]
+        now = boundary - 127
+        self.wrapped(Path(manager.__file__), tick)
+        items = states()
+        self.assertEqual((items["ca"]["phase"], items["storage"]["caPhase"]), ("overlap", "overlap"))
         self.assertEqual(download.call_count, 4)
         self.assertEqual(items["storage"]["authority"]["advance"], 3500)
-        self.assertEqual(items["ca"]["until"]-items["ca"]["since"], 91*authority.DAY)
+        self.assertEqual(items["ca"]["until"]-now, 91*authority.DAY)
         with self.assertRaises(TimeoutError):
             lab.rotate_authority(self.root)
         self.assertTrue((self.root/"overlap-observed.json").exists())
-        now += 15
+        now = boundary - 108
         # The site has edited the shared stores. Its JVM reload has not
         # finished yet. Leave the storage overlap open, even past its deadline.
         def reloading(folder, role, mode):
@@ -165,13 +193,72 @@ class Timer(unittest.TestCase):
         self.assertEqual(states()["ca"]["phase"], "verify-single")
         self.assertEqual((self.base/"ca.pem").read_bytes(), b"new")
         self.assertEqual(states()["storage"]["caPhase"], "overlap")
-        now += 15
+        self.assertEqual(d.read_json(pending)["phase"], d.m.HOLD)
+        self.assertEqual([p.read_bytes() for p in stores], [b"dual"]*2)
+        overlap = d.read_json(receipt)
+        self.assertNotIn("retirement", overlap)
+        ordinary = dict(status="OK", served=overlap["served"])
+        storage_job.remember_renewal(receipt, ordinary)
+        self.assertNotIn("caPhase", ordinary)
+
+        # controlla samples the slot before waiting for the site JVM.
+        now = boundary - 30
+        def loaded(folder, role, mode):
+            nonlocal now
+            if mode == "loaded":
+                now = boundary + 96
+            trust(folder, role, mode)
+        with patch.object(authority, "trust", loaded):
+            self.wrapped(Path(manager.__file__), tick)
+        retired = d.read_json(receipt)
+        self.assertEqual((retired["runId"], retired["caPhase"], retired["status"]), (run, "finished", "RINNOVATO"))
+        self.assertFalse(pending.exists())
+        self.assertEqual([p.read_bytes() for p in stores], [b"new"]*2)
+        self.assertEqual(states()["storage"]["caPhase"], "finished")
+        slot = states()["storage"]["slot"]
+        # Losing the reply at switch is different: the same attempt reads
+        # its fresh receipt without starting the storage service again.
+        owner = adapters.Delegate(self.state, "storage", self.rows["storage"], self.inventory, dispatched)
+        with patch.object(adapters, "run") as start:
+            manager.transition(dispatched, owner, lambda: None, now, settings.DEFAULTS["retryMinutes"])
+            start.assert_not_called()
+        self.assertEqual((dispatched["phase"], dispatched["caPhase"]), (manager.DONE, "finished"))
+
+        # A second timer sweep before the next poll sees the new slot.
+        now = boundary + 134
         self.wrapped(Path(manager.__file__), tick)
+        current = d.read_json(receipt)
+        self.assertEqual(states()["storage"]["slot"], slot+1)
+        self.assertNotEqual(current["attempt"], retired["attempt"])
+        self.assertEqual((current["status"], current["served"]), ("OK", retired["served"]))
+        self.assertEqual(states()["storage"]["result"], "OK")
+        # No further dispatch before the 60th identical poll at 12:53:08.
+        now = boundary + 488
+        self.wrapped(Path(manager.__file__), tick)
+        self.assertEqual(d.read_json(receipt), current)
         with patch("tools.cert_autorenew.identity.validate", return_value="leaf"), \
                 patch("tools.cert_autorenew.runtime.ready", return_value="leaf"):
             lab.rotate_authority(self.root)
         self.stop.assert_called_once_with("systemctl", "stop", "ouf-certificati.timer")
         self.assertEqual(states()["storage"]["caPhase"], "finished")
+
+        self.assertIsNone(current["runId"])
+        self.assertFalse(current["caRenewed"])
+        self.assertEqual(current["renewalAt"], retired["completedAt"])
+        self.assertEqual(current["retirement"]["runId"], run)
+        # A further ordinary check can still prove retirement. A changed
+        # service or either store, even with lastRenewal=RINNOVATO, cannot.
+        def check(served):
+            result = dict(status="OK", served=served)
+            storage_job.remember_renewal(receipt, result)
+            return result
+        self.assertEqual(check(current["served"])["caPhase"], "finished")
+        self.assertNotIn("caPhase", check(dict(current["served"], leafSha256="different")))
+        for path in (self.store/"ca.pem", *stores):
+            previous = path.read_bytes()
+            path.write_bytes(b"dual")
+            self.assertNotIn("caPhase", check(current["served"]))
+            path.write_bytes(previous)
 
     def test_storage_receipt_and_scheduled_retry(self):
         state = self.store/"state"

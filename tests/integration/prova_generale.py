@@ -508,7 +508,7 @@ def authority_wait(root, progress, message, planned=False):
 
 def rotate_authority(root):
     """Only timer invocations of controlla may start, advance or finish these transactions."""
-    from tools.cert_autorenew import adapters, authority, identity, manager, runtime
+    from tools.cert_autorenew import adapters, authority, identity, manager, runtime, settings
     table = load(root/"new/tls.json")
     inv, rows = table["inventory"], table["rows"]
     require(inv["generation"] == root.name and Path(inv["root"]) == root/"new", "Generazione TLS inattesa")
@@ -528,7 +528,7 @@ def rotate_authority(root):
     config = dict(schema="ouf.certificate-settings.v1", author="prova generale",
                   date="2026-01-01T00:00:00Z", defaults={"frequencyMinutes":15},
                   rows={k:dict(days=3650, advance=3500, overlapDays=91) for k in ("ca", *owners.values())})
-    manager.settings.resolve(rows, config)
+    settings.resolve(rows, config)
     put(root/"new/certificate-settings.json", json.dumps(config).encode())
     before = load(baseline)
     # One snapshot for all owners, even if systemd refuses the next start.

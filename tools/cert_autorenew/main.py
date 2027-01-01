@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
-from common import Held, file, need, private_dir, reason, storage_reason, sync_dir
+from common import Held, file, need, private_dir, reason, sha, storage_reason, sync_dir
 from probes import served
 from rotation import metadata, preflight
 
@@ -132,6 +132,10 @@ def terminate(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def trust_hashes():
+    return {name: sha(site.TARGETS[name][0]) for name in ("ca.pem", "onboarding.p12", "udp.p12")}
+
+
 def remember_renewal(path, result):
     # A routine check must not erase the previous rotation between timer ticks.
     if result["status"] in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
@@ -143,6 +147,14 @@ def remember_renewal(path, result):
         if isinstance(old, dict) and old.get("lastRenewal") in ("RINNOVATO", "RITORNO", "RETRY", "ERRORE", "REFUSED"):
             result.update(lastRenewal=old["lastRenewal"],
                           renewalAt=datetime.fromisoformat(old["renewalAt"]).isoformat())
+            # A new timer slot can follow immediately after retirement. Keep the
+            # verified CA state, never the previous attempt or its job outcome.
+            retired = old.get("retirement")
+            if (result["status"] == "OK" and old["lastRenewal"] == "RINNOVATO"
+                    and old.get("caPhase") == "finished" and isinstance(retired, dict)
+                    and WINDOW_NAME.fullmatch(retired["runId"]) and result["served"] == old["served"]
+                    and retired["files"] == trust_hashes()):
+                result.update(caPhase="finished", retirement=retired)
     except (Held, OSError, ValueError, KeyError, TypeError):
         # A missing history must never interrupt a rotation.
         pass
