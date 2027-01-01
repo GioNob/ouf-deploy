@@ -83,6 +83,15 @@ class Live(unittest.TestCase):
                 live.storage(self.config)
             self.assertEqual((quota/"window").read_bytes(), b"0 0\n")
 
+    def test_fence_is_never_created_with_its_body(self):
+        # nft 1.0.9 accepts "create table" with a body and drops the body silently.
+        for text in (net.rules(self.config), net.rules(self.config, True),
+                     fence.rules(self.config["fence"], {}, True)):
+            create, body = text[text.index("create table"):].split("\n", 1)
+            self.assertRegex(create, r'^create table inet \w+ \{ comment "[\w-]+"; \}$')
+            self.assertTrue(body.startswith("table inet "+fence.TABLE+" {"))
+            self.assertIn("chain outbound", body)
+
     def test_optional_plan(self):
         source = os.environ.get("OUF_GATEWAY_SOURCE")
         if source:

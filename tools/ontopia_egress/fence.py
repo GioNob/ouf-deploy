@@ -131,8 +131,9 @@ def rules(config, addresses, replace):
     elements = timed_elements(addresses)
     fill = f"elements = {{ {elements} }}" if elements else ""
     source = f'iifname "{BRIDGE}"'
-    return prefix + f'''create table inet {TABLE} {{
-    comment "{UNIT}"
+    # nft 1.0.9 drops the body of "create table" without an error: fill it apart.
+    return prefix + f'''create table inet {TABLE} {{ comment "{UNIT}"; }}
+table inet {TABLE} {{
     set allowed {{
         type ipv4_addr
         flags timeout

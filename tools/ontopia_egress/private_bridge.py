@@ -29,8 +29,9 @@ def rules(config, replace=False):
     prefix = f"delete table inet {f.TABLE}\n" if replace else ""
     src = f'iifname "{f.BRIDGE}"'
     same = f'{src} oifname "{f.BRIDGE}"'
-    return prefix + f'''create table inet {f.TABLE} {{
-    comment "{f.UNIT}"
+    # Created empty, then filled, as in fence.rules.
+    return prefix + f'''create table inet {f.TABLE} {{ comment "{f.UNIT}"; }}
+table inet {f.TABLE} {{
     set allowed {{
         type ipv4_addr
         flags timeout
@@ -158,7 +159,7 @@ def prepare(config):
         stop_port(config)
         f.run("nft", "-f", "-", data=rules(config, bool(text)))
         listed = f.owned_table()
-        f.require(listed, "missing fence")
+        f.require("set allowed" in listed and "chain to_host" in listed and "chain outbound" in listed, "missing fence")
         save(record, dict(source=source, listed=listed))
     addresses, hosts, status = f.destinations(config["fence"])
     f.update_set(addresses)
