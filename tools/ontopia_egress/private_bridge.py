@@ -53,10 +53,16 @@ def rules(config, replace=False):
 '''
 
 
-def bridge_filter():
+BRIDGE_HOOK = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
+
+
+def bridge_filter(load=False):
     # Docker's ICC is enabled only with the IPv4 bridge hook enforced.
     # No IPv6 endpoints, no NET_RAW or NET_ADMIN on either peer.
-    f.require(Path("/proc/sys/net/bridge/bridge-nf-call-iptables").read_text().strip() == "1",
+    # A fresh kernel has no hook: both peers stay off until a refresh loads it.
+    if load and not BRIDGE_HOOK.exists():
+        f.run("modprobe", "br_netfilter")
+    f.require(BRIDGE_HOOK.exists() and BRIDGE_HOOK.read_text().strip() == "1",
               "IPv4 bridge filtering required")
 
 
@@ -143,7 +149,7 @@ def stop_port(config):
 
 
 def prepare(config):
-    bridge_filter()
+    bridge_filter(load=True)
     f.require(network(config), "bridge absent")
     text = f.owned_table()
     source = rules(config)

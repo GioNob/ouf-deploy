@@ -46,6 +46,28 @@ class Live(unittest.TestCase):
         self.assertIn("--restart=no", args)
         self.assertEqual(gateway.binding(self.config)["liveCatalog"]["peerAddress"], port)
 
+    def test_fresh_kernel_loads_the_bridge_filter(self):
+        # No distribution loads it at boot. A refresh does, a check never does.
+        with tempfile.TemporaryDirectory() as tmp:
+            hook, calls = Path(tmp)/"hook", []
+
+            def load(*args):
+                calls.append(args)
+                hook.write_text("1\n")
+
+            with patch.object(net, "BRIDGE_HOOK", hook), patch.object(fence, "run", load):
+                with self.assertRaisesRegex(ValueError, "bridge filtering"):
+                    net.bridge_filter()
+                self.assertEqual(calls, [])
+                net.bridge_filter(load=True)
+                net.bridge_filter(load=True)
+                net.bridge_filter()
+                self.assertEqual(calls, [("modprobe", "br_netfilter")])
+                hook.write_text("0\n")  # An explicit choice of the site stays.
+                with self.assertRaisesRegex(ValueError, "bridge filtering"):
+                    net.bridge_filter(load=True)
+                self.assertEqual(len(calls), 1)
+
     def test_optional_plan(self):
         source = os.environ.get("OUF_GATEWAY_SOURCE")
         if source:

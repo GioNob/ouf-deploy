@@ -93,7 +93,7 @@ def preflight(config, previous):
         f.require(not net.owned(name, config) or previous, "occupied name")
     f.require(not net.network(config) or previous, "occupied network")
     f.require(not f.owned_table() or previous, "occupied table")
-    net.bridge_filter()
+    net.bridge_filter(load=True)
     site = json.loads(f.run("docker", "network", "inspect", g["network"]))[0]
     f.require(site["Driver"] == "bridge" and site["Internal"], "internal bridge required")
     for image in (g["image"], config["fence"]["image"]):
