@@ -102,23 +102,28 @@ class Risposte(unittest.TestCase):
 
     def test_matrice_non_riparte_ad_ogni_permesso(self):
         # MCP internal/kernel/catalogue.go:114-138 e semantic_read_budget.go:17-24.
-        access = object.__new__(Access)
-        access.src = Mock(site={})
-        access.tools = None
-        access.report = report.Report("prova")
-        access.scopes = Mock(return_value={"read"})
-        access.connector_token = Mock(return_value="token")
-        access.patience = wire.Patience()
-        access.list_tools = Mock(return_value=[dict(name="source.file.upload.status",
-            annotations=dict(readOnlyHint=True), inputSchema=dict(type="object"))])
-        access.invoke = Mock(side_effect=lambda *args: refusal(dict(isError=True, structuredContent=dict(
-            retryable=True, code="ADMISSION_WINDOW_BUDGET_EXHAUSTED", retryAfterSeconds=30,
-            windowEndsAt="2026-12-31T12:05:00Z", dimension="TOOL_CALLS"))))
-        with patch("tools.collaudo.prove_access.samples.instance", return_value={}):
-            for cap in ("a", "b"):
-                with self.assertRaises(TimeoutError):
-                    list(access.tool(cap))
-        self.assertEqual(access.invoke.call_count, 1)
+        # I secondi dichiarati si aspettano entro un tetto unico. Il secondo permesso non ricomincia da capo.
+        for seconds, calls in ((20, 1), (100, 4)):
+            with self.subTest(seconds=seconds):
+                access = object.__new__(Access)
+                access.src = Mock(site={})
+                access.tools = None
+                access.report = report.Report("prova")
+                access.scopes = Mock(return_value={"read"})
+                access.connector_token = Mock(return_value="token")
+                pause = Mock()
+                access.patience = wire.Patience(seconds=seconds, sleep=pause)
+                access.list_tools = Mock(return_value=[dict(name="source.file.upload.status",
+                    annotations=dict(readOnlyHint=True), inputSchema=dict(type="object"))])
+                access.invoke = Mock(side_effect=lambda *args: refusal(dict(isError=True, structuredContent=dict(
+                    retryable=True, code="ADMISSION_WINDOW_BUDGET_EXHAUSTED", retryAfterSeconds=30,
+                    windowEndsAt="2026-12-31T12:05:00Z", dimension="TOOL_CALLS"))))
+                with patch("tools.collaudo.prove_access.samples.instance", return_value={}):
+                    for cap in ("a", "b"):
+                        with self.assertRaises(TimeoutError):
+                            list(access.tool(cap))
+                self.assertEqual(access.invoke.call_count, calls)
+                self.assertEqual([row.args[0] for row in pause.call_args_list], [30]*(calls-1))
 
     def test_limiti_dubbi(self):
         # MCP internal/kernel/codelist_doubts.go:87-112, source_api_conversation.go:200-207
