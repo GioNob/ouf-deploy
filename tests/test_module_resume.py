@@ -35,6 +35,9 @@ class ModuleResume(unittest.TestCase):
         self.enterContext(patch.object(identity, "maintenance_lock"))
         self.enterContext(patch.object(recovery, "check_memory"))
         self.enterContext(patch.object(controller, "application_ready", return_value=True))
+        # Synthetic host. Keep the M8 readiness check, supply the Linux clock sample.
+        clock = services.m.m8clock
+        self.enterContext(patch.object(clock, "kernel", return_value=clock.Sample(True, 0)))
         self.enterContext(patch.object(services, "A2", self.root))
         self.enterContext(patch("scripts.a5.endpoints.Services"))
         self.enterContext(patch("scripts.a5.endpoints.ready"))

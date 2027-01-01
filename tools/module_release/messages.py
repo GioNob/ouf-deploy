@@ -355,6 +355,13 @@ group("Avvio", "il processo non è stato avviato da questa operazione",
 group("Segnale di avvio", "consegna di USR1 non confermata",
       "controllare il processo e la ricevuta senza ripetere il segnale", "SIGNAL_UNCONFIRMED")
 
+group("Guardiano", "avvio della piattaforma ancora da confermare",
+      "seguire i tentativi automatici di ouf-platform-start.service", "BOOT_UNCONFIRMED")
+group("Guardiano", "ultimo stato di sorveglianza illeggibile",
+      "verificare la ricostruzione automatica dopo la conferma di avvio", "GUARDIAN_STATE_INVALID")
+group("Guardiano", "uscita anomala del contenitore ancora da confermare",
+      "verificare gli eventi di arresto e il prossimo controllo automatico", "CRASH_NOT_CONFIRMED")
+
 group("Archivio ACME", "percorso o montaggio non conforme",
       "verificare la directory dei dati montata da Caddy",
       "ACME_MOUNT ACME_PATH")

@@ -10,7 +10,7 @@ import time
 if Path(__file__).is_file():  # Repository entry point. A zipapp already contains the package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from platform_restart.controller import Controller, claim_boot, incident, receipt, stamp
+from platform_restart.controller import Controller, incident, receipt, stamp
 from platform_restart.docker import Docker
 from module_release import messages
 from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require, sha
@@ -83,14 +83,11 @@ def execute(args):
                     raise  # Read-only, including on failure. No receipt or incident.
                 fallback["reason"] = (str(error) if isinstance(error, Held) else
                                       "OPERATION_BUSY" if isinstance(error, BlockingIOError) else "IO_FAILED")
-                if boot_id:
-                    try:
-                        claim_boot(args.receipts, boot_id)
-                    except Held as marker_error:
-                        fallback["reason"] = str(marker_error)
+                # No admitted plan, hence no boot claim. A transient read failure
+                # must not consume this boot or shadow an existing checkpoint.
                 if args.mode == "boot" and fallback["reason"] != "BOOT_ALREADY_ATTEMPTED":
                     incident(args.incidents, fallback)
-                result = {**fallback, "receipt": receipt(args.receipts, fallback)}
+                result = {**fallback, "receipt": receipt(args.receipts, fallback), "deferred": True}
             else:
                 ctl = Controller(cfg, args.profile_sha256, Docker(cfg), source_hash=source_hash)
                 if "recovery" in cfg:
@@ -138,7 +135,10 @@ def execute(args):
         if args.mode == "status" and isinstance(error, BlockingIOError):
             raise
         code = str(error) if isinstance(error, Held) else "PLATFORM_RESTART_CUSTODY_OR_IO_FAILED"
-        print("<3>" + code, messages.describe(code), file=sys.stderr)
+        if args.mode in ("boot", "watch"):
+            print("<3>" + canonical(dict(reason=getattr(error, "code", code))).decode(), file=sys.stderr)
+        else:
+            print("<3>" + code, messages.describe(code), file=sys.stderr)
         return 1
     if result.get("reason"):
         result.setdefault("message", messages.describe(result["reason"]))
@@ -146,7 +146,6 @@ def execute(args):
     if args.mode == "boot" and result["status"] == "HELD":
         if result["reason"] in ("STOP_REQUESTED", "BOOT_ALREADY_ATTEMPTED"):
             return 0
-        # Exit 2 inhibits automatic restart for a terminal refusal.
         return 75 if result.get("deferred") or result["reason"] == "OPERATION_BUSY" else 2
     if result["status"] == "HELD" and (result["reason"] == "OPERATION_BUSY" or recovery and recovery.retry_boot(result)):
         return 75

@@ -33,13 +33,20 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def save(path, state):
-    """Atomic replacement of a controller checkpoint under the platform lock."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        out.write(canonical(state))
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(out.name, path)
+def save(path, state, *, exclusive=False):
+    """Publish only fsynced bytes. Concurrent requests must never replace a peer."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(canonical(state))
+            out.flush()
+            os.fsync(out.fileno())
+        if exclusive:
+            os.link(tmp, path)
+        else:
+            os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
     sync_dir(path.parent)
 
 

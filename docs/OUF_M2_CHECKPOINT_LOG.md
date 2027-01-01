@@ -1978,3 +1978,8 @@ Nessuna esecuzione integrata o modifica dei quattro moduli.
 Riprodotti la perdita del motivo, il ritiro durante una ricarica del sito e la fiducia singola residua dopo un errore.
 Verificati ripristino, nuova verifica di tutti i processi e secondo tentativo a 900 secondi con orologio simulato.
 799 prove locali superate e 14 saltate. Mancano il motivo originale del fallimento e la conferma in Actions.
+## 1 gennaio 2027 - [Task 1388, riavvio dopo lo stacco](OUF_STACCO_1388.md)
+
+Riprodotti offline risposta USR1 persa, transazione aperta, scrittura interrotta, stato del guardiano
+troncato e uscita anomala senza OOM. Il boot ricontrolla il piano e riprova con pausa limitata.
+873 test superati e 14 saltati. Mancano la prova macchina e il riscontro della causa del singolo evento.

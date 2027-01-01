@@ -606,6 +606,58 @@ class GatedRestartTests(unittest.TestCase):
                          ("pid1", "arming"), ("inspect_gate", "sample-0"), ("pid1", "armed"), ("USR1", "sample-0")])
         self.http.assert_not_called()
 
+    def test_supervised_boot_resumes_between_udp_and_ingestion(self):
+        cfg = self.ctrl.cfg
+        first, second, last = cfg["levels"]
+        second["containers"][0].update(gate=self.engine.config, readiness=gated_member()["readiness"])
+        first["containers"].extend(second["containers"])
+        cfg.update(levels=[first, last], recovery={})
+        boot = str(uuid.uuid4())
+        signals = []
+        def state(step, gate, deadline):
+            row = self.engine.rows[step["containerName"]]
+            pid = int(row["cid"], 16) + 100
+            return (row["startedAt"], pid), "application" if row["cid"] in signals else "armed"
+        def signal(command, option, cid, *, deadline):
+            signals.append(cid)
+            if len(signals) == 1:
+                raise Held("DOCKER_TIMEOUT")  # USR1 accepted, reply lost
+        with patch.object(self.engine, "gate_state", side_effect=state), \
+                patch.object(self.engine, "command", side_effect=signal), \
+                patch("tools.platform_restart.recovery.check_memory"):
+            result = self.ctrl.run("boot", "start", boot_id=boot)
+            self.assertEqual(result["gateReason"], "SIGNAL_UNCONFIRMED")
+            self.assertEqual(self.engine.changes, [("start", "sample-0")])
+            self.assertTrue(result["deferred"])
+            self.reopen_controller()
+            self.assertEqual(self.ctrl.run("boot", "start", boot_id=boot)["status"], "SUCCEEDED")
+            self.assertEqual(signals, [self.engine.rows[n]["cid"] for n in ("sample-0","sample-1")])
+
+    def test_release_signal_lost_before_delivery_is_repeated_only_while_armed(self):
+        from tools.module_release import supervised_gate
+        cfg = self.ctrl.cfg
+        cfg["recovery"] = {}
+        cfg["levels"][0]["containers"][0]["gate"]["entrypoint"] = list(supervised_gate.ENTRY)
+        boot = str(uuid.uuid4())
+        sent, process = [], ["armed"]
+        def state(step, gate, deadline):
+            return (self.engine.rows[step["containerName"]]["startedAt"], 100), process[0]
+        def signal(command, option, cid, *, deadline):
+            sent.append(cid)
+            if len(sent) < 3:
+                raise Held("DOCKER_TIMEOUT")  # Never delivered: the process still waits.
+            process[0] = "application"
+        with patch.object(self.engine, "gate_state", side_effect=state), \
+                patch.object(self.engine, "command", side_effect=signal), \
+                patch("tools.platform_restart.recovery.check_memory"):
+            for n in (1, 2):
+                result = self.ctrl.run("boot", "start", boot_id=boot)
+                self.assertEqual((len(sent), result["gateReason"]), (n, "SIGNAL_UNCONFIRMED"))
+                self.reopen_controller()
+            self.assertEqual(self.ctrl.run("boot", "start", boot_id=boot)["status"], "SUCCEEDED")
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(self.engine.changes.count(("start", "sample-0")), 1)
+
     def test_two_gates_share_level_but_have_independent_deadlines(self):
         first, second, last = self.ctrl.cfg["levels"]
         peer = second["containers"][0]

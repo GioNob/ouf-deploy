@@ -15,7 +15,7 @@ import uuid
 from .docker import GateHeld
 from . import identity
 from .identity import messages
-from .profile import Held, canonical, require, save, sha, unique, wait_mount
+from .profile import Held, canonical, require, save, sha, supervised_gate, unique, wait_mount
 
 
 def reconcile_publications(sources):
@@ -70,17 +70,7 @@ def persist(directory, filename, value):
         require(not os.path.lexists(path), "BOOT_ALREADY_ATTEMPTED")
         save(path, value)
         return
-    fd = os.open(Path(directory) / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(canonical(value) + b"\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    if sys.platform == "linux":
-        fd = os.open(directory, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    save(Path(directory) / filename, value, exclusive=True)
 
 
 def receipt(directory, report):
@@ -92,14 +82,6 @@ def receipt(directory, report):
     return filename
 
 
-def claim_boot(directory, boot_id):
-    require(isinstance(boot_id, str) and str(uuid.UUID(boot_id)) == boot_id, "BOOT_ID_INVALID")
-    try:
-        persist(directory, f"boot-{boot_id}.marker", {"bootId": boot_id})
-    except FileExistsError:
-        raise Held("BOOT_ALREADY_ATTEMPTED") from None
-
-
 class Boot:
     """One boot, possibly many processes, serialized by the CLI platform lock."""
 
@@ -108,31 +90,54 @@ class Boot:
         self.binding = dict(bootId=boot_id, profileSha256=controller.profile_hash,
                             sourceSha256=controller.source_hash)
         self.active = False
+        self.supervised = "recovery" in controller.cfg
 
-    def begin(self):
+    def paths(self):
         boot_id = self.binding["bootId"]
         require(isinstance(boot_id, str) and str(uuid.UUID(boot_id)) == boot_id, "BOOT_ID_INVALID")
         self.path = self.directory / f"boot-{boot_id}.marker"
-        success = self.directory / f"boot-{uuid.UUID(boot_id).hex}.json"
+        self.success = self.directory / f"boot-{uuid.UUID(boot_id).hex}.json"
+
+    def confirmed(self):
+        prior = json.loads(self.success.read_bytes(), object_pairs_hook=unique)
+        expected = dict(self.binding, schema="ouf.platform-restart-receipt.v1",
+                        status="SUCCEEDED", action="start", mode="boot")
+        require(isinstance(prior, dict) and all(prior.get(k) == v for k, v in expected.items()),
+                "BOOT_RECEIPT_CHANGED")
+        return dict(prior, receipt=self.success.name)
+
+    def complete(self):
+        """Read only. A matching pair can rebuild lost guardian telemetry."""
+        try:
+            self.paths()
+            saved = json.loads(self.path.read_bytes(), object_pairs_hook=unique)
+            return saved == dict(self.binding, phase="complete") and bool(self.confirmed())
+        except (FileNotFoundError, Held, ValueError):
+            return False
+
+    def begin(self):
+        self.paths()
         if self.path.exists():
             saved = json.loads(self.path.read_bytes(), object_pairs_hook=unique)
-            require(saved in [dict(self.binding, phase=p) for p in ("running", "deferred")],
-                    "BOOT_ALREADY_ATTEMPTED")
-            if success.exists():
-                # The process died after the receipt but before the guardian or
-                # the final checkpoint. Finish those writes without another start.
-                prior = json.loads(success.read_bytes(), object_pairs_hook=unique)
-                expected = dict(self.binding, schema="ouf.platform-restart-receipt.v1",
-                                status="SUCCEEDED", action="start", mode="boot")
-                require(all(prior.get(k) == v for k, v in expected.items()), "BOOT_RECEIPT_CHANGED")
+            if self.supervised and saved == dict(self.binding, phase="complete"):
+                self.confirmed()
+                raise Held("BOOT_ALREADY_ATTEMPTED")
+            phases = ("running", "deferred", "held") if self.supervised else ("running", "deferred")
+            if self.supervised and saved == dict(self.binding, phase="stopped"):
+                raise Held("STOP_REQUESTED")
+            require(saved in [dict(self.binding, phase=p) for p in phases],
+                    "BOOT_RECEIPT_CHANGED" if self.supervised else "BOOT_ALREADY_ATTEMPTED")
+            if self.success.exists():
+                # Interrupted after success but before the last two publications.
+                prior = self.confirmed()
                 self.active = True
-                return dict(prior, receipt=success.name)
+                return prior
         else:
-            require(not success.exists(), "BOOT_ALREADY_ATTEMPTED")
+            require(not self.success.exists(), "BOOT_RECEIPT_CHANGED")
         save(self.path, dict(self.binding, phase="running"))
         self.active = True
 
-    def finish(self, result, supervised, on_success):
+    def finish(self, result, on_success):
         if not self.active:
             return
         phase = "held"
@@ -142,11 +147,11 @@ class Boot:
             phase = "complete"
         elif result.get("reason") == "STOP_REQUESTED":
             phase = "stopped"
-        elif supervised:
-            from .recovery import retry_boot
-            if retry_boot(result):
-                result["deferred"] = True
-                phase = "deferred"
+        elif self.supervised:
+            # Retry observation even for a refusal. A new process must prove
+            # all identities, locks and the complete plan again before acting.
+            result["deferred"] = True
+            phase = "deferred"
         save(self.path, dict(self.binding, phase=phase))
 
 
@@ -338,6 +343,8 @@ class Controller:
                             else:
                                 detail = identity.ReleaseError("journal", context.get("planSha256"))
                                 context["message"] = str(detail.describe(context["owner"]))
+                            if isinstance(error, GateHeld):
+                                context["gateReason"] = error.detail
                             reasons.append([error.code if isinstance(error, identity.ReleaseError) else str(error), name])
                             steps.append(step)
                             continue
@@ -390,7 +397,7 @@ class Controller:
                        planSha256=step.get("release", {}).get("planSha256", gate), gateSha256=gate)
         return path, binding
 
-    def start_witness(self, path, binding, generation):
+    def start_witness(self, path, binding, generation, gate):
         if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
             return None
         saved = json.loads(path.read_bytes(), object_pairs_hook=unique)
@@ -400,19 +407,25 @@ class Controller:
         since, pid = generation
         intent = dict(binding, previousStartedAt=previous, phase="starting")
         armed = dict(intent, phase="armed", startedAt=since, pid=pid)
-        if isinstance(previous, str) and previous and previous != since and saved in (intent, armed):
+        known = [intent, armed]
+        if "recovery" in self.cfg and supervised_gate.is_supervised(gate.get("entrypoint") or []):
+            # The request may be lost before delivery. This supervisor only sets
+            # a flag on USR1 and ignores it once admitted, so a repeat is harmless.
+            # open_gate still sends it only to the same process, seen armed again.
+            known.append(dict(armed, phase="uncertain"))
+        if isinstance(previous, str) and previous and previous != since and saved in known:
             return previous
         return None
 
     def owns_start(self, step, launch, generation):
-        return bool(self.start_witness(*self.gate_intent(step, launch), generation))
+        return bool(self.start_witness(*self.gate_intent(step, launch), generation, launch))
 
     def arm_generation(self, step, operation, generation):
         path, binding = self.gate_intent(step)
         since, pid = generation
         previous = step["observation"]["startedAt"]
         if operation == "skip":
-            previous = self.start_witness(path, binding, generation)
+            previous = self.start_witness(path, binding, generation, self.gates[step["containerName"]])
             if not previous:
                 raise GateHeld("GATE_START_NOT_OWNED")
         armed = dict(binding, previousStartedAt=previous, phase="armed", startedAt=since, pid=pid)
@@ -579,7 +592,7 @@ class Controller:
                         require(self.clock() < limit, "READINESS_NOT_UP")
                 else:
                     row = self.observe(step, deadline)
-                    if report.get("recovery") and row["status"] == "exited":
+                    if "recovery" in self.cfg and row["status"] == "exited":
                         raise Held("APPLICATION_EXITED")
                     ready = self.ready(row, member["readiness"], deadline, stability)
                 if not ready:
@@ -670,7 +683,7 @@ class Controller:
                         break
                 self.sleep(max(0, min(.25, until-self.clock())))
         if boot:
-            boot.finish(result, "recovery" in self.cfg, on_boot_success)
+            boot.finish(result, on_boot_success)
         return result
 
     def _attempt(self, mode, action, requested, boot, retry):
@@ -721,7 +734,8 @@ class Controller:
                 report["level"] = next((s["level"] for s in plan["steps"] if s["containerName"] == name), None)
                 for step in plan["steps"]:
                     if step["containerName"] == name and "message" in step.get("release", {}):
-                        report["message"] = step["release"]["message"]
+                        release = step["release"]
+                        report.update({k:release[k] for k in ("message", "residual", "gateReason") if k in release})
                 raise Held(reason)
             if mode != "plan":
                 if is_boot:
@@ -734,12 +748,19 @@ class Controller:
             report["status"] = "PLAN_READY" if mode == "plan" else "SUCCEEDED"
         except Held as error:
             report["reason"] = error.code if isinstance(error, identity.ReleaseError) else str(error)
+            if isinstance(error, identity.OpenTransaction):
+                report["residual"] = error.residue
             if isinstance(error, GateHeld):
                 report["gateReason"] = error.detail
         except (ValueError, OSError):
             report["reason"] = "OBSERVATION_OR_IO_FAILED"
         finally:
             locks.close()
+        if report["container"]:
+            for role, name in self.cfg.get("generation", {}).get("roles", {}).items():
+                if name == report["container"]:
+                    report["role"] = role
+                    break
         if is_boot and "generation" in self.cfg and report.get("residual") == "executor-lock":
             report["status"] = "RETRY"
         elif is_boot and report.get("reason") not in (None, "BOOT_ALREADY_ATTEMPTED", "STOP_REQUESTED"):
@@ -754,6 +775,7 @@ class Controller:
 def incident(directory, report):
     entry = dict(schema="ouf.platform-restart-incident.v1", code="PLATFORM_BOOT_START_FAILED",
                  at=stamp(), level=report["level"], container=report["container"], reason=report["reason"])
+    entry.update({k:report[k] for k in ("role", "gateReason", "residual") if k in report})
     if "message" in report:
         entry["message"] = report["message"]
     public = dict(entry)

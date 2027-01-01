@@ -58,8 +58,7 @@ REASONS = {"dns-banco": "Preparazione DNS del banco fallita",
            "lettore": "accesso SQL del lettore rifiutato", "deposito": "verificare il profilo SeaweedFS",
            "dipendenza": "manca un file o comando locale", "immagine": "immagine locale assente o diversa",
            "distinta": "verificare distinta e contratti", "supporto": "verificare supporto e impronte"}
-ROLES = set("postgres storage etcd iam gateway control public m8 onboarding semantic udp ingestion mcp".split())
-CONTAINERS = set("created restarting running removing paused exited dead".split())
+ROLES, CONTAINERS = guest.ROLES, guest.CONTAINERS
 
 
 def diagnosis(value):
@@ -86,7 +85,7 @@ def diagnosis(value):
     detail = row.get("detail")
     if diagnostics.public(detail):
         cause = diagnostics.code(detail) or detail
-    return dict(fase=row["phase"] if row["phase"] in PHASES else "preparazione",
+    return dict(**guest.closed_diagnosis(row), fase=row["phase"] if row["phase"] in PHASES else "preparazione",
                 motivo=refusal or cause or REASONS.get(row["reason"], "verificare l'ultima fase"),
                 giornale=lines, contenitori={k:v for k,v in row["containers"].items()
                                             if k in ROLES and v in CONTAINERS},

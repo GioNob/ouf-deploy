@@ -14,6 +14,15 @@
     "historicalTriggerConfirmed": false,
     "liveRetirementVerified": false
   },
+  "powerCutRecovery1388": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_STACCO_1388.md",
+    "scope": "OFFLINE",
+    "pythonPassed": 873,
+    "pythonSkipped": 14,
+    "incidentCauseConfirmed": false,
+    "liveRestartVerified": false
+  },
   "ordinaryRelationRehearsal1386": {
     "dateLocal": "2027-01-01",
     "document": "docs/OUF_RELAZIONE_ORDINARIA_1386.md",

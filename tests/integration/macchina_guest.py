@@ -655,37 +655,176 @@ def diagnostics(lines):
     return result
 
 
+ROLES = set(("postgres storage etcd iam gateway control public m8 onboarding semantic udp ingestion mcp "
+             "ingestion-acquisition-reader udp-acquisition-reader caddy").split())
+CONTAINERS = set("created restarting running removing paused exited dead".split())
+UNIT_FIELDS = {
+    "ActiveState": "active inactive failed activating deactivating reloading maintenance refreshing".split(),
+    "SubState": ("dead failed running waiting elapsed exited start-pre start start-post stop stop-sigterm "
+                 "stop-sigkill stop-post final-sigterm final-sigkill auto-restart auto-restart-queued "
+                 "condition reload cleaning dead-before-auto-restart failed-before-auto-restart").split(),
+    "Result": ("success resources protocol timeout exit-code signal core-dump watchdog start-limit-hit "
+               "oom-kill skip-condition exec-condition assert dependency").split(),
+}
+COUNTERS = ("NRestarts", "ExecMainStatus")
+RESTART_CODES = set("""
+    SUCCEEDED STOP_REQUESTED BOOT_UNCONFIRMED BOOT_ALREADY_ATTEMPTED BOOT_RECEIPT_CHANGED OPERATION_BUSY IO_FAILED
+    PROFILE_HASH_CHANGED INVALID_JSON DUPLICATE_FIELD INVALID_FIELDS INVALID_SCHEMA ROOT_CUSTODY_REQUIRED
+    SOCKET_CUSTODY_REQUIRED SITE_LOCK_CHANGED EXECUTOR_LOCK_CHANGED OUTPUT_BINDING_CHANGED BOOT_ID_INVALID
+    RELEASE_COMMAND_MISMATCH RELEASE_IMAGE_MISMATCH RELEASE_ENTRYPOINT_MISMATCH RELEASE_CID_MISMATCH
+    MODULE_APPROVAL_DRIFT MODULE_CREATE_DRIFT GOVERNED_CONTAINER_CHANGED GOVERNED_CONTAINER_RUNNING
+    HOST_MEMORY_INSUFFICIENT PLAN_CHANGED TARGET_CHANGED RETRY_PLAN_DENIED WAIT_DIRECTORY_DRIFT
+    READINESS_TIMEOUT READINESS_NOT_UP LEVEL_TIMEOUT DOCKER_TIMEOUT DOCKER_COMMAND_FAILED
+    APPLICATION_EXITED OBSERVATION_OR_IO_FAILED PLATFORM_RESTART_CUSTODY_OR_IO_FAILED
+    RELEASE_TRANSACTION_OPEN RELEASE_JOURNAL_UNVERIFIED RELEASE_JOURNAL_INVALID MODULE_PROFILE_DRIFT
+    MODULE_RELEASE_HEAD_DRIFT GENERATION_CID_DRIFT GENERATION_IDENTITY GENERATION_PROBE_DRIFT
+    INVALID_GATE GATE_HELD UNSAFE_RESTART_TARGET MEMORY_LIMIT_DRIFT RETAINED_WRITER_ENABLED
+    MISSING_CONTAINER AMBIGUOUS_NAME IPV4_CONFLICT UNSUPPORTED_STATE INVENTORY_CHANGED
+    INVENTORY_INVALID INSPECT_INVALID DOCKER_HASH_CHANGED GUARDIAN_STATE_INVALID CRASH_NOT_CONFIRMED
+    HANDLER_NOT_ARMED GATE_VERIFICATION_TIMEOUT PROCESS_UNAVAILABLE GATE_OBSERVATION_FAILED
+    RUNNING_GENERATION_UNVERIFIED PID1_COMMAND_MISMATCH PID1_UNVERIFIED GATE_START_NOT_OWNED
+    GENERATION_CHANGED UNEXPECTED_GATE_RELEASE SIGNAL_UNCONFIRMED FIRST_START_REQUIRES_UPGRADE_OWNER
+    CONTAINER_MISMATCH IMAGE_MISMATCH LAUNCH_CONFIG_MISMATCH
+""".split())
+RESIDUES = set(("executor-lock module-lock gateway-head gateway-status cid generation arming restarting gate "
+                "ready-pointer install-pointer install-return unpublished-plan stage.json receipt.json "
+                "receipt.ed25519 return-receipt.json rollback.review migrate.review apply.review").split())
+
+
+def closed_diagnosis(data):
+    """Same projection before SSH and after it. Never pass through a journal object."""
+    units, exits = {}, {}
+    for unit, fields in data.get("unita", {}).items():
+        if not isinstance(fields, dict) or not re.fullmatch(
+                r"ouf-[a-z0-9-]{1,120}(?:@[a-z0-9-]{1,64})?[.](?:service|timer|socket)", unit):
+            continue
+        row = {k:fields[k] for k, values in UNIT_FIELDS.items() if fields.get(k) in values}
+        for key in COUNTERS:
+            value = fields.get(key)
+            if type(value) is int and 0 <= value < 2**32:
+                row[key] = value
+        if row:
+            units[unit] = row
+    for role, item in data.get("uscite", {}).items():
+        if role not in ROLES or not isinstance(item, dict):
+            continue
+        code, end = item.get("ExitCode"), item.get("FinishedAt")
+        if (type(code) is int and 0 <= code <= 255 and isinstance(end, str)
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z", end)):
+            exits[role] = dict(ExitCode=code, FinishedAt=end)
+    result = dict(unita=units, uscite=exits)
+    for service in ("riavvio", "guardiano"):
+        codes = result[service] = []
+        for entry in data.get(service, []):
+            if not isinstance(entry, dict):
+                continue
+            row = {k:entry[k] for k, allowed in (("role", ROLES), ("reason", RESTART_CODES),
+                   ("gateReason", RESTART_CODES), ("residual", RESIDUES))
+                   if isinstance(entry.get(k), str) and entry[k] in allowed}
+            if "reason" in row and (not codes or row != codes[-1]):
+                codes.append(row)
+        result[service] = codes[-6:]
+    return result
+
+
+def observation(*args):
+    try:
+        proc = sp.run(list(args), stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2)
+        return proc.stdout.decode(errors="replace").strip() if proc.returncode == 0 else ""
+    except (OSError, sp.SubprocessError):
+        return ""
+
+
+def service_diagnosis():
+    fields = ",".join(("Id", *UNIT_FIELDS, *COUNTERS))
+    raw = observation("systemctl", "show", "--all", "--no-pager", "--property="+fields,
+                      "ouf-platform-start.service", "ouf-guardian.service",
+                      "ouf-*.service", "ouf-*.timer", "ouf-*.socket")
+    data = dict(unita={})
+    for block in raw.split("\n\n"):
+        row = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        for key in COUNTERS:
+            if re.fullmatch("[0-9]{1,10}", row.get(key, "")):
+                row[key] = int(row[key])
+        data["unita"][row.get("Id", "")] = row
+    for key, unit in (("riavvio","ouf-platform-start.service"), ("guardiano","ouf-guardian.service")):
+        entries = data[key] = []
+        raw = observation("journalctl", "-b", "-u", unit, "--no-pager", "-o", "cat", "-n", "60")
+        for line in raw.splitlines():
+            try:
+                entry = json.loads(line.removeprefix("<3>"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(entry, dict):
+                if entry.get("status") == "SUCCEEDED":
+                    entry = dict(reason="SUCCEEDED")
+                entries.append(entry)
+    return closed_diagnosis(data)
+
+
 def stopped(name):
     """Only fixed categories may leave the guest, even for short error lines."""
-    p = sp.run(["docker","logs","--tail","200",name], stdout=sp.PIPE, stderr=sp.STDOUT, timeout=20)
-    causes = [code for code in STOP_CAUSES if code.encode() in p.stdout]
+    try:
+        p = sp.run(["docker","logs","--tail","200",name], stdout=sp.PIPE, stderr=sp.STDOUT, timeout=1)
+    except (OSError, sp.SubprocessError):
+        return ["Servizio terminato"]
+    log = b"\n".join(line for line in p.stdout.splitlines()
+                     if not re.search(rb"(?:JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS|(?:^|\s)-XX:)", line))
+    causes = [code for code in STOP_CAUSES if re.search(rb"\b"+code.encode()+rb"\b", log)]
     return causes or ["Servizio terminato"]
+
+
+def diagnostic_file(path):
+    try:
+        doc = read(path)
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def diagnose(root):
     lines = []
-    if LOG.exists():
+    try:
         with LOG.open("rb") as stream:
             stream.seek(max(0, LOG.stat().st_size-65536))
             lines = stream.read().decode(errors="replace").splitlines()
+    except OSError:
+        pass
     data = diagnostics(lines)
-    for journal in (Path("/var/lib/ouf-a5.json"), root/"journal/servizi.json"):
-        if journal.exists() and read(journal)["pending"]:
-            data["phase"] = read(journal)["pending"]
-    draft = root/"servizi/draft/d213.json"
-    if draft.exists():
-        roles = {v["name"]:k for k,v in read(draft)["recovery"]["services"].items()}
-        try:
-            for row in run("docker","ps","-a","--format","{{.Names}} {{.State}}").splitlines():
-                name, status = row.split()
-                if name in roles:
-                    data["containers"][roles[name]] = status
-                    if status == "exited":
-                        data["stopped"][roles[name]] = stopped(name)
-        except (OSError, sp.SubprocessError):
-            pass
-    services = root/"journal/servizi.json"
-    if services.exists() and "salute" in read(services)["done"] and "code" not in data:
+    data.update(service_diagnosis())
+    services = diagnostic_file(root/"journal/servizi.json")
+    for journal in (diagnostic_file(Path("/var/lib/ouf-a5.json")), services):
+        if journal.get("pending"):
+            data["phase"] = journal["pending"]
+    draft = diagnostic_file(root/"servizi/draft/d213.json") or diagnostic_file(root/"servizi/live/d213.json")
+    try:
+        roles = {v["name"]:k for k,v in draft["recovery"]["services"].items() if k in ROLES}
+    except (KeyError, AttributeError, TypeError):
+        roles = {}
+    if roles:
+        exits, off = {}, {}
+        for line in observation("docker","ps","-a","--format","{{.Names}} {{.State}}").splitlines():
+            parts = line.split()
+            if len(parts) != 2 or parts[0] not in roles or parts[1] not in CONTAINERS:
+                continue
+            name, status = parts
+            role = roles[name]
+            data["containers"][role] = status
+            if status in ("exited", "dead"):
+                off[name] = role
+        if off:
+            # One Engine call for every exit, even with a full stack down.
+            fmt = "{{.Name}} {{.State.ExitCode}} {{.State.FinishedAt}}"
+            for line in observation("docker", "inspect", "-f", fmt, *off).splitlines():
+                parts = line.split()
+                if len(parts) == 3 and re.fullmatch("[0-9]{1,3}", parts[1]):
+                    role = off.get(parts[0].removeprefix("/"))
+                    if role:
+                        exits[role] = dict(ExitCode=int(parts[1]), FinishedAt=parts[2])
+            for name, role in off.items():
+                data["stopped"][role] = stopped(name)
+        data["uscite"] = closed_diagnosis(dict(uscite=exits))["uscite"]
+    if "salute" in services.get("done", {}) and "code" not in data:
         data.update(phase="salute", reason="installata")
     print(json.dumps(data))
 

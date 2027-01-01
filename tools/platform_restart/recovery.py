@@ -3,10 +3,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from . import identity
-from .profile import Held, require, save, supervised_gate, sync_dir
+from .profile import Held, require, save, supervised_gate, sync_dir, unique
 
 WINDOW = 300
 ALARM = 3
@@ -17,7 +18,7 @@ COPY_PAUSE = Path("/run/ouf-copia.pause")
 
 
 def retry_boot(report):
-    """Only transient failures release the lock for another systemd invocation."""
+    """Classify temporary errors for manual operations. Boot always rechecks."""
     return (report.get("reason") in {
         "READINESS_TIMEOUT", "READINESS_NOT_UP", "LEVEL_TIMEOUT", "DOCKER_TIMEOUT", "APPLICATION_EXITED",
         "DOCKER_COMMAND_FAILED", "OBSERVATION_OR_IO_FAILED",
@@ -135,6 +136,8 @@ def describe(state):
             alarm = "ALLARME programma ancora in ripartenza  "
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["last"])) if row["count"] else "-"
         cause = "  memoria esaurita" if row.get("oom") else ""
+        if row.get("reason"):
+            cause += "  " + row["reason"]
         yield (f"{alarm}{name}  {row['status']}  ripartenze {row['count']}  ultima {when}{cause}")
 
 
@@ -184,8 +187,10 @@ def sample(controller, name, rows=None):
                 and supervised_gate.is_supervised(entry), "INVALID_GATE")
         child = supervised_gate.application(proc, command)
         if not child:
-            waiting = supervised_gate.shell_state(proc, entry, command) == "admitted"
-            return dict(status="in ripartenza" if waiting else "al cancello", process=None, waiting=waiting)
+            gate = supervised_gate.shell_state(proc, entry, command)
+            waiting = gate == "admitted"
+            return dict(status="in ripartenza" if waiting else "al cancello", process=None,
+                        waiting=waiting, armed=gate == "armed")
         key += ":" + child.name + ":" + (child / "stat").read_text().rsplit(")", 1)[1].split()[19]
     return dict(status="in esecuzione", process=key)
 
@@ -213,6 +218,13 @@ def recover(controller, name, end, now):
             raise Held(plan["reasons"][0][0])
         step = next(s for s in plan["steps"] if s["containerName"] == name)
         row = step["observation"]
+        if end is None:
+            # Lost between docker start and USR1. plan() checked the A2 release
+            # and ownership, open_gate must recheck the same generation again.
+            require("gate" in controller.members[name] and step["operation"] == "skip"
+                    and row["status"] == "running", "TARGET_CHANGED")
+            controller.level("start", [step], dict(plan=plan, events=[], recovery=True), {}, {})
+            return True
         require(step["operation"] == "start" and row["status"] == "exited", "TARGET_CHANGED")
         current = sample(controller, name)
         if current.get("failed") and current["end"] == end and crash(controller.docker, row["cid"], end, now):
@@ -226,6 +238,16 @@ def recover(controller, name, end, now):
     return False
 
 
+def watch_failure(controller, name, row, reason, **detail):
+    row["reason"] = reason
+    record = dict(reason=reason, **detail)
+    for role, target in controller.cfg["generation"].get("roles", {}).items():
+        if target == name:
+            record["role"] = role
+            break
+    print(json.dumps(record), file=sys.stderr, flush=True)
+
+
 def tick(controller, state, now, *, observe_only=False):
     try:
         rows = observations(controller, controller.members)
@@ -237,22 +259,54 @@ def tick(controller, state, now, *, observe_only=False):
             current = sample(controller, name, rows)
             transition(row, current, now)
             row["cid"] = controller.cfg["generation"]["active"][name]
-            if (not observe_only and current.get("failed") and (current.get("oom") or "gate" not in controller.members[name])
-                    and now >= row.get("retry", 0)):
-                if current["end"] != row.get("failedAt"):
-                    row["failedAt"] = current["end"]
-                    row["failures"] = [t for t in row.get("failures", []) if now-t < WINDOW] + [now]
-                row["retry"] = now + min(60, 2 ** min(6, len(row["failures"])))
-                if recover(controller, name, current["end"], now):
-                    transition(row, sample(controller, name), int(time.time()))
-        except (Held, OSError, ValueError, IndexError, KeyError, TypeError):
+            armed = current.get("armed") and "gate" in controller.members[name]
+            if not (current.get("failed") or armed):
+                for key in ("retry", "attempts", "reason"):
+                    row.pop(key, None)
+                continue
+            if observe_only or now < row.get("retry", 0):
+                continue
+            # A supervised child retries in PID 1. Once PID 1 itself has
+            # exited, the same event proof is needed as for any other crash.
+            if not armed and current["end"] != row.get("failedAt"):
+                row["failedAt"] = current["end"]
+                row["failures"] = [t for t in row.get("failures", []) if now-t < WINDOW] + [now]
+            row["attempts"] = min(6, max(row.get("attempts", 0) + 1, len(row.get("failures", []))))
+            row["retry"] = now + min(60, 2 ** row["attempts"])
+            if recover(controller, name, None if armed else current["end"], now):
+                transition(row, sample(controller, name), int(time.time()))
+                row.pop("reason", None)
+            else:
+                watch_failure(controller, name, row, "CRASH_NOT_CONFIRMED")
+        except (Held, OSError, ValueError, IndexError, KeyError, TypeError) as error:
             row["status"] = "verifica sospesa"
+            reason = (error.code if isinstance(error, identity.ReleaseError) else
+                      str(error) if isinstance(error, Held) else "OBSERVATION_OR_IO_FAILED")
+            detail = dict(gateReason=error.detail) if hasattr(error, "detail") else {}
+            if isinstance(error, identity.OpenTransaction):
+                detail["residual"] = error.residue
+            watch_failure(controller, name, row, reason, **detail)
     state["at"] = now
 
 
 def monitor(controller, mode, boot):
     path = Path(controller.cfg["receipts"]) / "guardian.json"
-    state = json.loads(path.read_bytes()) if path.exists() else dict(services={}, enabled=False)
+    # This snapshot is telemetry, never an authorization. A corrupt snapshot
+    # cannot authorize watch or prevent a proven start publishing a new one.
+    lost = False
+    try:
+        state = json.loads(path.read_bytes(), object_pairs_hook=unique)
+        if not (isinstance(state, dict) and type(state.get("enabled")) is bool
+                and isinstance(state.get("services"), dict)):
+            raise ValueError
+    except FileNotFoundError:
+        lost = True
+        state = {}
+    except (ValueError, Held):
+        lost = True
+        state = {}
+        if mode != "status":
+            print(json.dumps(dict(reason="GUARDIAN_STATE_INVALID")), file=sys.stderr, flush=True)
     now = int(time.time())
     if state.get("boot") != boot or state.get("profile") != controller.profile_hash:
         state = dict(boot=boot, profile=controller.profile_hash, enabled=False, services={})
@@ -271,13 +325,21 @@ def monitor(controller, mode, boot):
         return 0
     if mode == "watch":
         if not state["enabled"]:
-            return 0
+            from .controller import Boot
+            if stopping(path.parent):
+                print(json.dumps(dict(reason="STOP_REQUESTED")), file=sys.stderr, flush=True)
+                return 0
+            if not lost or not Boot(controller, boot).complete():
+                print(json.dumps(dict(reason="BOOT_UNCONFIRMED")), file=sys.stderr, flush=True)
+                return 0
+            state["enabled"] = True
         sources = [m["gate"]["identity"] for m in controller.members.values() if "gate" in m]
         try:
             with identity.release_locks(sources):
                 controller.refresh_generation()
         except identity.OpenTransaction as error:
             if error.residue == "executor-lock":
+                print(json.dumps(dict(reason=error.code, residual=error.residue)), file=sys.stderr, flush=True)
                 return 0
             raise
         tick(controller, state, now)

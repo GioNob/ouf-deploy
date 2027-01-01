@@ -266,7 +266,7 @@ def maintenance_units(python, digest):
     return {
         "ouf-mcp-maintenance.service": (
             "[Unit]\nDescription=Riconcilia gli esiti incerti di MCP\n"
-            "After=docker.service ouf-platform-start.service\n"
+            "After=docker.service ouf-platform-start.service\nStartLimitIntervalSec=0\n"
             "[Service]\nType=oneshot\nTimeoutStartSec=45s\nMemoryMax=128M\nTasksMax=64\n"
             "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nUMask=0077\n"
             "StandardOutput=null\nStandardError=journal\nSuccessExitStatus=75\n"
@@ -323,7 +323,9 @@ esac
     if "ontopia" in meta:
         writable += " " + meta["ontopia"] + "/ontopia-updates"
     files[UNITS / "ouf-guardian.service"] = (
-        "[Unit]\nAfter=docker.service ouf-platform-start.service\n[Service]\nType=oneshot\n"
+        "[Unit]\nAfter=docker.service ouf-platform-start.service\nStartLimitIntervalSec=0\n"
+        "[Service]\nType=oneshot\n"
+        "Restart=on-failure\nRestartSec=5s\nRestartSteps=4\nRestartMaxDelaySec=60s\n"
         # 75 is a wait: another operation holds the lock. The timer observes again after five seconds.
         "TimeoutStartSec=10min\nSuccessExitStatus=75\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\n"
         f"ReadWritePaths={writable}\nExecStartPre={verify}\n"

@@ -31,6 +31,71 @@ PIN = "a"*64
 
 
 class Lab(unittest.TestCase):
+    def test_java_options_are_not_an_exception(self):
+        opts = b"Picked up JAVA_TOOL_OPTIONS: -XX:+ExitOnOutOfMemoryError -XX:OnOutOfMemoryError=ERROR\n"
+        with patch.object(guest.sp, "run", return_value=SimpleNamespace(stdout=opts)) as logs:
+            self.assertEqual(guest.stopped("x"), ["Servizio terminato"])
+            logs.return_value.stdout += b"Caused by: java.lang.OutOfMemoryError: PRIVATE"
+            self.assertEqual(guest.stopped("x"), ["OutOfMemoryError"])
+
+    def test_guardian_and_profile_failures_are_visible_without_values(self):
+        row = guest.diagnostics([])
+        row.update(riavvio=[dict(reason="PROFILE_HASH_CHANGED", path="private")],
+                   guardiano=[dict(reason="BOOT_UNCONFIRMED", role="private")],
+                   unita={"ouf-certificati@udp.service": dict(Result="exit-code", Environment="private")})
+        shown = bench.diagnosis(json.dumps(row))
+        self.assertEqual(shown["riavvio"], [dict(reason="PROFILE_HASH_CHANGED")])
+        self.assertEqual(shown["guardiano"], [dict(reason="BOOT_UNCONFIRMED")])
+        self.assertIn("ouf-certificati@udp.service", shown["unita"])
+        self.assertNotIn("private", json.dumps(shown))
+
+    def test_failed_service_still_fails_systemd_check(self):
+        with patch.object(guest, "run", side_effect=["running", "ouf-platform-start.service failed"]), \
+                patch.object(guest, "inventory") as inventory:
+            self.assertEqual(guest.check(False, True, self.work, "-"), 20)
+            inventory.assert_not_called()
+
+    def test_failed_boot_closed_diagnosis_both_sides(self):
+        draft = self.work/"servizi/draft"
+        draft.mkdir(parents=True)
+        (draft/"d213.json").write_text(json.dumps(dict(recovery=dict(services=dict(ingestion=dict(name="private"))))))
+        (self.work/"journal").mkdir()
+        (self.work/"journal/servizi.json").write_bytes(b'{"done":')
+        end = "2027-01-01T06:26:40.123456789Z"
+        def command(args, **kw):
+            self.assertNotIn("Env", str(args))
+            if args[0] == "systemctl":
+                raw = ("Id=ouf-platform-start.service\nActiveState=failed\nSubState=failed\n"
+                       "Result=start-limit-hit\nNRestarts=7\nExecMainStatus=2\nEnvironment=PRIVATE\n"
+                       "\nId=ouf-guardian.timer\nActiveState=active\nSubState=waiting\nResult=success")
+            elif args[0] == "journalctl":
+                code = "GATE_HELD" if "ouf-platform-start.service" in args else "DOCKER_TIMEOUT"
+                raw = 'PRIVATE\n'+json.dumps(dict(reason=code, role="udp", message="PRIVATE",
+                                                gateReason="PID1_COMMAND_MISMATCH"))
+            elif args[1] == "ps":
+                raw = "private exited"
+            elif args[1] == "inspect":
+                raw = "/private 137 "+end
+            else:
+                raise subprocess.TimeoutExpired(args, 1)
+            return SimpleNamespace(stdout=raw.encode(), returncode=0)
+        with patch.object(guest.sp, "run", side_effect=command), patch("builtins.print") as output:
+            guest.diagnose(self.work)
+        raw = output.call_args.args[0]
+        self.assertNotIn("PRIVATE", raw)
+        row = json.loads(raw)
+        shown = bench.diagnosis(raw)
+        unit = shown["unita"]["ouf-platform-start.service"]
+        self.assertEqual(unit, dict(ActiveState="failed", SubState="failed", Result="start-limit-hit",
+                                    NRestarts=7, ExecMainStatus=2))
+        self.assertEqual(shown["uscite"]["ingestion"], dict(ExitCode=137, FinishedAt=end))
+        self.assertEqual(shown["riavvio"][-1]["gateReason"], "PID1_COMMAND_MISMATCH")
+        self.assertEqual(shown["guardiano"][-1]["reason"], "DOCKER_TIMEOUT")
+        for field in ("unita", "uscite", "riavvio", "guardiano"):
+            self.assertIn(field, row)
+        poisoned = raw.replace("failed", "PRIVATE").replace(end, "PRIVATE").replace("DOCKER_TIMEOUT", "PRIVATE")
+        self.assertNotIn("PRIVATE", json.dumps(bench.diagnosis(poisoned)))
+
     def test_synthetic_dns_serves_the_uplink_outside_the_guest_resolver(self):
         cfg = dict(dnsName="vm.test", domain="api.test", iamHost="iam.test", address="10.0.2.15/24")
         seed = machine.seed

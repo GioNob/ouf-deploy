@@ -116,10 +116,139 @@ class Recovery(unittest.TestCase):
         self.assertTrue(self.engine.rows[self.names[0]]["running"])
         self.assertFalse(any(action == "stop" for action, name in self.engine.changes))
 
+    def test_guardian_service_failure_has_automatic_retry(self):
+        meta = dict(python="/usr/bin/python3", profileSha256="a"*64, receipts="/r", incidents="/i",
+                    checksum="/usr/bin/sha256sum")
+        unit = site.launchers(meta)[site.UNITS/"ouf-guardian.service"].decode()
+        for setting in ("StartLimitIntervalSec=0", "Restart=on-failure", "RestartSteps=4",
+                        "RestartMaxDelaySec=60s", "SuccessExitStatus=75"):
+            self.assertIn(setting, unit)
+
+    def test_boot_rechecks_transaction_and_drift_until_clear(self):
+        boot = str(uuid.uuid4())
+        head = self.root/"gateway-head"
+        head.write_text('{"status":"PENDING"}')
+        original = self.ctl.refresh_generation
+        def check():
+            identity.read_head(head)
+            original()
+        with patch.object(identity, "custody"), patch.object(self.ctl, "refresh_generation", check):
+            for _ in range(6):
+                result = self.ctl.run("boot", "start", boot_id=boot)
+                self.assertEqual(result["reason"], "RELEASE_TRANSACTION_OPEN")
+                self.assertEqual(result["residual"], "gateway-head")
+                self.assertTrue(result["deferred"])
+                self.assertFalse(self.engine.changes)
+            head.write_text('{"status":"READY"}')
+            row = self.engine.rows[self.names[1]]
+            row["memory"] = 0
+            result = self.ctl.run("boot", "start", boot_id=boot)
+            self.assertTrue(result["deferred"])
+            self.assertFalse(self.engine.changes)
+            row["memory"] = 512 << 20
+            self.assertEqual(self.ctl.run("boot", "start", boot_id=boot)["status"], "SUCCEEDED")
+
+    def test_guardian_truncated_at_previous_power_cut(self):
+        self.engine.command = Mock(side_effect=profile.Held("DOCKER_TIMEOUT"))
+        path = self.root/"guardian.json"
+        for raw in (b"", b'{"enabled":true,', b"[]", b'{"enabled":true}'):
+            self.engine.changes.clear()
+            path.write_bytes(raw)
+            boot = str(uuid.uuid4())
+            recovery.monitor(self.ctl, "watch", boot)
+            self.assertFalse(self.engine.changes)
+            result = self.ctl.run("boot", "start", boot_id=boot,
+                                  on_boot_success=lambda: recovery.monitor(self.ctl, "start", boot))
+            self.assertEqual(result["status"], "SUCCEEDED")
+            self.assertTrue(json.loads(path.read_bytes())["enabled"])
+
+    def test_nonzero_gated_exit_even_without_oom_retries_the_same_crash(self):
+        name = self.names[0]
+        self.ctl.members = {name:dict(gate=dict(identity={}))}
+        cid = self.cfg["generation"]["active"][name]
+        state = dict(services={})
+        rows = {cid:[cid, "/"+name, "exited", "start", 0, 1, False, "finish", "no"]}
+        with patch.object(recovery, "observations", return_value=rows), \
+                patch.object(recovery, "recover", side_effect=profile.Held("DOCKER_TIMEOUT")) as restart:
+            now = 100
+            for count, delay in enumerate((2,4,8,16,32,60,60), 1):
+                recovery.tick(self.ctl, state, now)
+                self.assertEqual(restart.call_count, count)
+                row = state["services"][name]
+                self.assertEqual(row["reason"], "DOCKER_TIMEOUT")
+                self.assertEqual(row["retry"], now + delay)
+                recovery.tick(self.ctl, state, now+1)
+                self.assertEqual(restart.call_count, count)
+                now += delay
+            self.assertEqual(row["failures"], [100])
+
+    def test_guardian_resumes_only_its_own_interrupted_start(self):
+        from contextlib import nullcontext
+        name = self.names[0]
+        self.ctl.members[name].update(gate=dict(identity=dict(source="module-install", module="udp")),
+                                      readiness=dict(timeoutSeconds=1, budgetSeconds=3))
+        launch = dict(command=["fixture"], imageId="sha256:"+"d"*64)
+        def resolve(gate, name, target, docker, context, *, locked, resume=None):
+            context.update(planSha256="a"*64)
+            if target["running"] and not resume(launch, (target["startedAt"], 100)):
+                raise identity.OpenTransaction("gate")
+            return launch
+        row = self.engine.rows[name]
+        self.engine.command = Mock()
+        self.engine.gate_state = lambda *args: (
+            (row["startedAt"], 100), "application" if self.engine.command.called else "armed")
+        state = dict(services={})
+        self.enterContext(patch.object(identity, "current_generation", side_effect=lambda cfg: cfg))
+        with patch.object(identity, "resolve", resolve), patch.object(identity, "release_locks", return_value=nullcontext()), \
+                patch("tools.platform_restart.controller.application_ready", return_value=True), \
+                patch.object(recovery, "observations", return_value={}), \
+                patch.object(recovery, "sample", return_value=dict(status="al cancello", process=None, armed=True)):
+            plan = self.ctl.plan("start")
+            step = plan["steps"][0]
+            path, intent = self.ctl.gate_intent(step)
+            self.engine.change("start", row["cid"], None)
+            recovery.tick(self.ctl, state, 10)
+            self.engine.command.assert_not_called()
+            profile.save(path, dict(intent, previousStartedAt="generation-0", phase="starting"))
+            recovery.tick(self.ctl, state, 80)
+            self.assertEqual(self.engine.command.call_count, 1)
+            self.assertEqual(self.engine.changes, [("start", name)])
+
+    def test_receipt_not_visible_if_fsync_interrupted(self):
+        from tools.platform_restart import controller
+        for name in ("incident-x.json", "boot-plan-x.json", "stop-x.request"):
+            with patch.object(os, "fsync", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                controller.persist(self.root, name, {"mode":"boot-plan"})
+            self.assertFalse((self.root/name).exists())
+            controller.persist(self.root, name, {"mode":"boot-plan"})
+            with self.assertRaises(FileExistsError):
+                controller.persist(self.root, name, {"mode":"apply"})
+
+    def test_watch_uses_only_complete_current_boot_after_lost_snapshot(self):
+        boot = str(uuid.uuid4())
+        path = self.root/"guardian.json"
+        self.engine.command = Mock(side_effect=profile.Held("DOCKER_TIMEOUT"))
+        self.ctl.run("boot", "start", boot_id=boot,
+                     on_boot_success=lambda: recovery.monitor(self.ctl, "start", boot))
+        path.write_bytes(b'{"services":')
+        with patch.object(recovery, "tick") as tick:
+            recovery.monitor(self.ctl, "watch", str(uuid.uuid4()))
+            tick.assert_not_called()
+            recovery.monitor(self.ctl, "watch", boot)
+            tick.assert_called_once()
+            self.assertTrue(json.loads(path.read_bytes())["enabled"])
+            path.write_bytes(b"")
+            (self.root/"stopped").touch()
+            recovery.monitor(self.ctl, "watch", boot)
+            tick.assert_called_once()
+
     def test_deferred_systemd_boot_resumes_or_obeys_stop(self):
         unit = install.TEMPLATE.read_text()
         self.assertIn("Restart=on-failure", unit)
-        self.assertIn("RestartPreventExitStatus=2", unit)
+        self.assertIn("StartLimitIntervalSec=0", unit)
+        self.assertIn("RestartSteps=", unit)
+        self.assertIn("RestartMaxDelaySec=60s", unit)
+        self.assertIn("RestartPreventExitStatus=2", unit)  # Only a platform without recovery exits 2.
         self.assertRegex(unit, r"RestartSec=[1-9][0-9]*s")
         for stop in (False, True):
             with self.subTest(stop=stop):
