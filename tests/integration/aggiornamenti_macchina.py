@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -266,6 +267,29 @@ def release(cfg, module, interrupt=None, *, before_pointer=False, predecessor=No
     return target
 
 
+def shape(policy, module):
+    """One digest for each part of the signed immutable frame. Names only ever leave the guest."""
+    from module_release import operation
+    frame = operation.reviewed.frame
+    p = policy["modules"][module]
+    doc = operation.Docker(p).inspect(p["container"])
+    parts = dict(Id=doc["Id"], Name=doc["Name"], Image=doc["Image"], Path=doc["Path"], Args=doc["Args"],
+                 Mounts=frame.frame_mounts(doc), Running=doc["State"]["Running"])
+    parts.update(("Config"+k, v) for k, v in frame.configuration(doc).items())
+    parts.update(("Host"+k, v) for k, v in doc["HostConfig"].items())
+    for ep in doc["NetworkSettings"]["Networks"].values():
+        for key, value in (("NetId", ep["NetworkID"]), ("NetAddress", ep["IPAddress"]),
+                           ("NetAliases", frame.aliases(ep, doc["Id"]))):
+            parts.setdefault(key, []).append(value)
+    return {k: sha(encode(sorted(v) if k.startswith("Net") else v)) for k, v in parts.items()}
+
+
+def changed(before, after):
+    """The bench prints the position with the exception type, so the type carries the names."""
+    names = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    return type(("Cambiato"+"".join(re.sub("[^A-Za-z]", "", n) for n in names))[:40], (ValueError,), {})
+
+
 def update(root, code, nonce, cut):
     sys.path.insert(0, str(A2/"lib"))
     first, second = TARGETS
@@ -282,7 +306,8 @@ def update(root, code, nonce, cut):
             identity.verify_signature(cfg["moduleReleases"][module]["receiptSigning"], tx/"receipt.json", False, {})
             require(receipt == identity.read(STATE/record["run"]/"migrate.result") and receipt["status"] == "READY")
             witness[module] = dict(tip=record, cid=receipt["successorCid"],
-                                   image=cfg["moduleReleases"][module]["ci"]["imageId"])
+                                   image=cfg["moduleReleases"][module]["ci"]["imageId"],
+                                   shape=shape(cfg, module))
         save(WITNESS, dict(nonce=nonce, targets=witness))
         cut()
 
@@ -393,7 +418,13 @@ def next_release(root, code, nonce, cut):
         save(WITNESS, record)
         cut()
 
-    release(policy, module, publication, predecessor=old["image"])
+    import mandate
+    try:
+        release(policy, module, publication, predecessor=old["image"])
+    except mandate.Held as exc:
+        if str(exc).partition(" ")[0] != "PREDECESSOR_CHANGED":
+            raise
+        raise changed(old["shape"], shape(policy, module))("PREDECESSOR_CHANGED") from None
     raise ValueError("Risposta non interrotta")
 
 

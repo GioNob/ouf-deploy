@@ -1077,7 +1077,8 @@ def check(root, site, label, ca):
                     print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
             missing.append(exc)
     print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
-    if any(isinstance(exc,ValueError) for exc in missing):
+    # A Stop is final unless it also declares a wait. Retrying it would only consume the time limit.
+    if any(isinstance(exc,(ValueError,machine.Stop)) and not isinstance(exc,TimeoutError) for exc in missing):
         raise ValueError("Verifiche discordanti")
     if missing:
         raise TimeoutError

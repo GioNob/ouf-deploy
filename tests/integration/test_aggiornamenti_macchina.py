@@ -405,6 +405,13 @@ class Release(Installed):
         self.assertEqual(store.read(source.parent/"approvals"), ["apply","migrate"])
         self.assertEqual(self.rt.events.count("signal:2"), 1)
 
+    def test_changed_part_has_a_printable_name(self):
+        before = dict(HostMemory="a", NetAddress="b", Id="c")
+        kind = lab.changed(before, dict(before, HostMemory="z", NetAddress="y"))
+        self.assertEqual(kind.__name__, "CambiatoHostMemoryNetAddress")
+        self.assertEqual(lab.changed(before, before).__name__, "Cambiato")
+        self.assertLessEqual(len(lab.changed({}, {"Host"+"x"*60:1}).__name__), 40)
+
     def test_signed_predecessor_after_copy(self):
         self.private_csv_frame("AWS_SHARED_CREDENTIALS_FILE")
         tip = lab.release(self.cfg, "udp")
