@@ -44,6 +44,7 @@ PLAN = dict(fields={KEY:dict(target=dict(node="record", role="LOCAL_KEY", direct
             reason="Codice locale assegnato dalla fonte. Le collisioni devono restare fuori.")
 SAME_KEY = "Solo se la persona conferma, presenta di nuovo la stessa proposta."
 SAME_KEY_MANUAL = "Solo se la persona conferma, aggiungi il csvPlan precedente invariato."
+CONFIRM_KEY = "Solo se la persona conferma la chiave proposta, aggiungi il csvPlan precedente invariato."
 LIMIT = 1800
 REFERENCE_LIMIT = 20
 SEPARATOR = "|"
@@ -510,7 +511,12 @@ def choose(step, previous, *, replace=False, identity=None):
         change = one([c for c in o["arguments"]["decisions"] if c["ordinal"] == 0])
         return dict(o,arguments=dict(o["arguments"],decisions=[dict(change,intent="indirizzo completo")]))
     if plans:
-        if identity:
+        confirm = [o for o in plans if o.get("userMessage") == CONFIRM_KEY]
+        if confirm:
+            # MCP asks which column is the source's code: this one, another one, or numbered rows.
+            require(reason == "CSV_PLAN_REQUIRED" and "csvPlan" not in confirm[0]["arguments"], "Conferma della chiave inattesa")
+            o = one(confirm)
+        elif identity:
             o = one([o for o in plans if o["arguments"]["rowAction"] in ("PROPOSE","CONTINUE_REVIEW")])
         else:
             # Keep the source key, including when a row lacks it.

@@ -580,6 +580,12 @@ class ReferenceInstallation(unittest.TestCase):
                 self.assertEqual(calls[-1]["arguments"],dict(manual["arguments"],csvPlan=plan))
                 with self.assertRaises(ValueError):
                     csv.choose(manual,None,identity=identity)
+                question = dict(reasonCode="CSV_PLAN_REQUIRED",alternatives=[
+                    dict(tool=csv.DECIDE,userMessage=text,arguments=dict(base,rowAction="PROPOSE",commandKey=str(csv.uuid4())))
+                    for text in (csv.CONFIRM_KEY,"Se la persona sceglie «data_inizio», aggiungi il csvPlan precedente con questa sola colonna come chiave.",
+                                 "Se la persona dice che nessuna colonna è un codice della fonte, aggiungi il csvPlan precedente con rowNumbers true al posto di key, anche nei gruppi.")])
+                calls.append(csv.choose(question,plan,identity=identity))
+                self.assertEqual(calls[-1]["arguments"],dict(question["alternatives"][0]["arguments"],csvPlan=plan))
                 ref = dict(grain="Piano conservato. Invia questo riferimento senza modificarlo.",
                            key=["csvPlan"],reason="Riprendi la proposta con le colonne aggiornate.")
                 for offered in (plan,ref,dict(ref,reason="sha256:"+"b"*64)):
