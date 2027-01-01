@@ -214,6 +214,28 @@ class ExternalDiscovery(unittest.TestCase):
         self.assertEqual(cat.intent_words('CONTAINS(?searchLabel,"Indirizzo") CONTAINS(?normalizedText, "address")'),
                          {"indirizzo"})
 
+    def test_external_search_keeps_the_chat_asking(self):
+        import prova_catalogo as cat
+        pilot, page, target = Mock(), Mock(), Mock()
+        pilot.keep_chat.side_effect = [0,12]
+        target.is_visible.side_effect = [False,False,True]
+        detail = Mock(return_value="consegne QUEUED=1")
+        cat.shown(pilot,page,target,3,detail)
+        self.assertEqual(pilot.keep_chat.call_count,2)
+        self.assertEqual([c.args[0] for c in page.wait_for_timeout.call_args_list],[5000,12000])
+        detail.assert_not_called()
+        target.is_visible.side_effect = None
+        target.is_visible.return_value = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(TimeoutError):
+            cat.shown(pilot,page,target,3,detail,seconds=0)
+        self.assertEqual(out.getvalue().strip(),"Motivo Ricerca esterna ferma, colonna 3 consegne QUEUED=1")
+        lab = Mock()
+        lab.lab_query.side_effect = ["QUEUED=1","STATUS stato RETRY_WAIT"]
+        self.assertEqual(cat.progress_of("root",lab,"ref","a"*64,3),"consegne QUEUED=1 ricerca STATUS stato RETRY_WAIT")
+        with self.assertRaises(ValueError):
+            cat.progress_of("root",lab,"ref","a'",3)
+
     def test_exclusion_advances_only_on_the_matching_saved_card(self):
         import prova_catalogo as cat
         from uuid import uuid4

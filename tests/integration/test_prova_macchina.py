@@ -327,11 +327,11 @@ class Probes(unittest.TestCase):
     def test_guest_requires_exact_committed_row(self):
         with patch.object(guest, "inventory", return_value="a"*64), patch.object(guest, "web"):
             for value in ("", "1", "0\n1", "0\n2"):
-                with patch.object(guest, "run", side_effect=["running", "", value]):
+                with patch.object(guest, "run", side_effect=["running", "active", "", value]):
                     self.assertEqual(guest.check(True, True, None, "a"*32), 23)
 
     def test_order_and_failed_units(self):
-        with patch.object(guest, "run", side_effect=["running", "failed.service"]):
+        with patch.object(guest, "run", side_effect=["running", "active", "failed.service"]):
             self.assertEqual(guest.check(True, True, None, "-"), 20)
         states = ["active", "enabled", "success", "123", "aa true no 2026-01-02", "bb true no 2026-01-01"]
         with patch.object(guest, "run", side_effect=states), self.assertRaises(ValueError):

@@ -538,7 +538,10 @@ def release_code(root):
 def check(small, restart, root, nonce, updating=False):
     # Codici chiusi per la diagnosi. Non esportare stdout dei servizi.
     try:
-        require(run("systemctl", "is-system-running") == "running")
+        # systemd leaves "starting" only in an instant with no job at all. Ten token renewals
+        # every five seconds can postpone it for long on a slow machine, with the boot complete.
+        require(run("systemctl", "show", "--property=SystemState", "--value") in ("running", "starting")
+                and run("systemctl", "is-active", "multi-user.target") == "active")
         require(not run("systemctl", "--failed", "--no-legend", "--plain", "--no-pager"))
     except Exception:
         return 20

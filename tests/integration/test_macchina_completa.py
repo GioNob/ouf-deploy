@@ -50,10 +50,19 @@ class Lab(unittest.TestCase):
         self.assertNotIn("private", json.dumps(shown))
 
     def test_failed_service_still_fails_systemd_check(self):
-        with patch.object(guest, "run", side_effect=["running", "ouf-platform-start.service failed"]), \
+        with patch.object(guest, "run", side_effect=["running", "active", "ouf-platform-start.service failed"]), \
                 patch.object(guest, "inventory") as inventory:
             self.assertEqual(guest.check(False, True, self.work, "-"), 20)
             inventory.assert_not_called()
+
+    def test_recurring_jobs_do_not_hide_a_complete_boot(self):
+        for state, target, done in (("starting","active",True), ("running","active",True),
+                                    ("starting","inactive",False), ("degraded","active",False)):
+            with self.subTest(state=state, target=target), \
+                    patch.object(guest, "run", side_effect=[state, target, ""]), \
+                    patch.object(guest, "inventory", side_effect=ValueError):
+                # 21 is the next check: the boot itself has been accepted.
+                self.assertEqual(guest.check(False, True, self.work, "-"), 21 if done else 20)
 
     def test_failed_boot_closed_diagnosis_both_sides(self):
         draft = self.work/"servizi/draft"
@@ -626,7 +635,7 @@ class Lab(unittest.TestCase):
                 guest.policy_status(self.work)
 
     def test_probe_failure_survives_without_private_details(self):
-        with patch.object(guest,"inventory",return_value=PIN), patch.object(guest,"run",side_effect=["running",""]), \
+        with patch.object(guest,"inventory",return_value=PIN), patch.object(guest,"run",side_effect=["running","active",""]), \
              patch.object(guest,"site_checks",side_effect=guest.ProbeFailure(35)):
             self.assertEqual(guest.check(False,True,self.work,"-"),35)
             self.assertIn("ouf-rilasci",bench.ERRORS[35])

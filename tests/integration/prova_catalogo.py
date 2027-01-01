@@ -283,6 +283,8 @@ class Search:
         for col in view["columns"]:
             ordinal, state = col["ordinal"], col["state"]
             previous = self.states.get(ordinal,"START")
+            if state != self.columns.get(ordinal,{}).get("state"):
+                print("Motivo Ricerca esterna, colonna", ordinal, state, flush=True)
             require(state in self.transitions[previous], "Transizione discovery inattesa")
             if state in self.before:
                 stage = "WAIT" if previous=="WAIT" else "WORKING"
@@ -498,6 +500,35 @@ def search_proof(second):
     return proof
 
 
+def progress_of(root, lab, challenge, analysis, ordinal):
+    """States and counters of the two owners. No word, address, identifier or value."""
+    offer = f"""
+        SELECT coalesce(string_agg(state||'='||n,','),'nessuna') FROM (
+         SELECT state,count(*) n FROM ouf_onboarding.csv_discovery_offer
+          WHERE challenge_id='{challenge}' AND ordinal={int(ordinal)} GROUP BY state ORDER BY state) s
+    """
+    require(re.fullmatch("[a-f0-9]{64}",analysis),"Analisi non valida")
+    live = f"""
+        SELECT concat_ws(' ',live->>'Stage','stato',live#>>'{{V2,State}}','chiamate',live->>'Attempts',
+                         'attese',live->>'Failures','motivo',live->>'localOnlyReason')
+          FROM (SELECT row_class#>'{{pipeline,Columns,{int(ordinal)},Live}}' live
+                  FROM ouf_mcp.analysis_table_draft WHERE analysis_id='{analysis}') s
+    """
+    return "consegne "+lab.lab_query(root,"onboarding",offer)+" ricerca "+lab.lab_query(root,"mcp",live)
+
+
+def shown(pilot, page, target, ordinal, detail, seconds=600):
+    """The search acts for the person only while the chat asks. The page alone never moves it."""
+    end = time.monotonic()+seconds
+    while not target.is_visible():
+        if time.monotonic() >= end:
+            print("Motivo Ricerca esterna ferma, colonna", ordinal, detail(ordinal), flush=True)
+            raise TimeoutError("La ricerca esterna non avanza")
+        delay = pilot.keep_chat()
+        pilot.pause(0)
+        page.wait_for_timeout(1000*max(5,delay))  # Unlike sleep, it serves the routes of the page.
+
+
 def review(pilot, ref, card, scenarios, lab, since):
     """Drive the installed page. Every resource goes through the same verified Lab session."""
     # The rehearsal runs Python isolated: PYTHONPATH is ignored, so name the folder here.
@@ -527,6 +558,9 @@ def review(pilot, ref, card, scenarios, lab, since):
 
     def query(sql):
         return lab.lab_query(root,"onboarding",sql)
+
+    def detail(ordinal):
+        return progress_of(root,lab,challenge,pilot.analysis,ordinal)
 
     if card is not None:
         resume_card(pilot,card,query)
@@ -633,7 +667,8 @@ def review(pilot, ref, card, scenarios, lab, since):
                 records.append(dict(word=word,term="p"+str(ordinal),confirmed=item["confirmed"],
                                     label=word.capitalize()+" lunare",definition="Misura sintetica "+str(ordinal)))
                 if "operation" not in item:
-                    box.get_by_text(re.compile("temporaneamente indisponibile|Attendo gli altri cataloghi")).wait_for()
+                    shown(pilot,page,box.get_by_text(re.compile("temporaneamente indisponibile|Attendo gli altri cataloghi")),
+                          ordinal,detail)
                     require(page.locator("#exclude-"+str(ordinal)).is_enabled(), "Pagina bloccata dal catalogo")
                 operation = query(f"""
                     SELECT DISTINCT operation_id FROM ouf_onboarding.csv_discovery_offer
@@ -653,7 +688,7 @@ def review(pilot, ref, card, scenarios, lab, since):
                 restore(root,records)
                 request = box.get_by_role("button",name="Chiedi questa proposta",exact=True)
                 dismiss = box.get_by_role("button",name="Ignora",exact=True)
-                request.wait_for()
+                shown(pilot,page,request,ordinal,detail)
                 request.scroll_into_view_if_needed()
                 require(box.locator("h5").is_visible() and box.locator("p").nth(0).is_visible()
                         and box.locator("p").nth(1).is_visible() and request.is_visible() and dismiss.is_visible()

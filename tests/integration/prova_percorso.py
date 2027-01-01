@@ -285,8 +285,14 @@ def proposals(sample, col):
 def term_action(plan, decided):
     """The page advances the journal. Once MCP owns the refresh, only observe."""
     state = plan["state"]
-    require(plan["contract"] == TERM_PLAN and not any(plan.get(k) for k in
-            ("correction","detached","targetStop","reconfirm","pendingDuplicate","publishedDuplicates"))
+    marks = [k for k in ("correction","detached","targetStop","reconfirm","pendingDuplicate","publishedDuplicates")
+             if plan.get(k)]
+    if marks or plan.get("reason") not in (None,"WAITING"):
+        # Codes only: the journal also holds labels and definitions.
+        codes = [plan.get("reason"), plan.get("correction")]
+        print("Motivo Piano significati", state, *(c for c in codes if re.fullmatch("[A-Z][A-Z0-9_]{1,79}",str(c or ""))),
+              *marks, flush=True)
+    require(plan["contract"] == TERM_PLAN and not marks
             and plan.get("reason") in (None,"WAITING") and plan["itemCount"] == len(NEW)+1+len(ENTRIES),
             "Piano dei significati non utilizzabile")
     require(state in (("PUBLISHING","REFRESHING","DONE") if decided else ("EDITING","PREPARING","READY")),
