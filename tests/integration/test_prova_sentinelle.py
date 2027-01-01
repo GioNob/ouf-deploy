@@ -6,6 +6,7 @@ import hashlib
 import io
 from pathlib import Path
 import json
+import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -317,7 +318,9 @@ class IntegrationTests(unittest.TestCase):
                                        headers={"Cache-Control":"no-store", "Access-Control-Allow-Origin":"*",
                                                 "X-Content-Type-Options":"nosniff"})
             events.append("check")
-            return SimpleNamespace(status_code=expected[0], content=b"catalog", text="catalog")
+            # Still listed, declared as withdrawn, without files.
+            text = p.sample.name+" Non più pubblica dal 2027-01-01 dataset-status/WITHDRAWN"
+            return SimpleNamespace(status_code=expected[0], content=b"catalog", text=text)
         p.anonymous.send.side_effect = resume
         def post(route, view, body):
             events.append(route)
@@ -359,6 +362,13 @@ class IntegrationTests(unittest.TestCase):
         p.public_check()
         self.assertEqual(p.anonymous.send.call_count, 8)
         self.assertEqual({row[2] for row in p.audit.issues if row[-1]=="INATTESO"}, {"http","mcp"})
+        listed = p.sample.name+" Non più pubblica dal 2027-01-01 dataset-status/WITHDRAWN"
+        for text, expected in ((listed,[]),(listed+" "+p.sample.name+"/dati.csv",["http"]),(p.sample.name,["http"])):
+            p.audit.issues = set()
+            p.anonymous.send = Mock(side_effect=lambda url, expected=(200,), **_: SimpleNamespace(
+                status_code=expected[0], text=text, content=b"catalog"))
+            p.public_check()
+            self.assertEqual(sorted({row[2] for row in p.audit.issues}), expected)
 
     def test_no_early_stop_on_unavailable_surfaces(self):
         p = self.pilot()
@@ -406,7 +416,11 @@ class IntegrationTests(unittest.TestCase):
         import prova_generale as lab
         from tools.module_release.contract import digest
         p = self.pilot()
-        p.root = Path("unused")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        p.root = Path(folder.name)
+        (p.root/"new/servizi").mkdir(parents=True)
+        (p.root/"new/servizi/prova.json").touch()
         p.chat = SimpleNamespace(site={})
         p.batch = dict(readers={role:dict(args=[role]) for role in lab.READERS})
         receipts = {role:dict(cid=role) for role in lab.READERS}

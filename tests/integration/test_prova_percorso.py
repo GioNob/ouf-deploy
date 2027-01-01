@@ -363,6 +363,8 @@ class PathTest(unittest.TestCase):
             pilot.term_action(plan,True)
         self.assertEqual(pilot.term_action(dict(plan,state="PUBLISHING"),True),("/advance",{}))
         self.assertEqual(pilot.term_action(dict(plan,state="REFRESHING",awaitingCsv=True),True),("get",{}))
+        busy = lambda instant: pilot.term_action(dict(plan,state="PUBLISHING",busyUntil=instant),True)[0]
+        self.assertEqual([busy("2999-01-01T00:00:00Z"),busy("2020-01-01T00:00:00.123456789Z")],["get","/advance"])
 
     def test_proposal_uses_complete_values_in_source_order(self):
         sample = pilot.Sample(terms=True)
@@ -394,11 +396,13 @@ class PathTest(unittest.TestCase):
         done = dict(refresh,version=13,state="DONE",replacementChallengeId=new)
         del done["columns"]
         p.get = Mock(side_effect=[empty,dict(columns=[values]),publishing,done,empty])
-        p.post = Mock(side_effect=[dict(empty,results=[]),dict(empty,results=[]),dict(empty,results=[]),saved,
+        none = dict(items=[],mayBeIncomplete=False)
+        p.post = Mock(side_effect=[dict(empty,results=none),dict(empty,results=none),dict(empty,results=none),saved,
                       dict(saved,state="PREPARING",version=2),ready,publishing,refresh,
                       dict(refresh,version=12,awaitingCsv=True)])
         p.pause, p.mark = Mock(),Mock()
-        p.card = Mock(side_effect=["fresh","replacement"])
+        p.form_token = Mock(return_value="fresh")
+        p.card = Mock(return_value="replacement")
         p.interrupt = Mock()
         original = dict(card=dict(meaningReview=dict(columns=[
             dict(title=f,options=[] if f in pilot.NEW else [dict(label=f)]) for f in p.sample.header])))
@@ -413,6 +417,19 @@ class PathTest(unittest.TestCase):
         p.post.reset_mock()
         self.assertEqual(p.terms(new,"second"),(new,"second"))
         p.post.assert_not_called()
+
+    def test_closed_card_still_gives_the_form_token(self):
+        p = self.pilot()
+        p.login, p.pause, p.ths = Mock(), Mock(), Mock()
+        token = dict(csrfHeader="X-CSRF",csrfToken="new")
+        busy = dict(token,code="THS_REVIEW_STALE_CARD",state="VERIFYING")
+        for status, body in ((200,token),(412,busy)):
+            p.ths.send.return_value = Mock(status_code=status,json=Mock(return_value=body))
+            self.assertEqual(p.form_token("ref")["csrfToken"],"new")
+        for status, body in ((412,dict(busy,state="STALE")),(412,dict(busy,closed=True)),(200,{})):
+            p.ths.send.return_value = Mock(status_code=status,json=Mock(return_value=body))
+            with self.assertRaises(ValueError):
+                p.form_token("ref")
 
     def restart_fixture(self):
         import json
@@ -810,7 +827,8 @@ class PathTest(unittest.TestCase):
     def test_rdf_units_and_numbers_are_bound_to_the_record(self):
         p = self.pilot()
         p.sample = pilot.Sample(terms=True)
-        p.published_terms = {k:dict(iri="urn:"+k) for k in pilot.NEW}
+        p.published_terms = {k:dict(iri="urn:"+k,term=dict(unit=dict(label=v))) for k,v in pilot.UNITS.items()}
+        p.published_terms[pilot.ENUM] = dict(iri="urn:"+pilot.ENUM,term={})
         p.concepts = {k:"urn:"+k for k in pilot.ENTRIES}
         graph = [{"@id":"urn:"+k,pilot.COMMENT:[{"@value":"Unità di misura in "+v}]} for k,v in pilot.UNITS.items()]
         for r in p.sample.accepted:
@@ -820,6 +838,16 @@ class PathTest(unittest.TestCase):
                              for k in pilot.UNITS}})
         p.rdf(graph)
         graph[0][pilot.COMMENT],graph[1][pilot.COMMENT] = graph[1][pilot.COMMENT],graph[0][pilot.COMMENT]
+        with self.assertRaises(ValueError):
+            p.rdf(graph)
+        # A unit already in the catalog is named by its own address.
+        for node, (field, unit) in zip(graph, pilot.UNITS.items()):
+            p.published_terms[field]["term"]["unit"]["iri"] = "urn:unit:"+unit
+            del node[pilot.COMMENT]
+            node[pilot.MEASURE] = [{"@id":"urn:unit:"+unit}]
+            graph.append({"@id":"urn:unit:"+unit,pilot.RDFS_LABEL:[{"@value":unit}]})
+        p.rdf(graph)
+        graph[0][pilot.MEASURE],graph[1][pilot.MEASURE] = graph[1][pilot.MEASURE],graph[0][pilot.MEASURE]
         with self.assertRaises(ValueError):
             p.rdf(graph)
 
@@ -839,6 +867,12 @@ class PathTest(unittest.TestCase):
     def test_chat_numbers_must_match_the_public_file(self):
         p = self.pilot()
         p.sample = pilot.Sample(terms=True,faults=True)
+        text = "Con le tue autorizzazioni puoi leggere 24 oggetti; 2 righe sono in attesa di correzione."
+        p.chat_counts(text)
+        self.assertTrue(p.told_rows)
+        for before,after in (("24","25"),("2 righe","3 righe")):
+            with self.assertRaises(ValueError):
+                p.chat_counts(text.replace(before,after))
         for text in ("Righe del file: 24 caricate, 2 ferme. Valori dubbi al caricamento: 1.",
                      "Righe: 24 caricate, 2 ferme. 1 valore dubbio."):
             p.chat_counts(text)

@@ -62,6 +62,7 @@ def version_logs(lab, pilot, private, since):
 # Column names are part of the schema, so the owner and the chatbot agent keep them.
 # Values live only in the columns below. Each one names the kinds it may hold, and
 # everything else in the same table is still searched as usual.
+WITHDRAWN = "dataset-status/WITHDRAWN"
 NAMED = {"onboarding": NAMES, "mcp": {"intestazione"}}
 PRIVATE = {
     "onboarding": {
@@ -281,9 +282,13 @@ class Pilot(path.Pilot):
             require(len(self.distributions) == 3, "Distribuzioni assenti")
             return
         active = stage == "lettori" and not self.sample.restricted
+        # A set withdrawn after its publication stays listed, declared as withdrawn and without files.
+        ended = stage == "ritiro" and not self.sample.restricted
         for suffix in ("", "catalogo.rdf", "catalogo.jsonld", "catalogo.ttl"):
             r = self.anonymous_read(suffix, (200,))
-            if r is not None and (not r.content or (name in r.text) != active):
+            if r is not None and (not r.content or (name in r.text) != (active or ended)
+                                  or ended and ((WITHDRAWN if suffix else "Non più pubblica dal") not in r.text
+                                                or name+"/dati." in r.text)):
                 self.audit.issue("http", "stato", "INATTESO")
         for suffix in ("", "/dati.csv", "/dati.jsonld", "/dati.ttl"):
             self.anonymous_read(name+suffix, (200,) if active else (404,410))
@@ -338,7 +343,10 @@ class Pilot(path.Pilot):
         from tools.site_profile.evidence import PROFILES
         receipts = load(self.root/"lettori.json")
         require(receipts.keys() == self.batch["readers"].keys() == PROFILES.keys(), "Inventario lettori")
-        plan = load(self.root/"new/journal/servizi.json")["plan"]
+        # The laboratory keeps its plan in its own folder, an installed site in the journal.
+        plans = [p for p in (self.root/"new/servizi/prova.json", self.root/"new/journal/servizi.json") if p.exists()]
+        require(len(plans) == 1, "Piano dei servizi")
+        plan = load(plans[0])["plan"]
         for role, row in self.batch["readers"].items():
             actual = labels[receipts[role]["cid"]]
             require(actual["ouf.a5.services"] == service_label(plan, role, row["args"]),
@@ -375,9 +383,9 @@ class Pilot(path.Pilot):
             try:
                 plan = load(self.root/"live"/(name+".json"))
                 rt = self.lab.instance.Docker(plan)
-                path = "/metrics" if name == "mcp" else "/actuator/prometheus"
+                path = {"mcp":"/metrics","udp":"/actuator/metrics"}.get(name,"/actuator/prometheus")
                 status, body = rt.probe(rt.inspect(plan["container"]), path)
-                if status != 200 or not body or b"\n" not in body:
+                if status != 200 or not body or (b"\n" not in body and name != "udp"):
                     self.audit.issue("metriche")
                 if body:
                     self.audit.inspect("metriche", body)
@@ -501,14 +509,16 @@ class Pilot(path.Pilot):
     def after_withdrawal(self):
         for tool, args in ((path.SEARCH, self.selector), (path.READ, dict(analysisId=self.analysis, view="ROW_MODEL"))):
             try:
-                for turn in range(24):
+                # Every module must deliver the withdrawal before the practice declares it: the same term as the owner.
+                limit = time.monotonic()+15*60
+                while True:
                     result = self.rpc("tools/call", name=tool, arguments=args)
                     body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
                     step = body.get("next") or {}
                     # The withdrawal is delivered to every module before the practice declares it.
-                    if body.get("count") or step.get("reasonCode") == "CSV_WITHDRAWN":
+                    if body.get("count") or step.get("reasonCode") == "CSV_WITHDRAWN" or time.monotonic() > limit:
                         break
-                    self.pause(5)
+                    self.pause(max(5, min(60, int(step.get("pollAfterSeconds") or 5))))
                 # From the search and from the practice alike: withdrawn, in plain words and without a count.
                 if (step.get("action") != "BLOCKED" or step.get("reasonCode") != "CSV_WITHDRAWN" or body.get("count")
                         or "ritirata" not in (step.get("userMessage") or "")):

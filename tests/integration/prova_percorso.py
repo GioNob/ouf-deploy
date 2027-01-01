@@ -50,11 +50,13 @@ TERM_PLAN = "ouf.csv.term-plan.v1"
 INTEGER = "http://www.w3.org/2001/XMLSchema#integer"
 QUANTITY, DURATION, ENUM = NEW = ("ampiezza_lunaria", "durata_lunaria", "fascia_lunaria")
 LABELS = {field:field.replace("_"," ") for field in NEW}
-CONCEPT = "http://www.w3.org/2001/XMLSchema#anyURI"
 ENTRIES = ("Alba", "Vespro")
 UNITS = {QUANTITY:"metri", DURATION:"ore"}
-UNKNOWN = "FasciaIgnota"
+# One letter away from an entry: a person must decide. A word unlike any entry is refused without a question.
+UNKNOWN = "Vespra"
 COMMENT = "http://www.w3.org/2000/01/rdf-schema#comment"
+RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label"
+MEASURE = ontopia.ONTO+"MU/hasMeasurementUnit"
 CELL_LIMIT = 1_000_000
 FORMATS = ("000000", "dd/mm/yyyy", '"€"0.00', "0.00%")
 
@@ -282,7 +284,8 @@ def term_action(plan, decided):
         require(plan.get("published") and plan.get("choice") == "APPROVED" and not plan.get("reason")
                 and plan["replacementChallengeId"] != plan["originalChallenge"], "Gruppo non pubblicato")
         return "done", {}
-    if plan.get("busyUntil"):
+    # A worker that stopped leaves its deadline behind. After it, the page may advance again.
+    if plan.get("busyUntil") and datetime.fromisoformat(plan["busyUntil"]).timestamp() > time.time():
         return "get", {}
     if plan.get("awaitingCsv"):
         require(state == "REFRESHING", "Attesa motore inattesa")
@@ -322,7 +325,7 @@ def verified_terms(card, leaves):
         else:
             require(term["vocabularyRef"] and term["vocabularyRef"] == leaf["codelist"]["rule"]["target"]["schemeIri"],
                     "Vocabolario diverso")
-            metadata.update(datatype=CONCEPT,vocabularyRef=term["vocabularyRef"])
+            metadata.update(vocabularyRef=term["vocabularyRef"])
         result[field] = dict(iri=iri,node="record",header=field,term=metadata)
     require(len({t["iri"] for t in result.values()}) == len({t["term"]["revisionId"] for t in result.values()}) == len(NEW),
             "Proprieta non distinte")
@@ -1074,6 +1077,18 @@ class Pilot:
             require(model["catalog"]["publicationSetId"] == self.catalog["publicationSetId"], "Pubblicazione catalogo")
         return view
 
+    def form_token(self, ref):
+        """While a group is published the card is closed, but the answer renews the token of the page."""
+        def read():
+            self.login()
+            r = self.ths.send(self.base+REVIEW+"api/"+ref, headers={"Accept":"application/json"}, expected=(200,412))
+            body = r.json()
+            require(r.status_code == 200 or (body.get("code") or body.get("detail")) == "THS_REVIEW_STALE_CARD"
+                    and body.get("state") == "VERIFYING" and not body.get("closed"), "Scheda chiusa durante la pubblicazione")
+            require(body.get("csrfHeader") and body.get("csrfToken"), "Pagina senza chiave di invio")
+            return body
+        return self.retry(read)
+
     def reopen(self, ref):
         """The card while its choices are verified: still open, being checked, or replaced."""
         def read():
@@ -1276,6 +1291,10 @@ class Pilot:
             require((int(entered),int(held)) == (len(self.sample.accepted),self.sample.held),
                     "Conteggio delle righe in chat diverso dal campione")
             self.told_rows = True
+        for entered,held in re.findall(r"puoi leggere (\d+) oggett[oi]; (\d+) rig(?:a è|he sono) in attesa di correzione\.",message):
+            require((int(entered),int(held)) == (len(self.sample.accepted),self.sample.held),
+                    "Conteggio delle righe in chat diverso dal campione")
+            self.told_rows = True
         for long,short in re.findall(r"Valori dubbi al caricamento: (\d+)\.|\b(\d+) valor[ei] dubb(?:io|i)\.",message):
             require(int(long or short) == int(self.sample.faults), "Conteggio dei valori dubbi in chat")
             self.told_pending = True
@@ -1346,6 +1365,10 @@ class Pilot:
             for part in (obs,data):
                 if "rowOutcome" in part:
                     self.chat_rows = part["rowOutcome"]
+                if self.sample.faults and (part.get("loadOutcome") or {}).get("hasPending"):
+                    # The chat knows the column that waits for a person, never the value or how many.
+                    require(self.sample.header.index(ENUM) in part["loadOutcome"]["pendingOrdinals"], "Colonna dubbia in chat")
+                    self.told_pending = True
             if data.get("practiceRef") and data.get("sourceId"):
                 pair = data["sourceId"], data["practiceRef"]
                 require(self.practice in (None,pair) and self.analysis in (None,obs["analysisId"]),
@@ -1397,9 +1420,9 @@ class Pilot:
                            obs["sequenceNo"], obs["visibleHash"], obs["count"])
                 require(self.receipt in (None,receipt), "Lotto cambiato alla riapertura")
                 if self.sample.terms:
+                    require(not self.sample.faults or self.told_pending, "Valori dubbi non detti in chat")
                     check_quarantine(self.sample,self.chat_rows,self.row_sheet,obs)
                     require(not self.sample.held or self.told_rows, "Righe caricate e ferme non dette in chat")
-                    require(not self.sample.faults or self.told_pending, "Valori dubbi non detti in chat")
                 self.receipt = receipt
                 self.next_step = None
                 self.mark("riapertura" if reopen else "visibile")
@@ -1667,9 +1690,14 @@ class Pilot:
         by_id = {node["@id"]:node for node in graph}
         require(len(by_id) == len(graph), "Oggetto RDF duplicato")
         for field,unit in UNITS.items():
-            prop = by_id[self.published_terms[field]["iri"]]
-            require([v["@value"] for v in prop[COMMENT]] == ["Unità di misura in "+unit],
-                    "Unita RDF scambiata")
+            term = self.published_terms[field]
+            prop, published = by_id[term["iri"]], term["term"]["unit"].get("iri")
+            if published:
+                require([v["@id"] for v in prop[MEASURE]] == [published]
+                        and [v["@value"] for v in by_id[published][RDFS_LABEL]] == [unit], "Unita RDF scambiata")
+            else:
+                require([v["@value"] for v in prop[COMMENT]] == ["Unità di misura in "+unit],
+                        "Unita RDF scambiata")
         expected = {r[1]:r for r in self.sample.accepted}
         for node in graph:
             addresses = node.get(ontopia.ONTO+"CLV/fullAddress")
@@ -1814,7 +1842,7 @@ class TermPilot(Pilot):
         if self.term_job:
             require(self.term_job["ref"] == ref, "Sfida dei significati diversa")
             if plan["state"] != "DONE":
-                view = self.card(ref)
+                view = self.form_token(ref)
         else:
             empty_plan(plan)
         if self.reuse:
@@ -1835,7 +1863,7 @@ class TermPilot(Pilot):
             for label in LABELS.values():
                 result = command("",dict(query=label))
                 empty_plan(result)
-                require(not any(item["label"].casefold() == label for item in result["results"]),
+                require(not any(item["label"].casefold() == label for item in result["results"]["items"]),
                         "Significato gia pubblicato")
             values = self.get(REVIEW+"api/"+ref+"/values?from="+str(self.sample.header.index(ENUM)))
             self.term_job = dict(ref=ref,columns=proposals(self.sample,values["columns"][0]))
@@ -1853,7 +1881,7 @@ class TermPilot(Pilot):
                 self.interrupt()
                 self.term_job["restarted"] = True
                 self.remember()
-                view = self.card(ref)
+                view = self.form_token(ref)
                 plan = self.get(url)
         while True:
             require(plan["planId"] == identity and plan["originalChallenge"] == ref
@@ -1886,7 +1914,7 @@ class TermPilot(Pilot):
                 decided = True
                 self.interrupt()
                 # Login and CSRF are fresh. Only the server knows the next operation.
-                view = self.card(ref)
+                view = self.form_token(ref)
                 restored = self.get(url)
                 require(restored["planId"] == identity and restored["hash"] == plan["hash"]
                         and restored["choice"] == "APPROVED" and restored["version"] >= plan["version"],
@@ -1927,7 +1955,9 @@ def check_fields(text,sample,terms):
         counts = re.findall(r"\(([0-9]+) cell[ae] non riconosciut[ae]\)",row)
         require(counts == (["1"] if unread else []), "Conteggio celle non riconosciute")
         if field in UNITS:
-            require(terms[field]["iri"] in row and "<td>"+UNITS[field]+"</td>" in row, "Unita nel catalogo")
+            # A unit already published in the catalog is a link to it.
+            require(terms[field]["iri"] in row and re.search(r"<td>(?:<a [^>]*>)?"+UNITS[field]+r"(?:</a>)?</td>",row),
+                    "Unita nel catalogo")
 
 
 def check_quarantine(sample,summary,rows,receipt,*,udp=0,links=0):
