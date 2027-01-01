@@ -2698,15 +2698,15 @@ with bench.observe(host,"apertura"):
             selected, limits = lab.memory_profile(modules,available-1,live)
             self.assertEqual(selected,modules)
             self.assertEqual(limits["reserveMiB"],minima.BENCH_RESERVE)
-        selected, limits = lab.memory_profile(modules,15000,True)
+        selected, limits = lab.memory_profile(modules,14500,True)
         self.assertEqual(selected["ingestion"]["memoryMiB"],minima.BENCH["ingestion"])
-        self.assertEqual(limits["iam"],minima.BENCH["iam"])
+        self.assertEqual(limits["iam"],recovery.DEFAULTS["iam"])
 
     def test_audit_uses_same_memory_contract_as_generation(self):
         from tools.site_profile import minima
-        size = minima.BENCH["iam"] << 20
-        host = minima.protections.host("iam",size)
-        src = Mock(bench=True,batch=dict(recovery=dict(services=dict(iam=dict(memoryBytes=size))),
+        size = minima.BENCH["semantic"] << 20
+        host = minima.protections.host("semantic",size)
+        src = Mock(bench=True,batch=dict(recovery=dict(services=dict(semantic=dict(memoryBytes=size))),
                                       readers={},modules={},instance={}))
         src.service.return_value = json.dumps([host,"image",[],True])
         with patch.object(minima,"inventory"), patch.object(minima,"applications"):

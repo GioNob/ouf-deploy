@@ -36,9 +36,10 @@ class Catalogs(unittest.TestCase):
             self.assertNotIn(self.entries[0]["baseUrl"].encode(), files[key])
 
     def test_capacity(self):
-        for edge, minimum in ((False, 17408), (True, 17600)):
+        for edge, minimum in ((False, 15744), (True, 15936)):
             self.assertEqual(minima.minimum_mib(caddy=edge, live=True), minimum)
-            self.assertEqual(minima.minimum_mib(caddy=edge, live=False), minimum-1664)
+            self.assertLess(minimum, 15996)  # The visible memory of a 16 GiB server.
+            self.assertEqual(minima.minimum_mib(caddy=edge, live=False), minimum-1152)
 
     def test_registered(self):
         receipt = dict(policy="MIRROR_THEN_LIVE", registered=["one"], state="READY")
@@ -147,13 +148,14 @@ class Catalogs(unittest.TestCase):
                 cfg["caddy"] = dict(memoryMiB=sizes["caddy"])
             floor = minima.minimum_mib(caddy=edge, live=True)
             with patch("tools.site_profile.evidence.profiles", return_value=readers), \
-                    patch.object(postgres, "resources", side_effect=[(floor, 4), (floor-1, 4), (16384, 4)]):
+                    patch.object(postgres, "resources", side_effect=[(floor, 4), (floor-1, 4), (floor-minima.SLACK, 4)]):
                 plan = postgres.target(site, {})
                 self.assertEqual(plan["values"]["memoryMiB"], 1024)
                 self.assertEqual(plan["reservedMiB"], floor-1024)
-                for _ in range(2):
-                    with self.assertRaises(ValueError):
-                        postgres.target(site, {})
+                with self.assertRaises(ValueError):
+                    postgres.target(site, {})
+                # The chosen quota still fits a host that lost some memory to a kernel update.
+                self.assertEqual(postgres.target(site, {"memoryMiB":1024})["values"]["memoryMiB"], 1024)
 
     def test_offline_site_verification_and_local_alert(self):
         from tools.collaudo import checks
@@ -275,7 +277,7 @@ class Catalogs(unittest.TestCase):
 
     def test_engine_identity_and_limits(self):
         g = self.g
-        info = dict(memory=640 << 20, swap=640 << 20, running=True, restart="no", ports={}, privileged=False,
+        info = dict(memory=fence.GATEWAY_MIB << 20, swap=fence.GATEWAY_MIB << 20, running=True, restart="no", ports={}, privileged=False,
                     dns=[fence.resolver(self.config["fence"])], caps=["NET_RAW"], added=None, image=g["image"],
                     mounts=[dict(Type="bind", Source=str(net.QUOTA), Destination="/quota", RW=True)],
                     networks={g["network"]:dict(IPAddress=g["address"], aliases=[g["hostname"]]),

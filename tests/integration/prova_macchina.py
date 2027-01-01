@@ -217,8 +217,7 @@ class Bench:
             require(re.fullmatch("/[A-Za-z0-9_./-]+", root) and ".." not in root.split("/"))
             if self.s["motor"] == "qemu":
                 require(cfg["address"] == "10.0.2.15/24")
-        default_ram = 18432 if self.s.get("catalogs") else 16384
-        args.ram = args.ram or (3072 if args.minima else default_ram)
+        args.ram = args.ram or (3072 if args.minima else 16384)
         require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
         self.save(state="creazione", dns=dns, root=root, port=args.porta, ram=args.ram,
                   mode="minima" if args.minima else "completa")

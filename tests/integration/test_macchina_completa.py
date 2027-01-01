@@ -237,7 +237,7 @@ class Lab(unittest.TestCase):
         (self.work/"macchina.json").write_text(json.dumps(dict(dnsName="host.example.test", address="10.0.2.15/24",
                                                                paths=dict(root="/srv/demo"), meaningVerification=True)))
         banco.create(bench.parser().parse_args(["crea","--consegna",str(self.work)]))
-        self.assertEqual(banco.s["ram"], 18432)
+        self.assertEqual(banco.s["ram"], 16384)
         for event in ("installa", "riavvia", "stacca"):
             banco.save(event=event)
             with patch.object(vm, "ssh", return_value=(0, PIN+" 12.5 attesa")):

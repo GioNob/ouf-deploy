@@ -323,7 +323,7 @@ class Delivery(unittest.TestCase):
                 for name in ("live.json", "live.properties"):
                     self.assertEqual(mounts["/live-catalog/"+name]["sha256"], d213.sha((out/name).read_bytes()))
                 self.assertIn(b"source-policy=MIRROR_THEN_LIVE", (out/"live.properties").read_bytes())
-                self.assertEqual(batch["recovery"]["reserveMiB"], 2048+1664)
+                self.assertEqual(batch["recovery"]["reserveMiB"], 2048+1152)
                 self.assertNotIn("ouf-catalog-gateway", json.dumps(batch["recovery"]["services"]))
             else:
                 self.assertIn("source-policy=MIRROR_ONLY", raw)

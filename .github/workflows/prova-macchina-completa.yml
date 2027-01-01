@@ -47,8 +47,8 @@ jobs:
       PROVA: tests/integration/prova_macchina.py
       KIT: scripts/a5/consegna.py
       PY: /usr/bin/python3
-      # Minimo con porta e senza Caddy 17408 MiB, più margine per il kernel.
-      RAM: 18432
+      # La stessa memoria del server vero, che basta al sito completo.
+      RAM: 16384
       DISCO: 96
       PRONTO: 1200
     steps:

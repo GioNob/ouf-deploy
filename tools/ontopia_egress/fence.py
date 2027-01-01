@@ -27,9 +27,10 @@ spec.loader.exec_module(dns)
 BRIDGE = "br-ouf-cat"
 NETWORK = "ouf-catalog"
 APP = "ouf-ontopia-egress"
-RELAY_MIB = 1024
-# Budget the same ceiling as the site's private APISIX until a load measurement is available.
-GATEWAY_MIB = 640
+# Three concurrent answers of at most 8 MiB for each catalogue, plus their decoding and a 16 MiB cache.
+RELAY_MIB = 768
+# One worker with a single family of routes. It never carries the uploads of the site's private APISIX.
+GATEWAY_MIB = 384
 TABLE = "ouf_catalog"
 OWNER = "ouf.catalog.owner"
 SITE = "/usr/local/sbin/ouf-catalog-control"
@@ -289,7 +290,7 @@ def create_args(config):
     args = ["docker", "create", "--pull=never", "--name", APP, "--label", OWNER + "=" + UNIT,
             "--restart=no", "--network", NETWORK, "--dns", resolver(config), "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
-            "--pids-limit=64", "--memory=1g",
+            "--pids-limit=64", f"--memory={RELAY_MIB}m",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
             "--mount", f"type=bind,src={HOME}/catalogs.json,dst=/config/catalogs.json,readonly",
             "--mount", f"type=bind,src=/etc/{UNIT}/tls,dst=/tls,readonly",

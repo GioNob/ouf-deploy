@@ -171,10 +171,9 @@ def memory_profile(modules, available, live):
     from tools.site_profile import minima
     limits = services.recovery.DEFAULTS.copy()
     required = minima.minimum_mib(caddy=False, live=live)
-    for name, floor in (("reserveMiB",minima.BENCH_RESERVE),("iam",minima.BENCH["iam"])):
-        if available < required:
-            required -= limits[name]-floor
-            limits[name] = floor
+    if available < required:
+        required -= limits["reserveMiB"]-minima.BENCH_RESERVE
+        limits["reserveMiB"] = minima.BENCH_RESERVE
     if live and available < required:
         modules = {name:dict(row,memoryMiB=minima.BENCH.get(name,row["memoryMiB"]))
                    for name,row in modules.items()}

@@ -156,12 +156,12 @@ class Readers(unittest.TestCase):
         from tools.site_profile import postgres
         with patch.object(postgres, "resources", return_value=(16384, 4)):
             plan = postgres.target(self.site, {})
-            self.assertEqual(plan["reservedMiB"], 14720)
-            self.assertEqual(plan["values"]["memoryMiB"], 1664)
+            self.assertEqual(plan["reservedMiB"], 13568)
+            self.assertEqual(plan["values"]["memoryMiB"], 2816)
             self.assertEqual(postgres.target(self.site, {"memoryMiB":1024})["values"]["sharedBuffersMiB"], 256)
         with self.assertRaises(ValueError):
             postgres.preview({"memoryMiB": 512})
-        with patch.object(postgres, "resources", return_value=(15500, 4)), self.assertRaises(ValueError):
+        with patch.object(postgres, "resources", return_value=(14200, 4)), self.assertRaises(ValueError):
             postgres.target(self.site, {})
         with patch.object(postgres, "resources", return_value=(4096, 2)), self.assertRaises(ValueError):
             postgres.target(self.site, {})
@@ -178,7 +178,7 @@ class Readers(unittest.TestCase):
             self.assertEqual(destinazione.postgres_plan(self.site, path, {})["values"], first)
             with self.assertRaises(Stop):
                 destinazione.postgres_plan(self.site, path, {"memoryMiB":1024})
-        with patch.object(destinazione.m, "checked_file"), patch.object(postgres, "resources", return_value=(16000, 4)):
+        with patch.object(destinazione.m, "checked_file"), patch.object(postgres, "resources", return_value=(14464, 4)):
             with self.assertRaises(Stop):
                 destinazione.postgres_plan(self.site, path, {})
 

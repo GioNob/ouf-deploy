@@ -1332,7 +1332,7 @@ group("Ripresa", "riaccensione non confermata",
 
 group("Copie di sicurezza", "profilo privato mancante o cambiato",
       "controllare profilo A5, impronta e permessi",
-      "A5_PROFILE PRIVATE_PROFILE PROFILE_CHANGED")
+      "A5_PROFILE A5_CATALOG_TIMER CATALOG_DRIFT PRIVATE_PROFILE PROFILE_CHANGED")
 group("Copie di sicurezza", "ricevuta diversa dalla copia pubblicata",
       "confrontare riferimenti e impronte del trasferimento",
       "ACK_MISMATCH PUBLICATION_BINDING TRANSFER_MISMATCH")

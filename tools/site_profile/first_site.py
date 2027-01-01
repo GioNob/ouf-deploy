@@ -119,7 +119,7 @@ def storage_profile(base, name, ip, image, jdk, previous, host):
                    caCommonName=name + " CA", leafDays=2, leafThresholdDays=1, caDays=365, caThresholdDays=60)
     return dict(generation=name, root=str(base / name), previous=previous, modules=modules, spaces=spaces, renewSeconds=3600,
                 renewal=renewal, ip=ip, advertiseIp="127.0.0.1", bindIp="127.0.0.1", dataDir="volume",
-                configDir="weed-config", dataTarget="/data", tmpTarget="/tmp", memoryBytes=1 << 30,
+                configDir="weed-config", dataTarget="/data", tmpTarget="/tmp", memoryBytes=768 << 20,
                 tmpBytes=64 << 20, pids=256, cpus=2, timeout=10, volumeMB=32, maxVolumes=128,
                 volume=18082, master=19332, filer=18882, clientDirs={r: r + "-s3" for r in g.ROLES},
                 identities={r: name + "-" + r for r in (*g.ROLES, "bootstrap")},

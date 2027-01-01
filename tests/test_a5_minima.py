@@ -207,13 +207,13 @@ class Composition(TestCase):
         spec = recovery.inventory(site, profiles, d213.load(stage/"tls.json")["inventory"])
         minima.inventory(spec, site=site)
         self.assertEqual(spec["services"], extra["recovery"]["services"])
-        self.assertEqual(spec["reserveMiB"], 2048+1664)
+        self.assertEqual(spec["reserveMiB"], 2048+1152)
         with self.assertRaises(ValueError):
             minima.inventory(extra["recovery"], site=site)
-        for size in (17408, 17407):
+        for size in (15616, 15615):
             with patch.object(os, "sysconf", create=True, side_effect={
                     "SC_PHYS_PAGES":size*256, "SC_PAGE_SIZE":4096}.__getitem__):
-                if size == 17408:
+                if size == 15616:
                     recovery.check_memory(recovery.limits(spec))
                 else:
                     with self.assertRaisesRegex(recovery.profile.Held, "HOST_MEMORY_INSUFFICIENT"):
@@ -224,7 +224,7 @@ class Composition(TestCase):
         spec = extra["recovery"]
         minima.inventory(spec, site=site)
         memory = recovery.limits(spec)
-        self.assertEqual(sum(memory["memoryBytes"].values()) >> 20, 13696)
+        self.assertEqual(sum(memory["memoryBytes"].values()) >> 20, 12416)
         self.assertEqual(memory["reserveMiB"], 2048)
         with patch.object(os, "sysconf", create=True, side_effect={"SC_PHYS_PAGES":15996*256,
                                                                   "SC_PAGE_SIZE":4096}.__getitem__):
@@ -283,16 +283,16 @@ class Composition(TestCase):
         with self.assertRaises(ValueError):
             csv_config.retention(dict(rawRetentionDays=89))
         weakened = copy.deepcopy(spec)
-        weakened["services"]["iam"]["memoryBytes"] = 1536 << 20
+        weakened["services"]["semantic"]["memoryBytes"] = 1536 << 20
         with self.assertRaises(ValueError):
             minima.inventory(weakened, site=site)
         # Lower limits belong to the rehearsal program, whatever the site declares.
-        weakened["services"]["iam"]["memoryBytes"] = 1024 << 20
+        weakened["services"]["semantic"]["memoryBytes"] = 1200 << 20
         weakened["reserveMiB"] = 1024
         with self.assertRaises(ValueError):
             minima.inventory(weakened, site=site)
         minima.inventory(weakened, site=site, bench=True)
-        weakened["services"]["iam"]["memoryBytes"] -= 1 << 20
+        weakened["services"]["semantic"]["memoryBytes"] -= 1 << 20
         with self.assertRaises(ValueError):
             minima.inventory(weakened, site=site, bench=True)
         spec["services"]["extra"] = {}

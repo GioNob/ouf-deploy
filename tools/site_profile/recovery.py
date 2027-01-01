@@ -18,7 +18,7 @@ DEST = Path("/opt/ouf-platform")
 STATE = Path("/var/lib/ouf-platform")
 UNITS = Path("/etc/systemd/system")
 COMMANDS = Path("/usr/local/sbin")
-DEFAULTS = dict(reserveMiB=2048, iam=2048, gateway=640, public=384, m8=256, control=512)
+DEFAULTS = dict(reserveMiB=2048, iam=1024, gateway=640, public=384, m8=256, control=512)
 
 
 def a5_keys(cfg):

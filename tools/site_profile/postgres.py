@@ -39,6 +39,8 @@ def target(site, pins):
     used += sum(row["memoryMiB"] for row in site["modules"].values())
     used += sum(row["memoryMiB"] for row in evidence.profiles(site).values())
     used += site["access"]["storage"]["memoryBytes"] >> 20
+    if "memoryMiB" not in pins:  # A resumed or declared quota is already decided.
+        used += minima.SLACK
     plan = pg_capacity.plan(*resources(), reserved=used, pins=pins)
     if plan["values"]["memoryMiB"] < minima.LIMITS["postgres"][0]:
         raise ValueError("PostgreSQL: memoria insufficiente per la prima installazione")
