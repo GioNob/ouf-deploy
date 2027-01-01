@@ -222,6 +222,8 @@ class Qemu(Engine):
         run("qemu-system-x86_64", "-daemonize", "-pidfile", self.folder/"pid",
             "-uuid", str(uuid.UUID(s["id"])),
             "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", str(s["ram"]),
+            # Free guest pages go back to the host, which on GitHub has no more memory than the guest.
+            "-device", "virtio-balloon-pci,free-page-reporting=on",
             "-display", "none", "-monitor", "none", "-serial", "file:console.log" if s.get("mode") == "minima" else "none",
             "-drive", "file=guest.qcow2,if=virtio,format=qcow2,cache=none",
             "-drive", "file=seed.img,if=virtio,format=raw,readonly=on",

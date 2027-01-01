@@ -2274,7 +2274,8 @@ def path_minutes(site):
 def run(root, site, refresh, phase, *, lab=None, links_only=False):
     from prova_sentinelle import observe_versions, version_logs
     if links_only:
-        require(lab and first_features.live_catalog(site) and first_features.enabled("references")
+        # The published lists link without the external door.
+        require(lab and first_features.enabled("references")
                 and first_features.enabled("csvVersion"), "Collegamenti non installati")
     since = int(time.time())-1
     pilot = Pilot(root, site, refresh,deadline=time.monotonic()+60*path_minutes(site) if lab else None)

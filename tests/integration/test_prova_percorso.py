@@ -240,7 +240,8 @@ class PathTest(unittest.TestCase):
                 patch.object(pilot,"application_receipt"), patch.object(pilot,"exercise_public"), \
                 patch.object(pilot,"external_review",return_value={"lessico"}) as review:
             for separate in (True,False):
-                pilot.run(Path("."),{},None,None,lab=lab,links_only=separate)
+                with patch.object(first_features,"live_catalog",return_value=not separate):
+                    pilot.run(Path("."),{},None,None,lab=lab,links_only=separate)
                 checks = lab.save.call_args.args[1]["checks"]
                 self.assertTrue({"senza_regole","ricomposizione","riuso_regola","matrice"} <= set(checks))
                 self.assertEqual("lessico" in checks,not separate)
