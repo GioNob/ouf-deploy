@@ -575,6 +575,23 @@ class Guasti(unittest.TestCase):
         self.assertEqual((lock.call_count,sleep.call_count),(3,2))
         self.assertEqual(copy.call_args.args[-1],(1,2))
 
+    def test_slow_site_after_restart_keeps_the_copy(self):
+        from contextlib import nullcontext
+        slow = [TimeoutError(), host.subprocess.TimeoutExpired("docker",1), None]
+        info = dict(generation="test")
+        with patch("tools.platform_restart.identity.maintenance_lock",side_effect=lambda **kw: nullcontext((1,2))), \
+                patch.object(host.time,"sleep") as sleep, patch.object(host,"capture_locked",return_value="pin") as copy, \
+                patch.object(host,"generation"), patch.object(host,"verify_site",side_effect=slow) as verify:
+            self.assertEqual(host.stopped_copy({},self.root,info),"pin")
+            self.assertEqual((verify.call_count,sleep.call_count,copy.call_count),(3,2,1))
+            # A real difference is not a wait, and a site that never answers is not a success.
+            verify.side_effect = host.Held("CATALOGUE_DRIFT")
+            with self.assertRaisesRegex(host.Held,"CATALOGUE_DRIFT"):
+                host.stopped_copy({},self.root,info)
+            verify.side_effect = TimeoutError
+            with patch.object(host,"VERIFY_WAIT",0), self.assertRaises(TimeoutError):
+                host.stopped_copy({},self.root,info)
+
     def test_current_mirror(self):
         from tools.site_profile import ontopia_refresh as refresh
         info = dict(services=dict(semanticService="semantic",runner={}))

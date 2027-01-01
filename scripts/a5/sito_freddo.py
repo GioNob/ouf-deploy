@@ -22,6 +22,7 @@ BOOT = "ouf-platform-start.service"
 BACKUP = "ouf-salvataggio"
 ENGINE = ["/var/lib/containerd", "/var/lib/docker"]
 LOCK_WAIT = 120
+VERIFY_WAIT = 300
 JOURNAL = m.RESTORE
 STAGE = Path("/.ouf-ripristino")
 RESUME = ripresa.MARKER
@@ -446,7 +447,8 @@ def catalogue(root, *, verify=False, locked=False):
     for db in databases:
         require(campione.sql(peer, db, "SELECT current_database()", db).decode() == db, "DB_MISSING")
     etcd = services["etcd"]["name"]
-    data = json.loads(command("docker","exec",etcd,"etcdctl","get","/apisix/","--prefix","-w","json",wait=True))
+    data = json.loads(command("docker","exec",etcd,"etcdctl","--command-timeout=120s",
+                              "get","/apisix/","--prefix","-w","json",wait=True))
     require(data.get("kvs") and not data.get("more") and int(data["count"]) == len(data["kvs"]),
             "GATEWAY_PARTIAL")
     versions = {name:m.checked_file(Path(name)) for name in m.BINARIES}
@@ -661,13 +663,26 @@ def reserve(stack):
             time.sleep(1)
 
 
+def verify_awake(root, info):
+    """The archive is complete and the site just restarted. A slow first answer must not discard the copy."""
+    limit = time.monotonic()+VERIFY_WAIT
+    while True:
+        try:
+            return verify_site(root, info, restoring=False)
+        except (TimeoutError, ConnectionError, subprocess.TimeoutExpired) as exc:
+            if time.monotonic() >= limit:
+                raise
+            print("Controllo dopo la riaccensione in attesa", type(exc).__name__, file=sys.stderr, flush=True)
+            time.sleep(5)
+
+
 def stopped_copy(cfg, folder, info):
     try:
         with ExitStack() as stack:
             locks = reserve(stack)
             pin = capture_locked(cfg, folder, info, locks)
             # Il rilascio successivo può partire solo dopo la seconda misura.
-            verify_site(generation(info["generation"]), info, restoring=False)
+            verify_awake(generation(info["generation"]), info)
             return pin
     except (MirrorBusy, IncompleteCoverage):
         raise
