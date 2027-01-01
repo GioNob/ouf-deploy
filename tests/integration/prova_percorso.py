@@ -1398,6 +1398,7 @@ class Pilot:
             self.told_pending = True
 
     open_chat = None
+    told_step = None
 
     def keep_chat(self):
         """The open chat waits while the person is on the page. The mandate moves only with a chat that asks."""
@@ -1481,6 +1482,11 @@ class Pilot:
                 self.noted = True
                 self.mark("nota")
             nxt = body["next"]
+            seen = ("riapertura" if reopen else "chat", name, body.get("code"), nxt.get("action"), nxt.get("reasonCode"))
+            if seen != self.told_step:
+                # Names and codes only, once per change: an endless wait must say what it waits for.
+                print("Chat", *seen, flush=True)
+                self.told_step = seen
             if self.sample.terms and self.approved:
                 self.chat_counts(nxt.get("userMessage") or "")
             if self.sample.restricted and name == SEARCH:
