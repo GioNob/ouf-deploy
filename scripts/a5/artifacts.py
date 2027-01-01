@@ -575,8 +575,14 @@ def built_images(cfg):
     control_image(cfg)
     if cfg.get("meaningVerification", False):
         src = Path(cfg["sources"]["gateway"])
+        # The collector runs with umask 077. The relay runs as an ordinary user and must read its public sources.
+        for path in (src/"tools").glob("*.py"):
+            path.chmod(path.stat().st_mode | 0o444)
         cfg["catalog-egress"] = docker("build", "--quiet", "-f", src/"deploy/live-catalog/Dockerfile",
                                        src, timeout=600).splitlines()[-1]
+        # An image that cannot start would be found only on the installed machine, as a port that never opens.
+        docker("run", "--rm", "--network", "none", "--entrypoint", "python", cfg["catalog-egress"],
+               "-B", "-c", "import tools.live_http", timeout=120)
         save_image(cfg["catalog-egress"], "catalog-egress", CI/"catalog-egress.tar")
 
 

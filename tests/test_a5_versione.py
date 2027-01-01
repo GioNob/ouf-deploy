@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -138,6 +139,10 @@ class Versione(unittest.TestCase):
             if path.endswith("/artifacts"):
                 return [dict(name=role+"-1", id=1) for role in lock["runs"]]
             return meta
+        (self.root/"tools").mkdir()
+        relay = self.root/"tools/live_http.py"
+        relay.touch()
+        relay.chmod(0o600)
         for live in (False, True):
             steps = []
             cfg = dict(sources={role:str(self.root) for role in lock["runs"]}, gateway=dict(ci={}),
@@ -149,8 +154,11 @@ class Versione(unittest.TestCase):
                     image=lambda ci, key, *a: (steps.append("load "+key), ci.update(imageId="i")),
                     **{name: lambda *a, **k: None for name in names}), contextlib.redirect_stdout(io.StringIO()):
                 artifacts.fetch_publishers(cfg, "token")
-            self.assertEqual(steps[:4+live], ["control", *(["build"] if live else []),
-                                              "load m8", "load udp", "load semantic"])
+            # The relay is started once as its ordinary user before it is saved.
+            self.assertEqual(steps[:4+2*live], ["control", *(["build", "run"] if live else []),
+                                                "load m8", "load udp", "load semantic"])
+        if os.name == "posix":
+            self.assertEqual(relay.stat().st_mode & 0o777, 0o644)
 
     def test_importa(self):
         delivery.Delivery.setUp(self)
