@@ -35,6 +35,8 @@ jobs:
           path.write_text(json.dumps(cfg))
           PY
           sudo systemctl restart docker
+          # Hosted runners leave /opt writable by everyone: the archive reader refuses it, as it must.
+          sudo chmod 0755 /opt
           apisix=$(python3 -c 'import json; print(json.load(open("tests/integration/prova-generale.json"))["images"]["apisix"])')
           echo "APISIX=$apisix" >> "$GITHUB_ENV"
           for image in "$apisix" python:3.12-slim; do

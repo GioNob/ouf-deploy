@@ -7,11 +7,13 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import time
+import traceback
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -415,5 +417,14 @@ if __name__ == "__main__":
     except Exception as error:
         code = str(error) if type(error) is ValueError and str(error).isidentifier() and str(error).isupper() else type(error).__name__
         print("TLS STOP", code, file=sys.stderr)
+        # Codes and positions only: the values may name private paths.
+        while error:
+            frames = [f for f, _ in traceback.walk_tb(error.__traceback__)
+                      if Path(f.f_code.co_filename).is_relative_to(REPO)]
+            spots = [f"{Path(f.f_code.co_filename).name}:{line}" for f, line in traceback.walk_tb(error.__traceback__)
+                     if f in frames][-5:]
+            codes = [a for a in error.args if isinstance(a, str) and re.fullmatch("[A-Za-z0-9_.-]{1,48}", a)]
+            print(" ", type(error).__name__, *codes, *spots, file=sys.stderr)
+            error = error.__cause__ or error.__context__
         sys.exit(2)
     print("TLS durata", round(time.monotonic()-start, 2), "s")
