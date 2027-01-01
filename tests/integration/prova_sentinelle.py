@@ -64,7 +64,9 @@ def version_logs(lab, pilot, private, since):
 # Values live only in the columns below. Each one names the kinds it may hold, and
 # everything else in the same table is still searched as usual.
 WITHDRAWN = "dataset-status/WITHDRAWN"
-NAMED = {"onboarding": NAMES, "mcp": {"intestazione"}}
+# Ingestion compares the header of the file it reads with the approved one. Semantic keeps
+# the name of a column as the text of its search.
+NAMED = {"onboarding": NAMES, **{m: {"intestazione"} for m in ("mcp", "ingestion", "semantic")}}
 PRIVATE = {
     "onboarding": {
         # Distinct cells that Semantic compares with the official lists (V87).
@@ -119,19 +121,24 @@ SET LOCAL search_path = pg_catalog;
 SET LOCAL statement_timeout = '45s';
 WITH private(tab,col,ok) AS (VALUES (NULL::text,NULL::text,NULL::text){parts}),
 tables AS (
- SELECT n.nspname, c.relname, n.nspname||'.'||c.relname AS tab
+ SELECT c.oid, n.nspname, c.relname, n.nspname||'.'||c.relname AS tab
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
- WHERE c.relkind IN ('r','m') AND n.nspname !~ '^(pg_|information_schema$)')
+ WHERE c.relkind IN ('r','m') AND n.nspname !~ '^(pg_|information_schema$)'),
+cols AS (
+ SELECT t.*, a.attname, a.attnum, a.atttypid='bytea'::regtype AS bin, p.ok
+ FROM tables t JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+ LEFT JOIN private p ON p.tab=t.tab AND p.col=a.attname)
 SELECT (SELECT count(*) FROM tables) AS inventory, string_agg(part, ' UNION ALL ') AS sources
 FROM (
- SELECT CASE WHEN EXISTS (SELECT 1 FROM private p WHERE p.tab=t.tab)
-  THEN format('SELECT lower((to_jsonb(t)-%L::text[])::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t',
-              (SELECT array_agg(p.col) FROM private p WHERE p.tab=t.tab), {kinds(named)}, nspname, relname)
-  ELSE format('SELECT lower(row_to_json(t)::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t',
-              {kinds(named)}, nspname, relname) END AS part FROM tables t
+ SELECT format('SELECT lower(row_to_json(t)::text) AS txt, %L::text[] AS ok FROM (SELECT %s FROM ONLY %I.%I) t',
+               {kinds(named)}, string_agg(format('%I',attname),',' ORDER BY attnum), nspname, relname) AS part
+ FROM cols WHERE NOT bin AND ok IS NULL GROUP BY nspname, relname
  UNION ALL
- SELECT format('SELECT lower(to_json(t.%I)::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t', p.col, p.ok, nspname, relname)
- FROM tables t JOIN private p ON p.tab=t.tab) AS statements
+ -- Binary content is searched as text: its hexadecimal form would hide every value.
+ SELECT format(CASE WHEN bin THEN 'SELECT lower(encode(t.%I,''escape'')) AS txt, %L::text[] AS ok FROM ONLY %I.%I t'
+                    ELSE 'SELECT lower(to_json(t.%I)::text) AS txt, %L::text[] AS ok FROM ONLY %I.%I t' END,
+               attname, coalesce(ok,{kinds(named)}), nspname, relname)
+ FROM cols WHERE bin OR ok IS NOT NULL) AS statements
 \gset
 SELECT :inventory;
 WITH normalized AS MATERIALIZED (

@@ -513,7 +513,12 @@ class IntegrationTests(unittest.TestCase):
         finder = self.pilot().audit.finder
         plain = check.table_query(finder,"semantic")
         self.assertNotIn("codelist_profile_values", plain)
-        self.assertIn("'{}'", plain)
+        # Only the name of a column: every value is still searched, binary content included.
+        self.assertIn("'{intestazione}'", plain)
+        self.assertIn("encode(t.%I,''escape'')", plain)
+        self.assertEqual(check.NAMED["semantic"], {"intestazione"})
+        self.assertEqual(check.NAMED["ingestion"], {"intestazione"})
+        self.assertNotIn("udp", check.NAMED)
         udp = check.table_query(finder,"udp")
         self.assertIn("('ouf_udp.csv_slot','canonical','{chiave}')", udp)
         self.assertNotIn("excel_table", udp)
