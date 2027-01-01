@@ -1320,7 +1320,8 @@ class Rehearsal(unittest.TestCase):
             adapter = role.split("-")[0]
             rows[issuer].update(adapter=adapter, authority=issuer, names=[])
             rows[role] = dict(adapter=adapter, authority=issuer, names=["fixture"], days=90, advance=30)
-        table = dict(inventory=dict(generation=self.root.name, root=str(base), caSha256="initial"), rows=rows)
+        table = dict(inventory=dict(generation=self.root.name, root=str(base), storageRoot=str(self.root/"storage"),
+                                    caSha256="initial"), rows=rows)
         (base/"tls.json").write_text(json.dumps(table))
         for key in owners.values():
             (base/key).write_bytes(b"old")
@@ -1347,6 +1348,17 @@ class Rehearsal(unittest.TestCase):
             if "r3-provider" not in owners:
                 engine.assert_not_called()
             start.assert_any_call("ouf-certificati.timer")
+            # A failed delegate waits for its own retry, longer than the limit for a stalled renewal.
+            states["storage"].update(phase=manager.WAIT, resume="switch", retry=lab.time.time()+900)
+            for _ in range(lab.TLS_STALL+1):
+                with self.assertRaises(TimeoutError):
+                    lab.rotate_authority(self.root)
+            states["storage"]["retry"] = lab.time.time()-1
+            with self.assertRaisesRegex(ValueError, "TLS fermo"):
+                for _ in range(lab.TLS_STALL):
+                    with contextlib.suppress(TimeoutError):
+                        lab.rotate_authority(self.root)
+            states["storage"].update(phase=manager.DONE)
             (base/"ca.pem").write_bytes(b"new")
             states["ca"].update(phase=manager.DONE, result="RINNOVATO", new=lab.d213.sha(b"new"))
             for key in owners:

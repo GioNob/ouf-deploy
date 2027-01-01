@@ -476,12 +476,25 @@ def authority_progress(name, tx):
                 completed=len(tx.get("completed", {})), due=bool(tx.get("due")))
 
 
-def authority_wait(root, progress, message):
+def storage_reason(inventory):
+    """The storage service tells why it failed only in its own receipt."""
+    path = Path(inventory["storageRoot"])/"state/status.json"
+    try:
+        receipt = load(path)
+    except (OSError, ValueError):
+        return
+    if receipt.get("status") in ("ERRORE", "RITORNO"):
+        code = receipt.get("reason")
+        print("Motivo TLS storage", receipt["status"],
+              code if isinstance(code, str) and re.fullmatch("[A-Z][A-Z0-9_]{2,79}", code) else "non riconosciuto", flush=True)
+
+
+def authority_wait(root, progress, message, planned=False):
     # Each poll is a separate process. Ignore attempts, timestamps and retry counters.
     from tools.cert_autorenew import adapters
     path = root/"authority-wait.json"
     last = load(path) if path.exists() else {}
-    count = last["count"]+1 if last.get("progress") == progress else 1
+    count = last["count"]+1 if last.get("progress") == progress and not planned else 1
     adapters.save(path, dict(progress=progress, count=count))
     if count >= TLS_STALL:
         stop = f"TLS fermo per {count} tentativi. {message}"
@@ -524,6 +537,11 @@ def rotate_authority(root):
     progress = {name:authority_progress(name, row) for name, row in states.items()}
     if any(row.get("blocked") for row in states.values()):
         raise ValueError("TLS_BLOCKED")
+    # The manager retries on its own, after a quarter of an hour at least. Until then nothing can advance.
+    planned = any(row.get("phase") == manager.WAIT and row.get("retry", 0) > time.time() for row in states.values())
+    if planned:
+        print("Motivo TLS attende il nuovo tentativo già previsto", flush=True)
+        storage_reason(inv)
     services.start_timer(timer)
     source = "Onboarding" if inv.get("certificateSettings") else "locale"
     applied = journal.get("settings") == config
@@ -537,14 +555,14 @@ def rotate_authority(root):
                    t.get("force") is False and t.get("renewCA") is False for t in delegated.values())
     if not observed.exists():
         if tx.get("phase") != authority.HOLD or not complete("overlap"):
-            authority_wait(root, progress, "Attesa della doppia fiducia")
+            authority_wait(root, progress, "Attesa della doppia fiducia", planned)
         require(tx["until"] > tx["latest"] and tx["old"] == inv["caSha256"], "Sovrapposizione TLS")
         after = {k:d213.sha(path.read_bytes()) for k,path in paths.items()}
         require(all(after[k] != before[k] for k in owners), "Autorità delegata invariata")
         adapters.save(observed, after)
         raise TimeoutError("Attesa del prossimo ciclo")
     if tx.get("phase") != manager.DONE or not complete("finished"):
-        authority_wait(root, progress, "Attesa del ritiro")
+        authority_wait(root, progress, "Attesa del ritiro", planned)
     require(tx["result"] == "RINNOVATO" and tx["new"] != tx["old"] == inv["caSha256"]
             and d213.sha((root/"new/ca.pem").read_bytes()) == tx["new"], "Autorità non sostituita")
     inv["caSha256"] = tx["new"]
