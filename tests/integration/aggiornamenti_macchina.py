@@ -334,6 +334,7 @@ def verify(profile, nonce, boot, registry):
     report = identity.read(receipts/("boot-"+uuid.UUID(boot).hex+".json"))
     require(report["bootId"] == boot and report["status"] == "SUCCEEDED"
             and report["planSha256"] == sha(encode(report["plan"])))
+    # A start resumed in the same boot finds already running what its first attempt started.
     steps = {step["containerName"]: step for step in report["plan"]["steps"]}
     require(report["profileSha256"] == sha(encode(profile)) == report["plan"]["profileSha256"])
     services = site.guardian(profile, report["profileSha256"], site.time.time())
@@ -361,7 +362,7 @@ def verify(profile, nonce, boot, registry):
                     and current["retained"][policy["moduleReleases"][module]["retainedName"]] == old
                     and image != policy["modules"][module]["ci"]["imageId"]
                     and service["cid"] == cid and service["status"] == "in esecuzione"
-                    and step["observation"]["cid"] == cid and step["operation"] == "start"
+                    and step["observation"]["cid"] == cid and step["operation"] in ("start", "skip")
                     and step["expectedImageId"] == image == policy["moduleReleases"][module]["ci"]["imageId"]
                     and step["release"]["readySignature"] == "verified"
                     and step["release"]["planSha256"] == tip["planSha256"])
@@ -377,7 +378,8 @@ def rollback(code):
     sys.path.insert(0, str(A2/"lib"))
     policy = identity.read(A2/"profile.json")
     target = release(policy, BROKEN)
-    registry = json.loads(subprocess.check_output([sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"]))
+    with reserved():
+        registry = json.loads(subprocess.check_output([sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"]))
     row, = [r for r in registry["moduli"] if r["modulo"] == BROKEN]
     require(not row["daGuardare"] and not row["avvisi"])
     require(row["inUso"]["versione"] == policy["modules"][BROKEN]["ci"]["imageId"][:19]

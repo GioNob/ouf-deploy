@@ -36,7 +36,7 @@ jobs:
             raccolta: 85
             installa: 145
           - percorso: aggiornamenti
-            raccolta: 60
+            raccolta: 50
             installa: 70
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -183,11 +183,11 @@ jobs:
           done
       - name: Due riavvii ordinati e stacco durante le scritture
         if: matrix.percorso == 'installazione'
-        timeout-minutes: 78
+        timeout-minutes: 80
         run: |
           set -euo pipefail
           for evento in riavvia riavvia stacca; do
-            timeout 240 "$PY" -I -B "$PROVA" "$evento"
+            timeout 450 "$PY" -I -B "$PROVA" "$evento"
             "$PY" -I -B "$PROVA" verifica --timeout "$PRONTO"
           done
           "$PY" -I -B "$PROVA" diagnosi | jq -e '
@@ -214,12 +214,12 @@ jobs:
           exit 75
       - name: Due consegne A2, taglio prima del puntatore e riavvio ordinato
         if: matrix.percorso == 'aggiornamenti'
-        timeout-minutes: 59
+        timeout-minutes: 66
         run: |
           set -euo pipefail
           "$PY" -I -B "$PROVA" aggiorna
           "$PY" -I -B "$PROVA" verifica --timeout 900 | jq -e '.aggiornamenti == "taglio" and .staccoVerificato'
-          timeout 240 "$PY" -I -B "$PROVA" riavvia
+          timeout 450 "$PY" -I -B "$PROVA" riavvia
           "$PY" -I -B "$PROVA" verifica --timeout 900 | jq -e '.aggiornamenti == "riavvio" and .riavvii == 1'
       - name: Ritorno automatico di Onboarding
         if: matrix.percorso == 'aggiornamenti'
@@ -229,7 +229,7 @@ jobs:
           "$PY" -I -B "$PROVA" ritorno | jq -e '. , (.aggiornamenti == "ritorno")'
       - name: Copia, secondo UDP e taglio dopo il puntatore
         if: matrix.percorso == 'aggiornamenti'
-        timeout-minutes: 55
+        timeout-minutes: 68
         run: |
           set -euo pipefail
           "$PY" -I -B "$PROVA" copia

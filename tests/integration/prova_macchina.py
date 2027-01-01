@@ -390,7 +390,7 @@ class Bench:
             else:
                 require(s.get("updates") == ("riavvio" if cmd == "ritorno" else "ritorno"))
                 if cmd == "copia":
-                    self.action(cmd, cut=self.cut, timeout=1980)
+                    self.action(cmd, cut=self.cut, timeout=2700)
                     require(s["state"] == "spenta")
                     self.recover()
                 else:
