@@ -1069,6 +1069,12 @@ def check(root, site, label, ca):
             print("OK",name)
         except Exception as exc:
             reason("manca "+name+" "+prova_postgres.reason(exc))
+            # A Stop raised "from" a check keeps the real point in its cause.
+            cause = traceback.extract_tb(exc.__cause__.__traceback__) if exc.__cause__ else []
+            for frame in [*traceback.extract_tb(exc.__traceback__)[-3:],*cause[-3:]]:
+                path = Path(frame.filename)
+                if path.is_relative_to(Path(__file__).resolve().parents[2]):
+                    print("Posizione",path.name,frame.lineno,type(exc).__name__,flush=True)
             missing.append(exc)
     print("Ricevute Ingestion/UDP verificabili con ontopia_check dopo la prima pratica CSV.")
     if any(isinstance(exc,ValueError) for exc in missing):
@@ -1436,16 +1442,25 @@ def reference_users(root):
     return prove_access.Access(Installed(root,bench=True),Report("collegamenti"),Patience()).open()
 
 
-def doubts_page(users, expected=200):
+def doubts_page(users, role=None, expected=(200,)):
     session = users.people
-    role = users.plan["roles"]["riferimenti"]
+    role = role or users.plan["roles"]["riferimenti"]
     base = session.public
     session.send(session.login(base+"/oauth2/authorization/ouf-ths",
                                base+"/login/oauth2/code/ouf-ths",users.users[role]))
     response = session.send(base+"/trusted-human/reference-doubts/api/page",
-                            headers={"Accept":"application/json"},expected=(expected,))
-    require(response.status_code == expected, "Autorità sui dubbi discordante")
+                            headers={"Accept":"application/json"},expected=expected)
+    require(response.status_code in expected, "Autorità sui dubbi discordante")
     return response
+
+
+def doubts_hidden(users, role=None):
+    """Without the role UDP shows an empty page: it hides the groups instead of refusing."""
+    response = doubts_page(users,role,(200,403))
+    if response.status_code == 200:
+        page = response.json()
+        require(page["contract"] == "ReferenceDoubtsV1" and page["groups"] == 0 and not page["items"]
+                and page["nextPage"] is None, "Autorità sui dubbi discordante")
 
 
 @contextmanager
@@ -1456,7 +1471,7 @@ def revoke_during_pause(users):
         users.people.revoke_role(users.users[role],role)
         users.people.logout(users.users[role])
     yield revoke
-    doubts_page(users,403)
+    doubts_hidden(users)
 
 
 def reference_matrix(access, pair, pilot=None):
@@ -2061,9 +2076,12 @@ DOUBT_PENDING = "D245 dubbio THS IN_ATTESA_PERMESSO_GRUPPO_1336"
 def exercise_doubt(users,pilot,pairs,*,grant=None):
     """Only task 1336 can supply a scoped authority for this exact group."""
     from prova_percorso import LABEL, uuid
+    from tools.collaudo.prove_access import NOBODY
     session = users.people
     base = session.public
     path = base+"/trusted-human/reference-doubts/api/"
+    # The group exists now: a person without roles must not see it.
+    pilot.retry(lambda: doubts_hidden(users,NOBODY))
     response = pilot.retry(lambda: doubts_page(users))
     page = response.json()
     receipt = pilot.rule_receipt
@@ -2191,6 +2209,14 @@ def first_question(pilot, view, ordinal, examples, settings, *, label=None):
                     if option["direction"] == "OUTBOUND" and option["ordinals"] == [ordinal]
                     and not option["label"].startswith("Questa colonna rimanda a un altro elenco · ")
                     and (label is None or option["label"].startswith(label+" · "))]
+        if len(selected) != 1:
+            # Counts only: labels and values of the list stay out of the log.
+            choices = [o for item in page["items"] for o in item["options"]]
+            outbound = [o for o in choices if o["direction"] == "OUTBOUND"]
+            here = [o for o in outbound if o["ordinals"] == [ordinal]]
+            mapped = [o for o in here if o["label"].startswith("Questa colonna rimanda a un altro elenco · ")]
+            print(f"Motivo Proposta colonne={len(page['items'])} scelte={len(choices)} uscita={len(outbound)}"
+                  f" colonna={len(here)} manuali={len(mapped)} adatte={len(selected)}",flush=True)
         require(len(selected) == 1, "Prima proposta assente o ambigua")
         (item,option), = selected
         rule = uuid(item["ruleId"])

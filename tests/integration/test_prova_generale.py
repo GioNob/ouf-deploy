@@ -691,10 +691,10 @@ class ReferenceInstallation(unittest.TestCase):
         users.people.send.side_effect = post
         response = Mock(headers={"X-CSRF-Header":"X-CSRF","X-CSRF-Token":"test"})
         response.json.return_value = page
-        empty = Mock()
+        empty = Mock(status_code=200)
         empty.json.return_value = dict(page,groups=0,items=[])
         grant = Mock(return_value=contextlib.nullcontext())
-        with patch.object(lab,"doubts_page",side_effect=[response,response,empty,empty]), \
+        with patch.object(lab,"doubts_page",side_effect=[empty,response,empty,response,empty,empty,empty]), \
                 patch.object(lab,"related_pair") as graph, contextlib.redirect_stdout(io.StringIO()) as out:
             lab.exercise_doubt(users,pilot,pairs,grant=None)
             self.assertEqual([c.args[0] for c in pilot.mark.call_args_list],
@@ -857,7 +857,14 @@ class ReferenceInstallation(unittest.TestCase):
             users.people.revoke_role.assert_not_called()
             revoke()
         users.people.revoke_role.assert_called_once_with("person","reviewer")
-        users.people.send.side_effect = [Mock(),Mock(status_code=200),Mock(),Mock(status_code=200)]
+        def page(groups):
+            return Mock(status_code=200,**{"json.return_value":dict(contract="ReferenceDoubtsV1",groups=len(groups),
+                                                                     items=groups,nextPage=None)})
+        # UDP hides the groups with an empty page. A visible group means the role still counts.
+        users.people.send.side_effect = [Mock(),page([]),Mock(),page([])]
+        with lab.revoke_during_pause(users) as revoke:
+            revoke()
+        users.people.send.side_effect = [Mock(),page([]),Mock(),page([{"groupId":"g"}])]
         with self.assertRaises(ValueError):
             with lab.revoke_during_pause(users) as revoke:
                 revoke()
