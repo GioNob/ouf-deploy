@@ -2,6 +2,13 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+1 gennaio 2027 - Task 1445, cataloghi dal vivo alla prima installazione.
+Entrambi i percorsi della macchina completa usano il [modello con la porta](INSTALLARE_OUF.md).
+Il banco isolato richiede la verifica locale anche dopo riavvio e stacco. Le destinazioni
+senza indirizzi ammessi restano in attesa. La copia a freddo include anche la coppia della porta.
+Prove locali senza rete e senza Docker. Da eseguire la macchina su Linux e da confermare
+grafo e sonda del profilo europeo CDM con una ricerca e una lettura dal sito.
+
 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali.
 Prove di accensione e spegnimento, acquisizione di A2, certificati, posta e copia manuale
 attendono fino a 120 secondi per acquisizione. Anche la copia notturna attende A2 e il guardiano.

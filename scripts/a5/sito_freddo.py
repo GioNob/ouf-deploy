@@ -16,6 +16,7 @@ from capture import cold
 from capture.contract import Held, canonical, digest_file, read_json, require, sha
 from platform_restart.profile import custody, private_dir, save, sync_dir
 from scripts.a5 import machine as m, attese, campione, ripresa
+from tools.ontopia_egress import live, private_bridge as bridge
 from tools.platform_restart import identity, recovery
 from tools.platform_restart.identity import LOCK_WAIT
 
@@ -80,13 +81,15 @@ def backup_paths(gen, *, health, units=()):
             *((UNITS/u).as_posix() for u in units),
             *(["/etc/ouf/salute", "/usr/local/sbin/ouf-salute", "/var/lib/ouf-salute"]
               if health else []),
+            *([p.as_posix() for p in (live.REQUEST.parent, live.ROOT, bridge.STATE, bridge.QUOTA)]
+              if live.TIMER in units else []),
             *ENGINE]
 
 
-def covered(source, root):
+def covered(source, root, units=()):
     """Machine programs come back with the packages. Any other mounted file must be in the copy."""
     return (source.as_posix() in ("/usr/bin/busybox","/usr/bin/docker-proxy") or
-            any(source.is_relative_to(path) for path in (root, *backup_paths(root.name, health=False))))
+            any(source.is_relative_to(path) for path in (root, *backup_paths(root.name, health=False, units=units))))
 
 
 def selected(gen, units):
@@ -414,6 +417,24 @@ def gateway_rows(name):
     return rows
 
 
+def catalog_pair(site):
+    """The pair belongs to its timer, outside the platform restart generation."""
+    if "liveCatalog" not in site:
+        return {}
+    from tools.site_profile import catalogues
+    config = catalogues.configuration(site)
+    require(config["gateway"]["installation"] == site["access"]["installationId"]
+            and live.read(live.REQUEST) == live.read(live.CURRENT) == config, "CATALOG_DRIFT")
+    pair = {}
+    for name in (bridge.GW, bridge.f.APP):
+        cid = command("docker", "inspect", "-f", "{{.Id}}", name)
+        require(identity.HEX.fullmatch(cid), "CONTAINER_DRIFT")
+        if not bridge.inspect(config, name):
+            raise TimeoutError
+        pair[name] = cid
+    return pair
+
+
 def catalogue(root, *, verify=False, locked=False):
     """Pin running images, six databases, live publication and storage, not a kit preview."""
     if not locked:
@@ -434,8 +455,13 @@ def catalogue(root, *, verify=False, locked=False):
     policy = identity.read(identity.EXECUTOR/"profile.json")
     keys, _ = receipt_material(policy)
     expected, parked = generation["active"], generation["retained"]
-    names = {r["name"] for r in services.values()}
-    require(names == expected.keys() and names | parked.keys() == set(command("docker","ps","-a","--format","{{.Names}}").splitlines())
+    site = read_json(root/"inbox/sito.json")
+    pair = catalog_pair(site)
+    require({r["name"] for r in services.values()} == expected.keys()
+            and not pair.keys() & (expected.keys() | parked.keys()), "DEDICATED_ENGINE")
+    expected = expected | pair
+    names = set(expected)
+    require(names | parked.keys() == set(command("docker","ps","-a","--format","{{.Names}}").splitlines())
             and command("docker","info","-f","{{.DockerRootDir}}") == ENGINE[1], "DEDICATED_ENGINE")
     for name, old in parked.items():
         fmt = '[{{json .Id}},{{json .State.Status}},{{json .HostConfig.RestartPolicy.Name}},{{json .NetworkSettings.Networks}}]'
@@ -450,6 +476,9 @@ def catalogue(root, *, verify=False, locked=False):
         require(current == expected[name] and restart == "no", "CONTAINER_DRIFT")
         if not running:
             raise TimeoutError
+        if name in pair:
+            role = "gateway" if name == bridge.GW else "fence"
+            require(image == json.loads(site["liveCatalog"])[role]["image"], "CONTAINER_DRIFT")
         images[name] = image
         for role, source in waits.items():
             if name == services[role]["name"]:
@@ -461,10 +490,9 @@ def catalogue(root, *, verify=False, locked=False):
                 volumes.add(mount["Name"])
             elif mount["Type"] == "bind":
                 source = Path(mount["Source"]).resolve(strict=True)
-                require(covered(source, root), "EXTERNAL_BIND")
+                require(covered(source, root, [live.TIMER] if name in pair else []), "EXTERNAL_BIND")
             else:
                 require(mount["Type"] == "tmpfs", "EXTERNAL_MOUNT")
-    site = read_json(root/"inbox/sito.json")
     require(site["postgres"]["volume"] in volumes and volumes == set(command("docker","volume","ls","-q").splitlines())
             and set(batch["receipts"]) == set(d213.MODULES)
             and instance.system_id(peer, cid) == peer["system"], "A5_DATABASES")
@@ -479,7 +507,7 @@ def catalogue(root, *, verify=False, locked=False):
     require(sha(canonical(versions)) == read_json(m.STATE)["done"]["docker"], "RUNTIME_VERSION")
     require(site["access"]["installationId"] == root.name, "A5_GENERATION")
     return dict(generation=generation, policySha256=identity.digest(policy), receiptKeysSha256=identity.digest(keys),
-                images=images, databases=sorted(databases), system=peer["system"],
+                **({"catalogPair":pair} if pair else {}), images=images, databases=sorted(databases), system=peer["system"],
                 mirror=current_mirror, waitSources=waits,
                 gateway=sha(canonical(sorted(gateway.items()))),
                 public=digest_file(root/"public/apisix.yaml"))
@@ -649,6 +677,8 @@ def backup(cfg, folder):
                 transfer=transfer(machine,m.Host(machine).machine))
     site = read_json(root/"inbox/sito.json")
     require(machine["iamKind"] == site["access"]["iamKind"], "A5_PROFILE")
+    require(("liveCatalog" in site) == (live.TIMER in info.get("enabled", []))
+            == (live.TIMER in info.get("units", [])), "A5_CATALOG_TIMER")
     for name in (*m.material_groups(machine["iamKind"], meaning=machine.get("meaningVerification", False)), "ca.pem", "truststore",
                  "servizi/etcd-data/member/snap/db", "servizi/live/d213.json"):
         require((root/name).is_file() and not (root/name).is_symlink(), "MISSING_MATERIAL")
@@ -755,6 +785,10 @@ def capture_locked(cfg, folder, info, locks):
         if timers:
             command("systemctl","stop",*timers)
             settle(timers)
+        if live.TIMER in enabled:
+            pair = catalog_pair(read_json(generation(info["generation"])/"inbox/sito.json"))
+            require(pair and pair == info["catalogue"]["catalogPair"], "CONTAINER_DRIFT")
+            command("docker", "stop", pair[bridge.GW], pair[bridge.f.APP])
         sockets = [u for u in enabled if u.endswith(".socket")]
         if sockets:
             command("systemctl","stop",*sockets)
@@ -838,6 +872,12 @@ def inventory(data):
             "BACKUP_GENERATION")
     databases = data["catalogue"]["databases"]
     catalogue = data["catalogue"]
+    require((live.TIMER in data["units"]) == (live.TIMER in data["enabled"]) ==
+            ("catalogPair" in catalogue) == data["machine"].get("meaningVerification", False), "A5_CATALOG_TIMER")
+    if "catalogPair" in catalogue:
+        pair = catalogue["catalogPair"]
+        require(set(pair) == {bridge.GW, bridge.f.APP} and pair.keys() <= catalogue["images"].keys()
+                and all(identity.HEX.fullmatch(cid) for cid in pair.values()), "CONTAINER_DRIFT")
     require(isinstance(catalogue.get("generation"),dict)
             and identity.HEX.fullmatch(catalogue.get("policySha256",""))
             and isinstance(data.get("receiptKeys"),dict)

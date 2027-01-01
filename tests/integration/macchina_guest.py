@@ -519,6 +519,12 @@ def site_checks(root, targets=None):
                              WHERE l.tenant_id=:'tenant' ORDER BY l.epoch DESC LIMIT 1;""")
             delivery = batch["ontopia"]
             require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}")
+            point = 39
+            require(("liveCatalog" in site) == ("liveFiles" in delivery))
+            if "liveCatalog" in site:
+                from tools.ontopia_egress import live
+                active = live.verify_site(site)
+                return "attesa" if not all(active.values()) else "ammesse"
     except Exception:
         raise ProbeFailure(point) from None
 
@@ -547,10 +553,11 @@ def check(small, restart, root, nonce, updating=False):
     except Exception:
         return 21
     try:
+        catalogs = None
         if small:
             web()
         else:
-            site_checks(root, targets)
+            catalogs = site_checks(root, targets)
     except ProbeFailure as failure:
         return failure.args[0]
     except Exception:
@@ -560,7 +567,7 @@ def check(small, restart, root, nonce, updating=False):
         require(run(*sql(small), data=query) == ("1" if nonce == "-" else "0"))
     except Exception:
         return 23
-    print(digest, Path("/proc/uptime").read_text().split()[0])
+    print(digest, Path("/proc/uptime").read_text().split()[0], *([catalogs] if catalogs else []))
     return 0
 
 

@@ -271,6 +271,14 @@ def tokens(src, report):
 def containers(src, report):
     from tools.module_release.contract import Held
     from tools.site_profile import minima
+    if not src.bench and "liveCatalog" in src.site:
+        with report.reading(6, "porta dei cataloghi"):
+            from tools.ontopia_egress import live
+            expect(not (live.ROOT/"alert").exists(), "porta sospesa, verificare recinto e rinnovo")
+            destinations = live.verify_site(src.site)
+            waiting = sum(not active for active in destinations.values())
+            report.add(6, "porta dei cataloghi", OK, f"destinazioni in attesa: {waiting}" if waiting else "")
+            report.coverage["destinazioniInAttesa"] = waiting
     try:
         count = minima.installed(src)
     except (ValueError, KeyError, TypeError, Held):

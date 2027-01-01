@@ -155,6 +155,45 @@ class Catalogs(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         postgres.target(site, {})
 
+    def test_offline_site_verification_and_local_alert(self):
+        from tools.collaudo import checks
+        from tools.collaudo.report import Report
+        from tools.site_health import site as health
+        from types import SimpleNamespace
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        site = dict(liveCatalog=json.dumps(self.config, sort_keys=True),
+                    access=dict(installationId=self.g["installation"]))
+        for key, path in dict(ROOT=root, REQUEST=root/"a5.json", CURRENT=root/"current.json",
+                              PENDING=root/"pending.json").items():
+            self.enterContext(patch.object(live, key, path))
+        for path in (live.REQUEST,live.CURRENT):
+            path.write_text(site["liveCatalog"])
+        (root/"dns-alert").touch()
+        result = SimpleNamespace(stdout=json.dumps(dict(verified=True, destinations={"one":False})))
+        command = self.enterContext(patch.object(live.subprocess, "run", return_value=result))
+        self.assertEqual(live.verify_site(site), {"one":False})
+        self.assertEqual(command.call_args.args[0][-2:], ["tools.ontopia_egress.live", "verify"])
+        self.assertTrue(command.call_args.kwargs["check"])
+        self.assertEqual((health.catalogs().level,health.catalogs().status), (0,75))
+        def audit():
+            report = Report("leggi")
+            with patch.object(minima,"installed",return_value=1):
+                checks.containers(SimpleNamespace(site=site,bench=False),report)
+            return report.result()
+        self.assertEqual(audit()["codice"],0)
+        self.assertEqual(audit()["copertura"]["destinazioniInAttesa"],1)
+        (root/"alert").touch()
+        self.assertEqual(health.catalogs().level,1)
+        self.assertEqual(audit()["codice"],2)
+        with self.assertRaises(ValueError):
+            live.verify_site(site)
+        (root/"alert").unlink()
+        for row in ({"enabled":False}, {"verified":False,"destinations":{"one":True}},
+                    {"verified":True,"destinations":{}}, {"verified":True,"destinations":{"one":0}}):
+            result.stdout = json.dumps(row)
+            with self.assertRaises(ValueError):
+                live.verify_site(site)
+
     def test_managed_retry(self):
         with tempfile.TemporaryDirectory() as folder:
             request = Path(folder)/"a5.json"
@@ -182,12 +221,15 @@ class Catalogs(unittest.TestCase):
 
     def test_reboot_rechecks_listener(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with patch.object(live, "ROOT", folder), patch.object(net, "prepare", return_value={}), \
+        with patch.object(live, "ROOT", folder), patch.object(net, "prepare", side_effect=[{"one":"unavailable"}, {"one":"ok"}]), \
                 patch.object(live, "REQUEST", folder/"not-managed"), patch.object(gateway, "render", return_value={}), \
                 patch.object(live.certificates, "renew"), patch.object(net, "activate", side_effect=[True, False]), \
                 patch.object(gateway, "probe") as probe:
             self.assertTrue(live.ensure(self.config))
+            self.assertTrue((folder/"dns-alert").is_file())
+            self.assertFalse((folder/"alert").exists())
             self.assertFalse(live.ensure(self.config))
+            self.assertFalse((folder/"dns-alert").exists())
             probe.assert_called_once_with(self.config)
 
     def test_timer_and_retirement(self):

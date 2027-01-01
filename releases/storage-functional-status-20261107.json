@@ -5,6 +5,21 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "liveCatalogMachine1445": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "model": "modello produzione --cataloghi",
+    "providers": [
+      "public",
+      "eu"
+    ],
+    "offlineDestinations": "attesa",
+    "updatesLimitMinutes": 360,
+    "pending": [
+      "Linux guest with Docker, restart, power loss, updates and cold backup",
+      "European CDM graph and probe against the live service"
+    ]
+  },
   "operatorLocks1430": {
     "dateLocal": "2027-01-01",
     "scope": "LOCAL_TESTS",

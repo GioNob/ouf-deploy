@@ -611,18 +611,9 @@ class LiveDelivery(unittest.TestCase):
     setUp = Delivery.setUp
     published = Delivery.published
 
-    @patch.object(d213, "check_delivery")
-    def test_catalog_delivery(self, check):
-        from tools.site_profile import catalogues
-        from tools.row_model_profiles import load
-        self.assertIn("contracts/row-control-routes.schema.json", kit.SOURCES["gateway"])
-        example = kit.read(kit.REPO/"ops/live-catalog.example.json")
-        port = example["fence"]
-        options = dict(bridge=example["bridge"], semantic=example["semantic"],
-                       scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
-                       **{k:port[k] for k in ("uplink", "resolver", "exclude_cidrs")})
+    def build_catalog(self, options, port, image):
         self.param.write_bytes(kit.encode(dict(kit.read(self.param), liveCatalog=options)))
-        self.data["images"]["catalog-egress"] = port["image"]
+        self.data["images"]["catalog-egress"] = image
         for name in kit.CATALOG_SOURCES:
             dest = self.folder/"sorgenti/gateway"/name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -633,6 +624,60 @@ class LiveDelivery(unittest.TestCase):
         (self.folder/kit.RAW).write_bytes(kit.encode(self.data))
         kit.build(self.folder, self.param)
         kit.build(self.folder)
+
+    def test_catalog_template_and_errors(self):
+        for args in ([], ["--cataloghi"], ["produzione", "--cataloghi"]):
+            out, help_text = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(help_text):
+                self.assertEqual(kit.main(["modello", *args]), 0)
+            template = kit.m.parse(out.getvalue())
+            self.assertEqual("liveCatalog" in template, bool(args))
+            self.assertEqual("liveCatalog.bridge" in help_text.getvalue(), bool(args))
+            if args:
+                if "produzione" not in args:
+                    self.assertEqual(kit.normalized(template), template)
+                self.assertEqual(set(template["liveCatalog"]), {"bridge","uplink","resolver","exclude_cidrs"})
+        valid = dict(bridge="10.99.0.0/29", resolver="192.0.2.53", uplink="wan1", exclude_cidrs=[])
+        for field, value in (("uplink","lo"), ("uplink","riservato;"), ("bridge","10.99.0.1/29"),
+                             ("bridge","10.76.1.0/29"), ("bridge","10.76.3.0/28"), ("resolver",123),
+                             ("exclude_cidrs",["10.99.0.1/24"]), ("quota", {}), ("scope",""), ("semantic",{})):
+            with self.subTest(field=field), self.assertRaisesRegex(kit.DeliveryError, "liveCatalog."+field) as exc:
+                kit.normalized(dict(self.p,liveCatalog=valid | {field:value}))
+            self.assertNotIn("riservato;", str(exc.exception))
+
+    @patch.object(d213, "check_delivery")
+    def test_default_catalog_delivery(self, check):
+        from tools.ontopia_egress import projection
+        from tools.site_profile import catalogues
+        options = dict(bridge="10.99.0.0/29", resolver="192.0.2.53", uplink="wan1", exclude_cidrs=[])
+        self.build_catalog(options, kit.read(kit.REPO/"ops/catalog-egress.example.json"), "sha256:"+"1"*64)
+        from tools.release_kit.safety import check_file
+        for filename in set(kit.hashes(self.folder)) - self.data["files"].keys():
+            check_file(self.folder/filename, filename)
+        site = kit.read(self.folder/"ingressi/sito.json")
+        policy = kit.read(self.folder/"ingressi/policy.json")
+        catalogues.validate(policy, site)
+        cfg = catalogues.configuration(site)
+        self.assertTrue(kit.read(self.folder/"macchina.json")["meaningVerification"])
+        self.assertEqual(kit.read(self.folder/kit.PARAM)["liveCatalog"],options)
+        self.assertEqual(cfg["fence"]["catalogs"], policy["liveCatalogues"])
+        providers = projection.providers(cfg)
+        self.assertEqual(providers["source-policy"], "MIRROR_THEN_LIVE")
+        self.assertEqual([row["id"] for row in providers["catalogs"]], ["public"])
+        self.assertEqual(cfg["gateway"]["scope"], providers["live"]["gateway-auth"]["scope"])
+        self.assertEqual(cfg["gateway"]["quota"],kit.read(kit.REPO/"ops/live-catalog.example.json")["gateway"]["quota"])
+
+    @patch.object(d213, "check_delivery")
+    def test_catalog_delivery(self, check):
+        from tools.site_profile import catalogues
+        from tools.row_model_profiles import load
+        self.assertIn("contracts/row-control-routes.schema.json", kit.SOURCES["gateway"])
+        example = kit.read(kit.REPO/"ops/live-catalog.example.json")
+        port = example["fence"]
+        options = dict(bridge=example["bridge"], semantic=example["semantic"],
+                       scope=example["gateway"]["scope"], quota=example["gateway"]["quota"],
+                       **{k:port[k] for k in ("uplink", "resolver", "exclude_cidrs")})
+        self.build_catalog(options, port, port["image"])
         site = load(self.folder/"ingressi/sito.json")
         policy = load(self.folder/"ingressi/policy.json")
         catalogues.validate(policy, site)

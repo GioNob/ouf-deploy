@@ -231,6 +231,22 @@ class Lab(unittest.TestCase):
         self.enterContext(patch.object(os, "fchown", create=True))
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
+    def test_offline_catalog_report_after_every_boot(self):
+        vm = fixture.Fake()
+        banco = bench.Bench(self.work, "qemu", {"qemu": vm.engine})
+        (self.work/"macchina.json").write_text(json.dumps(dict(dnsName="host.example.test", address="10.0.2.15/24",
+                                                               paths=dict(root="/srv/demo"), meaningVerification=True)))
+        banco.create(bench.parser().parse_args(["crea","--consegna",str(self.work)]))
+        self.assertEqual(banco.s["ram"], 18432)
+        for event in ("installa", "riavvia", "stacca"):
+            banco.save(event=event)
+            with patch.object(vm, "ssh", return_value=(0, PIN+" 12.5 attesa")):
+                self.assertEqual(banco.verify(20), 0)
+                self.assertEqual(bench.report(banco.s)["destinazioniCataloghi"], "attesa")
+        for missing in ("", " falso"):
+            with patch.object(vm, "ssh", return_value=(0, PIN+" 12.5"+missing)), self.assertRaises(ValueError):
+                banco.verify(20)
+
     def test_synthetic_round_trip_and_vote_barrier(self):
         vm = fixture.Fake()
         banco = bench.Bench(self.work, "qemu", {"qemu": vm.engine})
@@ -820,6 +836,12 @@ class Lab(unittest.TestCase):
         self.assertNotIn("console.log",commands)
         self.assertIn("riavvia riavvia stacca",commands)
         self.assertIn("--custode-sintetico",commands)
+        from tools.site_profile import minima
+        self.assertGreater(job["env"]["RAM"], minima.minimum_mib(caddy=False, live=True))
+        self.assertIn('"$KIT" modello --cataloghi', commands)
+        self.assertIn('.destinazioniCataloghi == "attesa"', commands)
+        for key in ("bridge", "uplink", "resolver", "exclude_cidrs"):
+            self.assertIn(".liveCatalog."+key+"=", commands)
         for cmd in ("modello","raccogli","componi","controlla"):
             self.assertIn('"$KIT" '+cmd,commands)
 

@@ -2036,3 +2036,15 @@ Le sei prove iniziali hanno riprodotto il problema. Superate 272 prove locali, p
 suite di rinnovo con una saltata su Windows. Tempo e contesa simulati. Nessuna prova sul sito.
 Secondo giro, 121 prove superate. La copia notturna attende il guardiano e il timer dei
 certificati esce con 75 durante un rilascio aperto. Solo la copia manuale attende su `/srv`.
+
+## 1 gennaio 2027 · Task 1445 · Porta dei cataloghi sulla macchina completa
+
+Il modello facoltativo espone i quattro valori di rete. Il kit proietta il catalogo nazionale
+e il profilo europeo CDM dopo il mirror. La VM isolata richiede la verifica locale della porta.
+Il collaudo e la salute distinguono la mancata risoluzione da una sospensione locale. La copia
+arresta la coppia dopo il timer e ne confronta le identità alla ripresa.
+
+Su Windows 430 prove superate su 432. Ripresa con successo la prova sul contratto Semantic
+nella copia indicata, resta esclusa la prova dei permessi POSIX. Verificata con simulazione
+la scomparsa dell’avviso al ritorno del DNS. Nessuna esecuzione su VM, Docker o rete.
+Il grafo e la sonda europei restano da confermare sul servizio.
