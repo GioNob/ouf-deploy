@@ -1,15 +1,15 @@
 """D-237/D-238, solo macchine e consegne sintetiche. Python >= 3.11.
 
 Usare --lavoro DIR (o OUF_VM) fuori Git, un banco per directory.
-modello [--variante laboratorio|produzione-locale] > parametri.json
+modello [--variante laboratorio|ricerca-esterna|produzione-locale] > parametri.json
 immagine [--motore hyperv]
 crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
-Per produzione-locale ripetere --variante su crea. Custodia manuale salvo --custode-sintetico.
+Ripetere --variante su crea. Custodia manuale salvo --custode-sintetico.
 installa [--stacca-durante deposito]    ripetere installa dopo il taglio o 75
 verifica, riavvia, verifica, riavvia, verifica, stacca, verifica
 oppure, solo in laboratorio con custode sintetico, verifica, aggiorna, verifica, riavvia,
 verifica, ritorno, copia, verifica
-diagnosi, distruggi
+stato, diagnosi, distruggi
 
 La verifica misura l'istante di prima osservazione positiva. Lanciarla subito.
 Per QEMU la macchina sintetica usa DHCP 10.0.2.15/24 e l'account di prova
@@ -46,6 +46,7 @@ ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway",
           38: "Attesa sincronizzazione orologio", 39: "porta dei cataloghi dal vivo"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
+VARIANTS = ("laboratorio", "ricerca-esterna", "produzione-locale")
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
                                    "semantic", "udp", "ingestion", "mcp", "apertura"))}
@@ -128,6 +129,10 @@ def model(variant):
     lab = consegna.model()
     catalog = consegna.read(consegna.CATALOG_DEFAULTS)["example"]
     catalog.update(bridge="10.76.3.0/29", uplink="ens3", resolver="192.0.2.2", exclude_cidrs=["10.0.2.0/24"])
+    if variant == "ricerca-esterna":
+        from prova_generale import catalog_parameters
+        # The rehearsal bridge overlaps the VM's own DNS peer.
+        catalog = dict(catalog_parameters(), bridge=catalog["bridge"])
     production = variant == "produzione-locale"
     p = parametri.template(consegna.normalized(lab), "produzione" if production else "laboratorio", catalog)
     if production:
@@ -147,7 +152,7 @@ def parser():
     commands.add_parser("immagine").add_argument("--motore", choices=MOTORS, default="qemu")
     create = commands.add_parser("crea")
     for sub in (commands.add_parser("modello"), create):
-        sub.add_argument("--variante", choices=("laboratorio", "produzione-locale"), default="laboratorio")
+        sub.add_argument("--variante", choices=VARIANTS, default="laboratorio")
     media = create.add_mutually_exclusive_group(required=True)
     media.add_argument("--minima", action="store_true")
     media.add_argument("--consegna", type=Path)
@@ -159,7 +164,7 @@ def parser():
     commands.add_parser("installa").add_argument("--stacca-durante", choices=PHASES)
     commands.add_parser("verifica").add_argument("--timeout", type=int, default=900)
     commands.add_parser("collaudo").add_argument("modo", nargs="?", choices=("leggi", "prova"), default="leggi")
-    for name in ("riavvia", "stacca", "aggiorna", "ritorno", "copia", "diagnosi", "distruggi"):
+    for name in ("riavvia", "stacca", "aggiorna", "ritorno", "copia", "stato", "diagnosi", "distruggi"):
         commands.add_parser(name)
     return cli
 
@@ -185,7 +190,7 @@ def report(s):
     # Proiezione positiva, mai copiare eccezioni, stdout, percorsi o dati del guest.
     def enum(key, choices):
         return s.get(key) if s.get(key) in choices else "-"
-    return dict(variante=enum("variant", ("laboratorio", "produzione-locale")),
+    return dict(variante=enum("variant", VARIANTS),
                 tagli=[x for x in s.get("cuts", []) if x in PHASES],
                 custodeSintetico={k:v for k,v in s.get("votes", {}).items()
                                   if k in VOTES and re.fullmatch("[a-f0-9]{64}", v)},
@@ -228,7 +233,8 @@ class Bench:
         require(16 <= args.disco <= 16384 and 1024 <= args.porta <= 65535)
         dns, root = "banco.vm.test", "-"
         production = args.variante == "produzione-locale"
-        if production or args.custode_sintetico:
+        research = args.variante == "ricerca-esterna"
+        if production or research or args.custode_sintetico:
             require(args.consegna and self.s["motor"] == "qemu")
             pin = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
         if args.consegna:
@@ -239,19 +245,29 @@ class Bench:
             require(re.fullmatch("/[A-Za-z0-9_./-]+", root) and ".." not in root.split("/"))
             if self.s["motor"] == "qemu":
                 require(cfg["address"] == "10.0.2.15/24")
-            if production:
+            if production or research:
                 from scripts.a5 import consegna
                 p = consegna.parameters(args.consegna/consegna.PARAM)
                 with open(os.devnull, "w") as quiet, redirect_stderr(quiet):
                     require(consegna.encode(p) == consegna.encode(model(args.variante)))
+            if production:
                 guest.production_site(cfg, p, guest.read(args.consegna/"servizi.json"))
-            elif args.custode_sintetico:
-                require(cfg["custodian"] == "laboratorio")
-            elif (args.consegna/"ingressi/parametri.json").is_file():
-                require(guest.read(args.consegna/"ingressi/parametri.json")["ambiente"] == "laboratorio")
+            elif research:
+                from macchina_ricerca import configuration
+                require(self.s["catalogs"] is True and cfg["custodian"] == "laboratorio"
+                        and root == "/srv/"+p["generation"])
+                configuration(guest.read(args.consegna/"ingressi/sito.json"), p)
+            else:
+                if args.custode_sintetico:
+                    require(cfg["custodian"] == "laboratorio")
+                params = args.consegna/"ingressi/parametri.json"
+                if params.is_file():
+                    from prova_catalogo import UPLINK
+                    p = guest.read(params)
+                    require(p["ambiente"] == "laboratorio" and p.get("liveCatalog", {}).get("uplink") != UPLINK)
         args.ram = args.ram or (3072 if args.minima else 16384)
         require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
-        if production or args.custode_sintetico:
+        if production or research or args.custode_sintetico:
             self.s.update(synthetic=args.custode_sintetico, mediaPin=pin)
         self.s["variant"] = args.variante
         self.save(state="creazione", dns=dns, root=root, port=args.porta, ram=args.ram,
@@ -319,6 +335,8 @@ class Bench:
         while True:
             phase = "aggiornata" if s.get("event") == "aggiorna" or s.get("updates") else "-"
             code, value = self.vm.ssh("verifica", phase=phase, timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
+            if code == 0 and s.get("variant") == "ricerca-esterna" and value.split()[2:] == ["attesa"]:
+                code = 39
             if code == 0:
                 digest, uptime, *states = value.split()
                 require(states in (["attesa"], ["ammesse"]) if s.get("catalogs") else not states)
@@ -494,6 +512,9 @@ def main(argv=None, engines=MOTORS):
         work = args.lavoro.resolve()
         with locked(work):
             bench = Bench(work, getattr(args, "motore", "qemu"), engines)
+            if args.command == "stato":
+                print(json.dumps(report(bench.s)))
+                return 0
             if args.command == "diagnosi":
                 summary = report(bench.s)
                 if bench.s.get("synthetic") and "boot" in bench.s:

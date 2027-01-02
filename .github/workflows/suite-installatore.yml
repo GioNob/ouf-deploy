@@ -73,6 +73,7 @@ jobs:
             test_chatbot_scopes
             test_discovery_activation_bindings
             test_live_egress
+            test_macchina_ricerca
             test_module_resume
             test_prove_in_ci
             test_nomi_definiti

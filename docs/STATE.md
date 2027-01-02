@@ -2,6 +2,11 @@
 
 Per preparare una macchina vuota, verificare gli accessi e recuperare un sito segui [Installare OUF](INSTALLARE_OUF.md). Le note datate qui sotto descrivono lo stato dei singoli lavori. La guida deriva dalla lettura del codice e non attesta un'installazione eseguita.
 
+2 gennaio 2027 - Task 1472, [ricerca esterna sul banco QEMU](../tests/integration/macchina_ricerca.py).
+La variante `ricerca-esterna` riusa il catalogo sintetico della prova generale e il solo viaggio dalla scheda.
+Verificati offline la consegna di prova e il riavvio simulato. Da provare su Debian l'avvio con systemd,
+le destinazioni ammesse e la ripresa della scheda in Chromium.
+
 2 gennaio 2027 - Task 1455, [rilascio locale di un modulo](INSTALLARE_OUF.md#rilascio-locale-senza-runner).
 In produzione con `runner=false` il custode verifica i materiali firmati e approva il piano A2.
 UDP passa da Flyway a schema invariato, MCP termina in apply. Prove isolate su Windows

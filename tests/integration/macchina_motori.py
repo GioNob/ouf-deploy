@@ -78,12 +78,13 @@ class Engine:
         variant = s.get("variant", "laboratorio")
         synthetic = s.get("synthetic", False)
         require(type(synthetic) is bool)
-        if synthetic or variant == "produzione-locale":
+        local = synthetic or variant in ("produzione-locale", "ricerca-esterna")
+        if local:
             require(isinstance(self, Qemu) and s["mode"] == "completa")
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
                               s.get("boot", "-"), phase, s["root"], s.get("nonce", "-"),
                               "si" if s["reboots"] or s.get("event") == "aggiorna" else "no",
-                              s["id"] if synthetic or variant == "produzione-locale" else "-",
+                              s["id"] if local else "-",
                               s.get("mediaPin", "-"), variant, "sintetico" if synthetic else "manuale"])
         # The minimal guest holds only invented data, its messages explain a stop.
         errors = None if s.get("mode") == "minima" and action not in ("boot", "verifica", "scrivi") else sp.DEVNULL
@@ -143,6 +144,33 @@ PollIntervalMaxSec=32
                        ["systemctl", "restart", clock.UNIT]]
 
 
+def research_catalog(cloud):
+    # A5 publishes the site after installing the packages and checking out the code.
+    # Keep the child in a system service, outside the short-lived SSH sessions.
+    files = cloud["write_files"]
+    for name in ("macchina_ricerca.py", "prova_catalogo.py"):
+        files.append(dict(path="/root/"+name, permissions="0600", content=(HERE/name).read_text(encoding="utf-8")))
+    files.append(dict(path="/etc/systemd/system/banco-ricerca.path", permissions="0644", content="""[Path]
+PathExists=/srv/ouf-lab/inbox/sito.json
+[Install]
+WantedBy=multi-user.target
+"""))
+    files.append(dict(path="/etc/systemd/system/banco-ricerca.service", permissions="0644", content="""[Unit]
+Description=Catalogo sintetico del banco QEMU
+ConditionPathExists=/srv/ouf-lab/inbox/sito.json
+After=nftables.service
+Before=ouf-live-catalog.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /root/macchina_ricerca.py catalogo
+[Install]
+WantedBy=multi-user.target
+"""))
+    cloud["runcmd"].append(["systemctl", "enable", "--now", "banco-ricerca.path", "banco-ricerca.service"])
+
+
 class Qemu(Engine):
     def image(self):
         image = self.work/IMAGE
@@ -180,7 +208,7 @@ class Qemu(Engine):
                      users=[dict(name="ouf-lab", shell="/bin/bash", lock_passwd=True,
                                  sudo="ALL=(ALL) NOPASSWD:ALL",
                                  ssh_authorized_keys=[(f/"client.pub").read_text().strip()])])
-        if self.s.get("synthetic") or self.s.get("variant") == "produzione-locale":
+        if self.s.get("synthetic") or self.s.get("variant") in ("produzione-locale", "ricerca-esterna"):
             # This seed is private to the disposable VM. cloud-init regenerates
             # /etc/hosts on every boot, so supply the local names at its source.
             cfg = json.loads((delivery/"macchina.json").read_bytes())
@@ -197,6 +225,8 @@ class Qemu(Engine):
                 dict(path="/etc/hosts", permissions="0644", content=entries),
                 dict(path="/root/banco-guest.py", permissions="0600", content=GUEST.decode())])
             lab_clock(cloud)
+            if self.s.get("variant") == "ricerca-esterna":
+                research_catalog(cloud)
             # QEMU ricrea il processo a ogni connessione anche dopo un taglio.
             # La copia privata funziona senza checkout, PYTHONPATH o shell.
             (f/"host-clock.py").write_bytes(Path(clock.__file__).read_bytes()
@@ -222,7 +252,7 @@ class Qemu(Engine):
         if not prepare:
             net += "restrict=on,"
         net += f"hostfwd=tcp:127.0.0.1:{s['port']}-:22"
-        if s.get("synthetic") or s.get("variant") == "produzione-locale":
+        if s.get("synthetic") or s.get("variant") in ("produzione-locale", "ricerca-esterna"):
             helper = shlex.quote(str(self.folder.absolute()/"host-clock.py")).replace(",", ",,")
             net += ",guestfwd=tcp:10.0.2.100:9123-cmd:/usr/bin/python3 -I -B "+helper
         run("qemu-system-x86_64", "-daemonize", "-pidfile", self.folder/"pid",

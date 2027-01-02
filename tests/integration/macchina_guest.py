@@ -287,8 +287,9 @@ def install(small, phase, prepare=False, identity="-", pin="-", variant="laborat
     synthetic = custody_mode == "sintetico"
     require(custody_mode == "manuale" or (synthetic and identity != "-" and not small and not prepare))
     require(variant == "laboratorio" or
-            (variant == "produzione-locale" and identity != "-" and not small and not prepare))
-    if synthetic:
+            (variant in ("produzione-locale", "ricerca-esterna") and identity != "-" and not small and not prepare))
+    research = variant == "ricerca-esterna"
+    if synthetic or research:
         require_qemu()
     mount()
     if identity == "-" or variant == "produzione-locale":
@@ -352,13 +353,18 @@ def install(small, phase, prepare=False, identity="-", pin="-", variant="laborat
             if identity != "-":
                 log.write(b"\nIn attesa del servizio o della ricevuta\n")
             return 75
+    if research and rc in (0, 75) and (root/"inbox/sito.json").exists():
+        # Do not let the first A2 vote proceed if the site watcher failed.
+        run("systemctl", "start", "banco-ricerca.service")
+        run("systemctl", "is-active", "banco-ricerca.service")
     if rc == 75 and synthetic and (root/"journal/servizi.json").exists():
         code = Path(read(root/"inbox/sito.json")["access"]["codeRoot"])
         sys.path.insert(0, str(code/"tests/integration"))
         import custode_macchina
         with LOG.open("a") as out, redirect_stdout(out):
             try:
-                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"), variant=variant, pin=pin)
+                vote = custode_macchina.review(identity, MEDIA, LOG.read_text(errors="replace"),
+                                               variant="laboratorio" if research else variant, pin=pin)
             except (TimeoutError, ConnectionError, sp.TimeoutExpired):
                 return 75
             except Exception as exc:
@@ -530,7 +536,27 @@ def probe_user(root, site, cfg, installed):
     return user
 
 
-def site_checks(root, targets=None):
+def catalog_ack(batch, result, research):
+    delivery = batch["ontopia"]
+    if not research:
+        require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}")
+        return
+    from tools.site_profile import ontopia
+    proof = Path("/var/lib/ouf-ricerca/ouf-lab/catalogo-collegamenti.json")
+    state, digest, epoch, publication = result.split("|")
+    require(state == "ACKED")
+    if proof.exists():
+        # A completed adoption replaces the original publication on this site.
+        receipt = read(proof)
+        require(receipt["binding"] == ontopia.hash_json(batch)
+                and receipt["pin"] == dict(publicationSetId=publication, catalogHash=digest)
+                and int(epoch) > delivery["epoch"] and publication != delivery["publicationSetId"]
+                and digest != delivery["catalogHash"])
+    else:
+        require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}|{delivery['publicationSetId']}")
+
+
+def site_checks(root, targets=None, research=False):
     # Report the failing probe by its stable number, never its raw exception.
     point = 22
     user = None
@@ -609,13 +635,14 @@ def site_checks(root, targets=None):
             point = 36
             peer = batch["instanceReceipt"]
             require(lab.instance.system_id(peer, peer["postgresCid"]) == peer["system"])
+            publication = ", l.publication_set_id" if research else ""
             result = run(*lab.instance.local(peer, peer["postgresCid"]), "-d", batch["receipts"]["semantic"]["database"],
                          "-v", "tenant="+site["tenant"],
-                         data="""SELECT o.state, o.catalog_hash, l.epoch FROM ouf_sem.row_model_live_catalog l
+                         data=f"""SELECT o.state, o.catalog_hash, l.epoch{publication} FROM ouf_sem.row_model_live_catalog l
                              JOIN ouf_sem.row_model_catalog_outbox o USING(tenant_id,epoch,publication_set_id)
                              WHERE l.tenant_id=:'tenant' ORDER BY l.epoch DESC LIMIT 1;""")
             delivery = batch["ontopia"]
-            require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}")
+            catalog_ack(batch, result, research)
             point = 39
             require(("liveCatalog" in site) == ("liveFiles" in delivery))
             if "liveCatalog" in site:
@@ -635,7 +662,7 @@ def release_code(root):
     return code
 
 
-def check(small, restart, root, nonce, updating=False):
+def check(small, restart, root, nonce, updating=False, research=False):
     # Codici chiusi per la diagnosi. Non esportare stdout dei servizi.
     try:
         # systemd leaves "starting" only in an instant with no job at all. Ten token renewals
@@ -660,7 +687,7 @@ def check(small, restart, root, nonce, updating=False):
         if small:
             web()
         else:
-            catalogs = site_checks(root, targets)
+            catalogs = site_checks(root, targets, research)
     except ProbeFailure as failure:
         return failure.args[0]
     except Exception:
@@ -997,7 +1024,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     elif action == "verifica":
         if not small:
             mount()
-        return check(small, restart == "si", Path(path), nonce, phase == "aggiornata")
+        return check(small, restart == "si", Path(path), nonce, phase == "aggiornata", variant == "ricerca-esterna")
     else:
         return 2
     return 0

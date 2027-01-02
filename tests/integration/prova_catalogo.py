@@ -47,8 +47,8 @@ def check_routes(rows, selected):
             "Catalogo raggiungibile fuori dal laboratorio")
 
 
-def namespace(root):
-    return "ouf-"+load(root/"owner")[:12]
+def namespace(root, owner="owner"):
+    return "ouf-"+load(root/owner)[:12]
 
 
 def process(root):
@@ -60,9 +60,9 @@ def process(root):
     return str(pid)
 
 
-def check(root, config):
+def check(root, config, *, owner="owner"):
     pid = process(root)
-    ns = namespace(root)
+    ns = namespace(root, owner)
     def inside(*args):
         return json.loads(run("nsenter","-t",pid,"-n","ip","-j",*args))
     def ip(*args):
@@ -81,22 +81,42 @@ def check(root, config):
 
 def prepare(root, name, labels, config):
     guard(root,name,labels)
-    ns = namespace(root)
+    start(root, config)
+
+
+def start(root, config, *, owner="owner", site=None):
+    ns = namespace(root, owner)
     table = ns.replace("-","_")
     entry, = config["catalogs"]
     host = urlsplit(entry["baseUrl"]).hostname
     require(config["control"]=="local" and config["resolver"]==DNS and config["uplink"]==UPLINK
             and entry["ca"]==CA and host.endswith(".example"),"Destinazione sintetica")
-    if (root/"catalog-fence.json").exists():
-        check(root,config)
-        return
+    ca = Path("/etc/"+fence.UNIT+CA)
+    record = root/"catalog-fence.json"
+    restart = record.exists()
+    if restart:
+        try:
+            check(root,config,owner=owner)
+            return
+        except FileNotFoundError:
+            # Only the VM may replace a lost process. Both barriers must still match.
+            if site is None or not (root/"catalog-ready").exists():
+                raise
+            pid, _ = load(root/"catalog-ready")
+            require(not Path(f"/proc/{pid}").exists(), "Processo del catalogo ancora presente")
     require(not Path("/sys/class/net",UPLINK).exists() and not Path("/run/netns",ns).exists()
-            and not run("ip","route","show","table","all","exact",NET)
             and not run("ip","route","show","table","all","exact",DNS+"/32"),
             "Indirizzi o interfacce gia occupati")
     # Keep both barriers until the disposable VM is destroyed, even on failure.
-    run("ip","route","add","blackhole",NET,"metric","32000")
-    run("nft","-f","-",data=f"""table inet {table} {{
+    if restart:
+        route, = json.loads(run("ip","-j","route","show","table","all","exact",NET))
+        require(route.get("type")=="blackhole" and route.get("metric")==32000
+                and run("nft","-s","list","table","inet",table)==load(record),"Recinto del laboratorio cambiato")
+        (root/"catalog-ready").unlink()
+    else:
+        require(not run("ip","route","show","table","all","exact",NET), "Indirizzo del catalogo già occupato")
+        run("ip","route","add","blackhole",NET,"metric","32000")
+        run("nft","-f","-",data=f"""table inet {table} {{
  chain contain {{
   type filter hook postrouting priority 110; policy accept;
   ip daddr {{ {IP}, {DNS} }} oifname != "{UPLINK}" drop
@@ -116,26 +136,37 @@ def prepare(root, name, labels, config):
     inside("link","set","vocab","up")
     # On a veth the peer answers ARP for its dummy. No gateway or default route.
     run("ip","route","add",NET,"dev",UPLINK,"metric","20")
-    ca = Path("/etc/"+fence.UNIT+CA)
-    ca.parent.parent.mkdir(mode=0o700)
-    ca.parent.mkdir(mode=0o700)
-    require(not os.path.lexists(ca),"CA sintetica gia presente")
-    run("openssl","req","-newkey","rsa:2048","-nodes","-x509","-days","3","-subj","/CN="+host,
-        "-addext","subjectAltName=DNS:"+host,"-keyout",str(root/"catalog.key"),"-out",str(ca))
-    ca.chmod(0o444)
-    (root/"catalog-fence.json").write_text(json.dumps(run("nft","-s","list","table","inet",table)))
+    if site is None:
+        ca.parent.parent.mkdir(mode=0o700)
+        ca.parent.mkdir(mode=0o700)
+        issue(root, ca, host)
+    if not restart:
+        record.write_text(json.dumps(run("nft","-s","list","table","inet",table)))
     # This process is confined to the point-to-point namespace and serves only the lab.
-    child = subprocess.Popen([shutil.which("ip"),"netns","exec",ns,sys.executable,"-B",str(Path(__file__).resolve()),str(root)],
-        env={"PYTHONPATH":str(Path(__file__).resolve().parents[2]),"PATH":os.defpath},
+    if site is None:
+        paths = str(Path(__file__).resolve().parents[2])
+    else:
+        code = Path(load(site)["access"]["codeRoot"])
+        paths = os.pathsep.join(map(str, (code, code/"tests/integration")))
+    child = subprocess.Popen([shutil.which("ip"),"netns","exec",ns,sys.executable,"-B",str(Path(__file__).resolve()),
+                              *([str(site),owner] if site else []),str(root)],
+        env={"PYTHONPATH":paths,"PATH":os.defpath},
         start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     for _ in range(50):
         require(child.poll() is None,"Catalogo sintetico non avviato")
         if (root/"catalog-ready").exists():
             break
         time.sleep(.1)
-    check(root,config)
+    check(root,config,owner=owner)
     # prova_step uses a private mount namespace per phase. Hold the netns by PID only.
     run("ip","netns","del",ns)
+
+
+def issue(root, ca, host):
+    require(not os.path.lexists(ca),"CA sintetica gia presente")
+    run("openssl","req","-newkey","rsa:2048","-nodes","-x509","-days","3","-subj","/CN="+host,
+        "-addext","subjectAltName=DNS:"+host,"-keyout",str(root/"catalog.key"),"-out",str(ca))
+    ca.chmod(0o444)
 
 
 def stop(root):
@@ -170,11 +201,11 @@ def timestamp():
     return str(time.time_ns())
 
 
-def serve(root):
+def serve(root, site=None, owner="owner"):
     from tools.site_profile.catalogues import configuration
     from prova_percorso import ADDRESS
-    require(os.path.samefile("/proc/self/ns/net","/run/netns/"+namespace(root)), "Namespace del laboratorio")
-    config = configuration(load(root/"new/inbox/sito.json"))
+    require(os.path.samefile("/proc/self/ns/net","/run/netns/"+namespace(root,owner)), "Namespace del laboratorio")
+    config = configuration(load(site or root/"new/inbox/sito.json"))
     entry, = config["fence"]["catalogs"]
     probe = config["semantic"][entry["id"]]["probe-term"]
     hostname = urlsplit(entry["baseUrl"]).hostname
@@ -539,7 +570,8 @@ def review(pilot, ref, card, scenarios, lab, since):
     root = pilot.ths.root
     config = configuration(pilot.ths.site)
     cfg = config["fence"]
-    check(root,cfg)
+    owner = getattr(lab, "catalog_owner", "owner")
+    check(root,cfg,owner=owner)
     lab.catalog_ready(root,config)
     challenge = str(UUID(ref))
     url = pilot.base+REVIEW+"api/"+challenge+"/discovery"
@@ -791,7 +823,7 @@ def review(pilot, ref, card, scenarios, lab, since):
           WHERE challenge_id='{challenge}' AND ordinal IN (1,{personal},{reserved}))
     """)=="t","Attivita su una colonna locale")
     traffic(root,pilot.sample,records,progress["since"],scenarios["probe"])
-    check(root,cfg)
+    check(root,cfg,owner=owner)
     proof = {"esterna","attesa","due_finestre","ripresa_catalogo","alternativa_visibile","decisione_esterna","adozione",
              "offerta_verificata","pagina_attiva","generica","lessico","recinto_catalogo",
              "personale","riservata","specifica"}
@@ -799,4 +831,4 @@ def review(pilot, ref, card, scenarios, lab, since):
 
 
 if __name__=="__main__":
-    serve(Path(sys.argv[1]))
+    serve(Path(sys.argv[-1]), *sys.argv[1:-1])
