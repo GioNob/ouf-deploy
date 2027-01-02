@@ -573,12 +573,19 @@ def tell_delivery(root, lab, analysis):
             SELECT concat_ws(' ', 'proposta', revision, c->>'State', 'invii', c->>'Dispatches', 'aperto', c->>'DispatchOpen',
                    'attesa', c->>'ServiceWait', 'rifiuti', c->>'Unexplained', 'guasti', c->>'ConsecutiveFailures',
                    'riprende', c->>'Due', 'rinvia', c->>'ResendAt', c->>'OwnerCause', c->>'Reasons', c#>>'{{Continuation,next,reasonCode}}') FROM h
-            UNION ALL (SELECT concat_ws(' ', 'tentativo', a.state, a.dispatch_state, a.owner_status, a.owner_code, a.admitted_at)
+            UNION ALL (SELECT concat_ws(' ', 'tentativo', a.state, a.dispatch_state, a.owner_status, a.owner_code, a.owner_due_reason, a.admitted_at)
               FROM h JOIN ouf_mcp.tool_attempt a ON a.idempotency_key=k OR a.idempotency_key LIKE '%:'||k
              ORDER BY a.admitted_at DESC LIMIT 4)
         """)
         for row in rows.splitlines():
-            print("Motivo Invio", row, flush=True)
+            print("Motivo Invio", row[:300], flush=True)
+        reads = lab.lab_query(root,"onboarding","""
+            SELECT concat_ws(' ', 'lettura', binding_ref, resource_key, attempts, last_code, paused, retry_at, fence IS NOT NULL)
+              FROM ouf_onboarding.api_fetch_recovery WHERE last_code IS NOT NULL OR fence IS NOT NULL
+             ORDER BY retry_at DESC NULLS LAST LIMIT 6
+        """)
+        for row in reads.splitlines():
+            print("Motivo Invio", row[:300], flush=True)
     except Exception as error:
         print("Motivo Invio non leggibile", type(error).__name__, flush=True)
 
