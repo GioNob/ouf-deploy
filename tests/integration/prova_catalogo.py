@@ -661,6 +661,10 @@ def review(pilot, ref, card, scenarios, lab, since):
                 item["decision"] = cmd
             pilot.remember()
         res = pilot.ths.send(req.url,req.method,headers=headers,data=req.post_data_buffer,expected=range(400,600))
+        if res.status_code >= 400:
+            try: code = re.fullmatch("[A-Z0-9_]{1,80}",str(res.json().get("code")))[0]
+            except (ValueError,TypeError,AttributeError): code = "senza codice"
+            print("Motivo Scheda",req.method,urlsplit(req.url).path.rsplit("/",1)[-1][-24:],res.status_code,code,flush=True)
         if saving and res.status_code==200:
             card = pilot.card(ref)["card"]
             saved_exclusion(pilot,card,res.json())
