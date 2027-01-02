@@ -125,6 +125,26 @@ def initial(base, role, directory, observe, issue):
     require(tx["initial"] and identity.validate(row, leaf, keyfile) == tx["new"], "Prima emissione")
 
 
+def waiting(job):
+    """Name the renewals that are waiting: fixed labels only, never a value."""
+    from tools.site_profile import renewal_state
+    name = job.name
+    try:
+        profile = load(job)
+        rows = [("profilo", Path(profile["credential"]).parent.parent/"renewals"/name)]
+        rows += [(member, renewal_state.record(profile, member)) for member in sorted(profile["files"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    for member, path in rows:
+        try:
+            row = load(path)
+            if row["state"] != renewal_state.CURRENT and row["reason"] in renewal_state.REASONS:
+                print("Motivo Rinnovo", name[7:-5], member.replace("/", "-"), row["state"], row["reason"],
+                      round(row["delay"]), flush=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
 def refresh(out, *, quiet=False, installed=None):
     files = load(out/"d213.json")["access"]["files"]
     paths = sorted(out.glob("tokens-*.json"))
@@ -136,7 +156,10 @@ def refresh(out, *, quiet=False, installed=None):
             print("Token",path.stem,flush=True)
         result = renew.main((installed or out)/path.name, files[path.name])
         require(result in (0, 75), path.name)
-        pending |= result == 75
+        if result == 75:
+            pending = True
+            if not quiet:
+                waiting(path)
     if pending:
         raise TimeoutError
 

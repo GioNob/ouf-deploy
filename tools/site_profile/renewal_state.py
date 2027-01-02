@@ -19,6 +19,9 @@ import time
 
 CURRENT, WAITING, REFUSED, REQUESTING = "CURRENT", "WAITING", "REFUSED", "REQUESTING"
 DELAYS = (5, 15, 60, 120, 300)
+# Also a refusal is probed again well before a 900 s token expires: a local check
+# can be wrong for an instant, and nobody has to come and wake the service.
+REFUSAL = 300
 REASONS = {
     "OK": "aggiornato",
     "IN_FLIGHT": "richiesta iniziata, esito ancora incerto",
@@ -158,10 +161,10 @@ def transition(path, inputs, work, intact):
             return True
 
         now = clock()
-        base = 3600 if failure.refused else DELAYS[min(failures, len(DELAYS)-1)]
+        base = REFUSAL if failure.refused else DELAYS[min(failures, len(DELAYS)-1)]
         delay = base * random.uniform(.85, 1.15)
-        if not failure.refused and pending["exp"] > now[0]:
-            delay = min(delay, max(5, (pending["exp"]-now[0])/3))
+        if pending["exp"] > now[0]:
+            delay = min(delay, max(30 if failure.refused else 5, (pending["exp"]-now[0])/3))
         after = failure.after if math.isfinite(failure.after) else 0
         state = REFUSED if failure.refused else WAITING
         save(path, stamp(state, failure.reason, max(after, delay), now, since,

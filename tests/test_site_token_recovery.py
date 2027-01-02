@@ -69,11 +69,11 @@ class Recovery(unittest.TestCase):
         self.advance(300)
         self.recover()
 
-    def test_hourly_refusal_single_updated_warning_and_input_change(self):
+    def test_spaced_refusal_single_updated_warning_and_input_change(self):
         self.call.side_effect = state.Retry("DENIED", refused=True)
         self.step()
         initial = self.row()
-        for delta in (5, 3450, 140):
+        for delta in (5, 200, 90):
             self.advance(delta)
             self.step()
         self.assertEqual(self.call.call_count, 1)
@@ -117,6 +117,47 @@ class Recovery(unittest.TestCase):
             response.code, response.headers = status, {}
             with self.assertRaises(error):
                 renewal.GrantErrors().https_response(None, response)
+
+    def test_a_refusal_is_probed_again_before_the_token_expires(self):
+        # 02/01/2027: one wrong local check stopped a role for 48 minutes, token 900 s.
+        for life in (900, 300):
+            with self.subTest(life=life):
+                self.path.unlink(missing_ok=True)
+                self.call.side_effect = None
+                self.call.return_value = (self.now[0], self.now[0]+life, 45, [])
+                self.assertTrue(self.step())
+                expires = self.now[0]+life
+                self.advance(46)
+                self.call.side_effect = state.Retry("CONFIG", refused=True)
+                self.assertFalse(self.step())
+                self.assertEqual(self.row()["state"], state.REFUSED)
+                self.advance(self.row()["delay"])
+                self.assertLess(self.now[0], expires-60)
+                self.recover()
+
+    def test_folders_are_checked_only_inside_the_turn(self):
+        # The neighbour publishing a token changes the folder: outside the turn the
+        # protected check reads it as tampering, and refuses the whole role.
+        from tools.site_profile import renew
+        self.profile.update(files={"policy": "read"}, gid=1, ca="ca")
+        with patch.object(renew, "directory", side_effect=renewal.Permanent("INTEGRITY_UNPROVEN")) as check:
+            with state.locked(state.record(self.profile, "@client")):
+                self.assertEqual(renew.refresh(self.profile), 75)
+                check.assert_not_called()
+            self.assertFalse(self.path.exists())
+            with patch.object(renewal, "metadata", return_value=None):
+                self.assertEqual(renew.refresh(self.profile), 75)
+            check.assert_called_once()
+        self.assertEqual((self.row()["state"], self.row()["reason"]), (state.REFUSED, "CONFIG"))
+
+    def test_waiting_renewals_are_named_without_values(self):
+        self.call.side_effect = state.Retry("CONFIG", refused=True)
+        self.step()
+        job = self.base/"tokens-control.json"
+        job.write_text(json.dumps(dict(self.profile, files={"policy": "private"})))
+        with redirect_stdout(StringIO()) as output:
+            foundation.waiting(job)
+        self.assertEqual(output.getvalue(), "Motivo Rinnovo control policy REFUSED CONFIG 300\n")
 
     def test_concurrent_workers_and_interrupted_reply(self):
         entered, release = threading.Event(), threading.Event()

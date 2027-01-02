@@ -795,7 +795,8 @@ class Access(unittest.TestCase):
                 self.assertEqual(gid, job["gid"])
                 path.mkdir(exist_ok=True)
             with patch.object(renew, "directory", side_effect=create), \
-                    patch.object(renew.ssl, "create_default_context", side_effect=StopIteration):
+                    patch.object(renew.ssl, "create_default_context", side_effect=StopIteration), \
+                    patch("tools.site_profile.renewal.cycle", side_effect=lambda p, c, guard, prepare: prepare()):
                 for _ in range(2):
                     with self.assertRaises(StopIteration):
                         renew.refresh(dict(job, directory=str(base)))

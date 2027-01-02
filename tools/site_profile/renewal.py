@@ -100,7 +100,7 @@ def attempt(profile, member, scope, context, check_profile, setup_error=None):
 
     def inputs():
         # No secret-derived identifiers. An atomic replacement or a permission
-        # change is enough to wake a refused identity before the hourly probe.
+        # change is enough to wake a refused identity before its next probe.
         return state.fingerprint([profile, metadata(profile["credential"]), metadata(profile["ca"])])
 
     def files():
@@ -177,12 +177,20 @@ def attempt(profile, member, scope, context, check_profile, setup_error=None):
                             lambda row: not setup_error and row.get("files") == files())
 
 
-def cycle(profile, context, check_profile, setup_error=None):
+def cycle(profile, context, check_profile, prepare=None):
     # An explicit invalid_client applies to every scope of this credential.
     # Serialize just this role so that a second worker cannot start another
     # scope while the first is recording the refusal.
     try:
         with state.locked(state.record(profile, "@client")):
+            setup_error = None
+            # Only inside the turn: a token that another worker is publishing changes
+            # the folder, and the protected check would take it for tampering.
+            if prepare:
+                try:
+                    context = prepare()
+                except Retry as exc:
+                    setup_error = exc
             return run_members(profile, context, check_profile, setup_error)
     except OSError:
         return 75

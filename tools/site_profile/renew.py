@@ -118,16 +118,18 @@ def refresh(profile, check_profile=lambda: True):
     from tools.site_profile import renewal
     base, gid = Path(profile["directory"]), profile["gid"]
     names = token_directories(profile["files"], profile.get("directories", []))
-    try:
-        directory(base, gid)
-        for name in names:
-            directory(base / name, gid)
-        context = ssl.create_default_context(cafile=profile["ca"])
-    except OSError:
-        return renewal.cycle(profile, None, check_profile, renewal.Retry("STORAGE"))
-    except (ValueError, renewal.Permanent):
-        return renewal.cycle(profile, None, check_profile, renewal.Retry("CONFIG", refused=True))
-    return renewal.cycle(profile, context, check_profile)
+
+    def prepare():
+        try:
+            directory(base, gid)
+            for name in names:
+                directory(base / name, gid)
+            return ssl.create_default_context(cafile=profile["ca"])
+        except OSError:
+            raise renewal.Retry("STORAGE") from None
+        except (ValueError, renewal.Permanent):
+            raise renewal.Retry("CONFIG", refused=True) from None
+    return renewal.cycle(profile, None, check_profile, prepare)
 
 
 def initial_days(access):
