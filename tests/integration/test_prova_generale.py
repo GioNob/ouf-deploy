@@ -2121,6 +2121,14 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(logs["retries"], {"row-model notification waiting HTTP_503":1,
                                            "OntoPiA publication not ready ONTOPIA_PIN_CHANGED":1})
         self.assertNotIn("PRIVATE", json.dumps(logs))
+        raw = ('{"message":"CSV_RUN_RESPONSE phase=CHECKING stage=CHECKING service=Ingestion/UDP status=409 code=SOURCE_REQUEST_REJECTED"}\n'
+               'WARN CSV_RUN_HELD phase=CHECKING reason=CSV_INCOMPATIBLE action=CHECK_REFUSAL\n'
+               'WARN CSV_RUN_HELD phase=CHECKING reason=private.host.example\nWARN CSV_RUN_HELD source=PRIVATE')
+        logs = ci.safe_logs(raw, "onboarding")
+        self.assertEqual(logs["steps"], {
+            "CSV_RUN_RESPONSE phase=CHECKING stage=CHECKING service=Ingestion/UDP status=409 code=SOURCE_REQUEST_REJECTED":1,
+            "CSV_RUN_HELD phase=CHECKING reason=CSV_INCOMPATIBLE":1, "CSV_RUN_HELD phase=CHECKING":1})
+        self.assertNotIn("private", json.dumps(logs).lower())
         raw = ('{"level":"WARN","msg":"CSV_PUBLISHED_LINK_LOST","cause":"READ_ADMISSION_WAIT"}\n'
                'WARN CSV_PUBLISHED_LINK_LOST cause=ANSWER_SHAPE\nWARN CSV_PUBLISHED_LINK_LOST cause=Private.Value\n'
                'WARN csv worker entry ended reason="authorization denied"')

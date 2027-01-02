@@ -89,6 +89,10 @@ RETRIES = re.compile(r"(row-model catalog not ready|OntoPiA publication not read
 WARNINGS = re.compile(r'"?(CSV_PUBLISHED_LINK_LOST|CSV_PROPOSAL_WAITING|csv worker entry ended)"? *,? *"?(?:cause|reason)"?[=:]'
                       r'"?([A-Z][A-Z0-9_]{2,80}|authorization denied)(?![A-Za-z0-9_.])')
 
+# Onboarding's background publication: closed names and a status, so that a stop says which service answered what.
+STEPS = re.compile(r"(?<![A-Z_])(CSV_(?:RUN_RESPONSE|RUN_HELD|RUN_REQUEST_REFUSED|REFUSAL)"
+                   r"(?: (?:phase|stage|service|recipient|operation|status|code|reason)=[A-Za-z0-9_/]{1,60}(?![^\s\"]))+)")
+
 
 def refusals(lines):
     found = Counter()
@@ -164,6 +168,7 @@ def safe_logs(lines, role=None):
                 functions=sorted(set(FUNCTION.findall(lines))), refusals=refusals(lines),
                 checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:],
                 warnings=dict(Counter(" ".join(row) for row in WARNINGS.findall(lines))),
+                steps=dict(Counter(STEPS.findall(lines))),
                 retries=dict(Counter(" ".join(row) for row in RETRIES.findall(lines))))
 
 
