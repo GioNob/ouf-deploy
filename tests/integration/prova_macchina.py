@@ -1,7 +1,7 @@
 """D-237/D-238, solo macchine e consegne sintetiche. Python >= 3.11.
 
 Usare --lavoro DIR (o OUF_VM) fuori Git, un banco per directory.
-modello [--variante laboratorio|ricerca-esterna|produzione-locale] > parametri.json
+modello [--variante laboratorio|ricerca-esterna|produzione-locale|prova-actions] > parametri.json
 immagine [--motore hyperv]
 crea --minima | --consegna DIR   (Hyper-V richiede --switch interno con DHCP)
 Ripetere --variante su crea. Custodia manuale salvo --custode-sintetico.
@@ -14,10 +14,12 @@ stato, diagnosi, distruggi
 La verifica misura l'istante di prima osservazione positiva. Lanciarla subito.
 Per QEMU la macchina sintetica usa DHCP 10.0.2.15/24 e l'account di prova
 ouf-lab è riservato. La consegna completa deve includere il checkout con
-tests/integration. L'installatore deve poter operare senza uscita Internet.
+tests/integration. Solo prova-actions richiede Internet filtrata e identificativi
+su modello e crea. Eseguire prepara-azioni prima di installa. Dopo la prima
+attesa osservare systemd, anche con installa --stacca-durante iam.
 """
 import argparse
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import json
 import math
@@ -37,7 +39,7 @@ from macchina_motori import Qemu, HyperV, require
 
 PHASES = ("pacchetti utenti docker reti autorita materiali distinta deposito certificati "
           "etcd gateway a2 runner banche iam proxy control moduli lettori catalogo apertura caddy avvio salute").split()
-COMMANDS = "immagine crea installa riavvia stacca aggiorna ritorno copia verifica collaudo diagnosi distruggi".split()
+COMMANDS = "immagine crea prepara-azioni installa riavvia stacca aggiorna ritorno copia verifica collaudo diagnosi distruggi".split()
 STATES = "nuova immagine creazione avvio pronta installazione taglio spenta attesa verifica verificata distrutta".split()
 ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           24: "onboarding", 25: "semantic", 26: "udp", 27: "ingestion", 28: "mcp",
@@ -46,7 +48,7 @@ ERRORS = {20: "systemd", 21: "avvio", 22: "https-moduli", 23: "postgres",
           35: "registro ouf-rilasci", 36: "istanza e catalogo con ACK", 37: "stato e incidenti Gateway",
           38: "Attesa sincronizzazione orologio", 39: "porta dei cataloghi dal vivo"}
 MOTORS = {"qemu": Qemu, "hyperv": HyperV}
-VARIANTS = ("laboratorio", "ricerca-esterna", "produzione-locale")
+VARIANTS = ("laboratorio", "ricerca-esterna", "produzione-locale", "prova-actions")
 VOTES = {"iam", "human-bootstrap", "human-active", "a2-draft", "a2-created", "a2-live",
          *("rilascio-"+k for k in ("banche", "bootstrap", "onboarding", "gateway",
                                    "semantic", "udp", "ingestion", "mcp", "apertura"))}
@@ -124,7 +126,17 @@ def diagnosis(value):
                         for k,v in row.get("stopped", {}).items() if k in ROLES})
 
 
-def model(variant):
+def selection(args):
+    fields = (args.repository, args.repository_id, args.environment_id, args.reviewer_id)
+    if args.variante != "prova-actions":
+        require(all(value is None for value in fields))
+        return None
+    require(all(fields))
+    return dict(repository=args.repository, branch="main", repositoryId=args.repository_id,
+                environmentId=args.environment_id, reviewerIds=args.reviewer_id)
+
+
+def model(variant, deploy=None):
     from scripts.a5 import consegna, parametri
     lab = consegna.model()
     catalog = consegna.read(consegna.CATALOG_DEFAULTS)["example"]
@@ -133,14 +145,21 @@ def model(variant):
         from prova_generale import catalog_parameters
         # The rehearsal bridge overlaps the VM's own DNS peer.
         catalog = dict(catalog_parameters(), bridge=catalog["bridge"])
-    production = variant == "produzione-locale"
+    actions = variant == "prova-actions"
+    require(actions == (deploy is not None))
+    production = actions or variant == "produzione-locale"
     p = parametri.template(consegna.normalized(lab), "produzione" if production else "laboratorio", catalog)
     if production:
         # Completare il modello ufficiale con i soli dati sintetici del banco.
         p.update({k:v for k,v in lab.items() if p[k] == ""})
-        p.update(custode=guest.CUSTODIAN, runner=False,
-                 deploy=dict(lab["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
+        p["custode"] = guest.CUSTODIAN
         p["tls"].update(guest.SUPPLIED)
+        if actions:
+            require(deploy["repository"].casefold() != lab["deploy"]["repository"].casefold())
+            p.update(deploy=deploy, runner=True, decisionRef="lab/D-254")
+            p["liveCatalog"]["resolver"] = guest.PUBLIC_DNS
+        else:
+            p.update(runner=False, deploy=dict(lab["deploy"], repositoryId=2, environmentId=3, reviewerIds=[4]))
     p.update(address="10.0.2.15/24", dnsName="banco.vm.test")
     return consegna.normalized(p)
 
@@ -153,6 +172,11 @@ def parser():
     create = commands.add_parser("crea")
     for sub in (commands.add_parser("modello"), create):
         sub.add_argument("--variante", choices=VARIANTS, default="laboratorio")
+        sub.add_argument("--repository")
+        sub.add_argument("--repository-id", type=int)
+        sub.add_argument("--environment-id", type=int)
+        sub.add_argument("--reviewer-id", type=int, action="append")
+    commands.add_parser("prepara-azioni")
     media = create.add_mutually_exclusive_group(required=True)
     media.add_argument("--minima", action="store_true")
     media.add_argument("--consegna", type=Path)
@@ -232,9 +256,13 @@ class Bench:
     def create(self, args):
         require(16 <= args.disco <= 16384 and 1024 <= args.porta <= 65535)
         dns, root = "banco.vm.test", "-"
+        deploy = selection(args)
+        actions = deploy is not None
+        if actions:
+            require(not args.custode_sintetico and not args.switch)
         production = args.variante == "produzione-locale"
         research = args.variante == "ricerca-esterna"
-        if production or research or args.custode_sintetico:
+        if production or research or actions or args.custode_sintetico:
             require(args.consegna and self.s["motor"] == "qemu")
             pin = hashlib.sha256((args.consegna/"SHA256SUMS").read_bytes()).hexdigest()
         if args.consegna:
@@ -245,11 +273,18 @@ class Bench:
             require(re.fullmatch("/[A-Za-z0-9_./-]+", root) and ".." not in root.split("/"))
             if self.s["motor"] == "qemu":
                 require(cfg["address"] == "10.0.2.15/24")
-            if production or research:
+            if production or research or actions:
                 from scripts.a5 import consegna
                 p = consegna.parameters(args.consegna/consegna.PARAM)
                 with open(os.devnull, "w") as quiet, redirect_stderr(quiet):
-                    require(consegna.encode(p) == consegna.encode(model(args.variante)))
+                    require(consegna.encode(p) == consegna.encode(model(args.variante, deploy)))
+                if actions:
+                    # Controllo A5 integrale, incluse rotte, a2Base, servizi, sorgenti e runner.
+                    with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
+                        consegna.build(args.consegna.resolve())
+                    require(self.s["catalogs"] is True and root == "/srv/"+p["generation"])
+                    guest.actions_site(cfg, p, args.consegna)
+                    self.s["deploy"] = deploy
             if production:
                 guest.production_site(cfg, p, guest.read(args.consegna/"servizi.json"))
             elif research:
@@ -257,7 +292,7 @@ class Bench:
                 require(self.s["catalogs"] is True and cfg["custodian"] == "laboratorio"
                         and root == "/srv/"+p["generation"])
                 configuration(guest.read(args.consegna/"ingressi/sito.json"), p)
-            else:
+            elif not actions:
                 if args.custode_sintetico:
                     require(cfg["custodian"] == "laboratorio")
                 params = args.consegna/"ingressi/parametri.json"
@@ -267,7 +302,7 @@ class Bench:
                     require(p["ambiente"] == "laboratorio" and p.get("liveCatalog", {}).get("uplink") != UPLINK)
         args.ram = args.ram or (3072 if args.minima else 16384)
         require(2048 <= args.ram <= 262144 and args.ram % 1024 == 0)
-        if production or research or args.custode_sintetico:
+        if production or research or actions or args.custode_sintetico:
             self.s.update(synthetic=args.custode_sintetico, mediaPin=pin)
         self.s["variant"] = args.variante
         self.save(state="creazione", dns=dns, root=root, port=args.porta, ram=args.ram,
@@ -283,6 +318,13 @@ class Bench:
         boot = self.vm.boot(previous=s["boot"])
         require(boot not in s["past"])
         if s["event"] == "installa":
+            if s.get("variant") == "prova-actions":
+                previous = s["boot"]
+                s["boot"] = boot
+                try:
+                    require(self.action("riscontro-iam") == s["iamWitness"])
+                finally:
+                    s["boot"] = previous
             self.save(state="installazione", boot=boot, cutPhase=s["target"],
                       cuts=[*s.get("cuts", []), s["target"]], target=None)
         elif s["event"] == "riavvia":
@@ -298,19 +340,28 @@ class Bench:
 
     def install(self, phase):
         s = self.s
+        actions = s.get("variant") == "prova-actions"
+        if actions:
+            require(s.get("prepared") and (phase is None or phase == "iam" and s["state"] == "installazione"))
         if s["state"] == "pronta":
             require(s["mode"] != "minima" or phase in (None, "deposito"))
             self.save(state="installazione", target=phase)
         if phase and not s["target"]:
             require(s["mode"] == "completa" and phase not in s.get("cuts", []))
-            self.save(target=phase)
-        require(not phase or phase == s["target"])
-        target = s["target"]
-        code, value = self.vm.ssh("installa", phase=target or "-", cut=self.cut if target else None, timeout=7200)
+            if not actions:
+                self.save(target=phase)
+        require(not phase or not s["target"] or phase == s["target"])
+        target = s["target"] or phase
+        if actions and target:
+            witness = self.action("riscontro-iam")
+            require(re.fullmatch("[a-f0-9]{64}", witness) and s.get("iamWitness", witness) == witness)
+            self.save(iamWitness=witness, target=target)
+        code, value = self.vm.ssh("installa", phase=target or "-", cut=self.cut if target else None,
+                                  timeout=9500 if actions and not target else 7200)
         if s["state"] == "spenta":
             self.recover()
             return 0
-        if code == 255 and s.get("synthetic"):
+        if code == 255 and (s.get("synthetic") or actions):
             # SSH transport failure. No vote, cut or progress inferred.
             return 75
         if code == 75:
@@ -335,7 +386,7 @@ class Bench:
         while True:
             phase = "aggiornata" if s.get("event") == "aggiorna" or s.get("updates") else "-"
             code, value = self.vm.ssh("verifica", phase=phase, timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
-            if code == 0 and s.get("variant") == "ricerca-esterna" and value.split()[2:] == ["attesa"]:
+            if code == 0 and s.get("variant") in ("ricerca-esterna", "prova-actions") and value.split()[2:] == ["attesa"]:
                 code = 39
             if code == 0:
                 digest, uptime, *states = value.split()
@@ -393,11 +444,16 @@ class Bench:
             else:
                 require(state == "avvio" and args.minima == (s["mode"] == "minima")
                         and args.variante == s.get("variant", "laboratorio")
-                        and args.custode_sintetico == s.get("synthetic", False))
+                        and args.custode_sintetico == s.get("synthetic", False)
+                        and selection(args) == s.get("deploy"))
             self.save(state="pronta", boot=self.vm.boot())
         elif state in ("spenta", "attesa"):
             require(cmd == s["event"])
             self.recover()
+        elif cmd == "prepara-azioni":
+            require(state == "pronta" and s.get("variant") == "prova-actions")
+            self.action(cmd, timeout=3600)
+            self.save(prepared=True)
         elif cmd == "installa":
             require(state in ("pronta", "installazione"))
             return self.install(args.stacca_durante)
@@ -491,7 +547,7 @@ def action_diagnosis(bench, summary):
 
 
 def installation_diagnosis(bench, summary):
-    if summary["comando"] == "installa" and bench.s.get("synthetic") and "boot" in bench.s:
+    if summary["comando"] == "installa" and (bench.s.get("synthetic") or bench.s.get("variant") == "prova-actions") and "boot" in bench.s:
         try:
             rc, value = bench.vm.ssh("diagnosi", timeout=30)
             if rc == 0:
@@ -506,7 +562,7 @@ def main(argv=None, engines=MOTORS):
     try:
         if args.command == "modello":
             from scripts.a5 import consegna
-            print(consegna.encode(model(args.variante)).decode(), end="")
+            print(consegna.encode(model(args.variante, selection(args))).decode(), end="")
             return 0
         require(args.lavoro)
         work = args.lavoro.resolve()
@@ -517,7 +573,7 @@ def main(argv=None, engines=MOTORS):
                 return 0
             if args.command == "diagnosi":
                 summary = report(bench.s)
-                if bench.s.get("synthetic") and "boot" in bench.s:
+                if (bench.s.get("synthetic") or bench.s.get("variant") == "prova-actions") and "boot" in bench.s:
                     try:
                         rc, value = bench.vm.ssh("diagnosi", timeout=30)
                         require(rc == 0)

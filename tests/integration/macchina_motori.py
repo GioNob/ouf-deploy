@@ -9,9 +9,12 @@ import shlex
 import shutil
 import signal
 import subprocess as sp
+import sys
 import threading
 import time
 import uuid
+
+from rete_actions import filtered_qemu
 
 from scripts.a5.diagnostics import MESSAGES, POINT, STOP_LINE, UNIT
 from scripts.a5.local_a2 import CODE, CONTEXT
@@ -78,7 +81,7 @@ class Engine:
         variant = s.get("variant", "laboratorio")
         synthetic = s.get("synthetic", False)
         require(type(synthetic) is bool)
-        local = synthetic or variant in ("produzione-locale", "ricerca-esterna")
+        local = synthetic or variant in ("produzione-locale", "ricerca-esterna", "prova-actions")
         if local:
             require(isinstance(self, Qemu) and s["mode"] == "completa")
         command = shlex.join(["sudo", "-n", "python3", "-I", "-B", "-", action, s["mode"],
@@ -96,6 +99,15 @@ class Engine:
                 p.stdin.write(GUEST)
                 p.stdin.close()
                 line = p.stdout.readline(1 << 20).strip()
+                if variant == "prova-actions" and cut and action == "installa":
+                    if not line:
+                        return p.wait(), ""
+                    if line != b"ARMATO":
+                        return 2, ""
+                    print("Osservatore IAM armato", file=sys.stderr, flush=True)
+                    if p.stdout.readline(128) != b"TAGLIO\n":
+                        return p.wait(), ""
+                    line = b"TAGLIO"
                 if cut and line == b"TAGLIO" and p.poll() is None:
                     cut()
                     return 0, ""
@@ -185,6 +197,67 @@ WantedBy=multi-user.target
     cloud["runcmd"].append(["systemctl", "enable", "--now", "banco-ricerca.path", "banco-ricerca.service"])
 
 
+def actions_cloud(folder, cloud, port, delivery):
+    from scripts.a5 import consegna
+    # Account per la sola registrazione. Il banco conserva la sua console separata.
+    pin = consegna.contract.digest(consegna.read(delivery/"ingressi/a2Base.json"))
+    run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "registra", "-f", folder/"registra")
+    cloud["users"].append(dict(name="ouf-registra", shell="/bin/bash", lock_passwd=True,
+        ssh_authorized_keys=["restrict "+(folder/"registra.pub").read_text().strip()],
+        sudo="ALL=(root) NOPASSWD:NOSETENV: /usr/bin/python3 -I -B "
+             "/opt/ouf-lab-deploy/scripts/a5/services.py runner /opt/ouf-lab-media/servizi.json "+pin))
+    path = folder.resolve().as_posix()
+    require(not any(c in path for c in '\n\r"\\%$'))
+    (folder/"ssh_config").write_text(f"""Host ouf-prova
+    User ouf-lab
+    IdentityFile "{path}/client"
+Host ouf-registra
+    User ouf-registra
+    IdentityFile "{path}/registra"
+Host ouf-prova ouf-registra
+    HostName 127.0.0.1
+    Port {port}
+    HostKeyAlias banco
+    HostKeyAlgorithms ssh-ed25519
+    UserKnownHostsFile "{path}/known"
+    GlobalKnownHostsFile none
+    IdentitiesOnly yes
+    IdentityAgent none
+    ForwardAgent no
+    StrictHostKeyChecking yes
+    BatchMode yes
+    UpdateHostKeys no
+""")
+    # consegna.py runner invoca ssh per nome e non accetta -F. PATH solo per quel comando.
+    tools = folder/"bin"
+    tools.mkdir(mode=0o700)
+    wrapper = tools/"ssh"
+    wrapper.write_text("#!/bin/sh\nexec /usr/bin/ssh -F "+shlex.quote(path+"/ssh_config")+' "$@"\n')
+    wrapper.chmod(0o700)
+    # Il seed interroga direttamente il peer. Al completamento della macchina
+    # e dopo ogni boot ripristinare il resolver pubblico del profilo.
+    for suffix, body in (("path", """[Path]
+PathExists=/opt/ouf-lab-media/macchina.pronta
+[Install]
+WantedBy=multi-user.target
+"""), ("service", """[Unit]
+ConditionPathExists=/opt/ouf-lab-media/macchina.pronta
+After=network-online.target
+Wants=network-online.target
+Before=ouf-salvataggio-ripresa.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I -B /root/banco-guest.py resolver
+[Install]
+WantedBy=multi-user.target
+""")):
+        cloud["write_files"].append(dict(path="/etc/systemd/system/banco-resolver."+suffix,
+                                        permissions="0644", content=body))
+    cloud["runcmd"].append(["systemctl", "enable", "banco-resolver.service"])
+    cloud["runcmd"].append(["systemctl", "enable", "--now", "banco-resolver.path"])
+
+
 class Qemu(Engine):
     def image(self):
         image = self.work/IMAGE
@@ -222,13 +295,12 @@ class Qemu(Engine):
                      users=[dict(name="ouf-lab", shell="/bin/bash", lock_passwd=True,
                                  sudo="ALL=(ALL) NOPASSWD:ALL",
                                  ssh_authorized_keys=[(f/"client.pub").read_text().strip()])])
-        if self.s.get("synthetic") or self.s.get("variant") in ("produzione-locale", "ricerca-esterna"):
+        if self.s.get("synthetic") or self.s.get("variant") in ("produzione-locale", "ricerca-esterna", "prova-actions"):
             # This seed is private to the disposable VM. cloud-init regenerates
             # /etc/hosts on every boot, so supply the local names at its source.
             cfg = json.loads((delivery/"macchina.json").read_bytes())
             site = json.loads((delivery/"ingressi/sito.json").read_bytes())
             svc = json.loads((delivery/"servizi.json").read_bytes())
-            import sys
             sys.path.insert(0, str(A5.parents[1]))
             from scripts.a5.consegna import local_hosts
             entries = local_hosts(cfg, site, svc)
@@ -241,6 +313,8 @@ class Qemu(Engine):
             lab_clock(cloud)
             if os.environ.get("OUF_RUNNER_MEMORIA_MIB"):
                 small_cache(cloud)
+            if self.s.get("variant") == "prova-actions":
+                actions_cloud(f, cloud, self.s["port"], delivery)
             if self.s.get("variant") == "ricerca-esterna":
                 research_catalog(cloud)
             # QEMU ricrea il processo a ogni connessione anche dopo un taglio.
@@ -265,13 +339,17 @@ class Qemu(Engine):
     def start(self, prepare=False):
         s = self.s
         net = "user,model=virtio-net-pci,ipv6=off,"
-        if not prepare:
+        actions = s.get("variant") == "prova-actions"
+        if actions:
+            require(not prepare and s["mode"] == "completa" and s["synthetic"] is False
+                    and not os.getenv("OUF_RUNNER_MEMORIA_MIB") and 1024 <= s["port"] <= 65535)
+        elif not prepare:
             net += "restrict=on,"
         net += f"hostfwd=tcp:127.0.0.1:{s['port']}-:22"
-        if s.get("synthetic") or s.get("variant") in ("produzione-locale", "ricerca-esterna"):
+        if s.get("synthetic") or s.get("variant") in ("produzione-locale", "ricerca-esterna", "prova-actions"):
             helper = shlex.quote(str(self.folder.absolute()/"host-clock.py")).replace(",", ",,")
             net += ",guestfwd=tcp:10.0.2.100:9123-cmd:/usr/bin/python3 -I -B "+helper
-        run("qemu-system-x86_64", "-daemonize", "-pidfile", self.folder/"pid",
+        args = ("-daemonize", "-pidfile", self.folder/"pid",
             "-uuid", str(uuid.UUID(s["id"])),
             "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", str(s["ram"]),
             # Free guest pages go back to the host, which on GitHub has no more memory than the guest.
@@ -280,7 +358,11 @@ class Qemu(Engine):
             "-drive", "file=guest.qcow2,if=virtio,format=qcow2,cache=none",
             "-drive", "file=seed.img,if=virtio,format=raw,readonly=on",
             "-drive", "file=consegna.iso,if=virtio,format=raw,readonly=on",
-            "-nic", net, cwd=self.folder)
+            "-nic", net)
+        if actions:
+            run(*filtered_qemu(*args), cwd=self.folder)
+        else:
+            run("qemu-system-x86_64", *args, cwd=self.folder)
         if kept := os.environ.get("OUF_RUNNER_MEMORIA_MIB"):
             # The guest is as large as the hosted runner: the swap must take its cold pages, never the runner agent.
             # Protect the agent instead of limiting the guest, which would freeze it for whole seconds.
