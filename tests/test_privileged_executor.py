@@ -1939,7 +1939,7 @@ class RoundTrip(unittest.TestCase):
                 admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
                 self.assertEqual(first.record("load-image.receipt"), admission_receipt)
                 self.assertEqual([c.args[0] for c in image.engine.call_args_list],
-                                 ["GET", "GET", "POST", "GET"])
+                                 ["GET", "POST", "GET"])
 
                 if outcome == "unattempted":
                     with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \
