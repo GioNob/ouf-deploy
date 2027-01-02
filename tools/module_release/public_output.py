@@ -47,7 +47,7 @@ def private_frame(doc):
 
 
 def begin(profile, old, defaults):
-    _context.get()["private"] = private_profile(profile) or private_frame(old) or private_config(defaults)
+    _context.get()["private"] = "generation" in profile or private_profile(profile) or private_frame(old) or private_config(defaults)
 
 
 def observed_binding(name, doc, value):
@@ -88,6 +88,9 @@ def binding(name, value):
 
 
 def journal_binding(name, value):
+    if name in ("receipt.json", "return-receipt.json"):
+        from .operation import receipt_identity
+        value = receipt_identity(value)
     # Older full-frame journals can contain private inputs even if the source plan predates HMAC.
     if name == "baseline.private.json" and isinstance(value, dict):
         return observed_binding(["journal", name], value, value)

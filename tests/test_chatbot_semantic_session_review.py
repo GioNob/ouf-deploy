@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import os
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +47,7 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(m.ReadDenied,'PREDECESSOR_RECORD_CHANGED'):
             m.compile_review(p,records,{},123)
 
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Serve root per verificare proprietà e permessi dei file")
     def test_native_exclusive_private_review_and_readback_without_authority(self):
         p,records=fixture();value=self.compile(p,records)
         with tempfile.TemporaryDirectory(dir=ROOT)as tmp:

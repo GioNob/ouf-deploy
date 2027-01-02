@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler
 
 import test_contract
 from tools.semantic_registry_operational_owner_v2 import installation as install, core
-from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+from tools.semantic_registry_operational_owner_v2.guard import authenticator
 from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
 
 
@@ -88,7 +88,7 @@ def prepare(fixture, source_root, *, real_unit=False):
     human={'schema':install.HUMAN_SCHEMA,'reviewHash':core.digest(review),'authorityHash':hashlib.sha256(raw).hexdigest(),
            'decision':install.DECISION,'state':'ACTIVE','issuedAt':now,'expiresAt':now+900}
     human_path=fixture.write(signatures/'human.json',core.encoded(human))
-    verifier=DetachedAuthenticator(fixture.binding(fixture.trust),str(signatures),programs['openssl'])
+    verifier=authenticator(review['verification'],signatures)
     for role in('DEPLOYMENT_INTENT','FINAL_DEPLOYMENT_APPROVAL'):
         signer=ExistingEd25519Signer(fixture.binding(fixture.signing_key),'fixture-installer-key',verifier,
             {'role':role,'issuerRef':fixture.ctx['intentIssuerRef'],'installationRef':fixture.ctx['installationRef'],'entityRef':fixture.ctx['entityRef']})

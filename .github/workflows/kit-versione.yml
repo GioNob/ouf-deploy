@@ -1,0 +1,114 @@
+name: Kit per versione OUF
+on:
+  workflow_dispatch:
+  # A change to the kit itself must prove a real offline rebuild.
+  push:
+    branches-ignore: [main]
+    paths: ['tools/release_kit/**', 'scripts/ouf-kit.py', '.github/workflows/kit-versione.yml',
+            'tests/integration/prova_ci.py', 'scripts/a5/artifacts.py', 'tools/module_release/provenance.py',
+            'tests/test_release_kit_github.py']
+permissions: {}
+jobs:
+  registra:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sums: ${{ steps.seal.outputs.sums }}
+    steps:
+      - name: Riserva tempo per salvare lo stato e chiudere il kit
+        run: echo "OUF_COLLECTION_END=$(( $(date +%s) + 285*60 ))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepara la raccolta sul runner dedicato
+        run: |
+          set -eu
+          test "${{ runner.environment }}" = github-hosted
+          sudo install -d -m 700 /lab
+          sudo apt-get update -qq
+          sudo apt-get install -y openjdk-21-jdk-headless python3-yaml python3-requests python3-jsonschema
+          for tool in java javac; do
+            sudo update-alternatives --set "$tool" "/usr/lib/jvm/java-21-openjdk-amd64/bin/$tool"
+          done
+          df -h /
+      - name: Prova classificazione, arresto e ripresa con dati generati
+        env:
+          OUF_GITHUB_DEADLINE: ${{ runner.temp }}/test.github.deadline
+        run: /usr/bin/python3 -B -m unittest discover -s tests -p 'test_release_kit*.py'
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/github.deadline
+          key: ouf-wait-kit-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ouf-wait-kit-${{ github.run_id }}-
+      - name: Raccogli pubblicazioni D-213, SeaweedFS e snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          touch "$RUNNER_TEMP/github.deadline"
+          sudo --preserve-env=GH_TOKEN /usr/bin/python3 -I -B tools/release_kit/github_retry.py \
+            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -B tests/integration/prova_ci.py collect --server
+      - name: Registra dai commit della prova generale
+        run: |
+          sudo /usr/bin/python3 -I -B tools/release_kit/github_retry.py \
+            "$OUF_COLLECTION_END" "$RUNNER_TEMP/github.deadline" /usr/bin/python3 -I -B scripts/ouf-kit.py registra --lavoro /lab/work
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        timeout-minutes: 2
+        if: always()
+        with:
+          path: ${{ runner.temp }}/github.deadline
+          key: ouf-wait-kit-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Chiudi e misura
+        id: seal
+        run: |
+          set -eu
+          sudo /usr/bin/python3 -I -B scripts/ouf-kit.py chiudi --lavoro /lab/work --kit "$RUNNER_TEMP/kit"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/kit"
+          echo "sums=$(sha256sum "$RUNNER_TEMP/kit/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          du -sh "$RUNNER_TEMP/kit"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kit-${{ github.sha }}
+          path: ${{ runner.temp }}/kit/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+  verifica:
+    needs: registra
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: kit-${{ github.sha }}
+          path: ${{ runner.temp }}/kit
+      - name: Ricostruisci dal solo kit in un namespace senza rete
+        env:
+          SUMS: ${{ needs.registra.outputs.sums }}
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          cd "$RUNNER_TEMP/kit"
+          printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check
+          sha256sum --quiet --check SHA256SUMS
+          sudo unshare --net --mount --pid --fork --mount-proc --propagation private /bin/bash -eu <<'ISOLATED'
+          mount -t tmpfs tmpfs /run
+          ip link set lo up
+          store=$(mktemp -d)
+          echo '{}' > /run/kit.json
+          dockerd --config-file=/run/kit.json --data-root="$store" --bridge=none \
+            --iptables=false --ip6tables=false --ip-masq=false > /run/daemon.log 2>&1 &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true' EXIT
+          for i in {1..60}; do
+            docker info >/dev/null 2>&1 && break
+            kill -0 "$daemon"
+            sleep 1
+          done
+          env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/python3 -I -B ouf-kit.pyz verifica --kit . --prepara "$store-install"
+          ISOLATED

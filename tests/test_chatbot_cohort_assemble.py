@@ -19,7 +19,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
-OWNER=Path(os.environ.get('OUF_CHATBOT_ONBOARDING_ROOT',str(ROOT.parent/'onboarding-review-work')))
+OWNER=Path(os.environ.get('OUF_CHATBOT_ONBOARDING_ROOT',ROOT/'.pairwise/onboarding'))
+if not OWNER.is_dir():
+    raise unittest.SkipTest('Set OUF_CHATBOT_ONBOARDING_ROOT to the Onboarding checkout')
 PATHS=json.loads((ROOT/'tools/chatbot_file_cohort/source_paths.json').read_text())
 sys.path[:0]=[str(ROOT),str(ROOT/'tests')]+sorted({str((ROOT/path).parent)
     for path in PATHS.values() if not path.startswith('ouf-onboarding:')})

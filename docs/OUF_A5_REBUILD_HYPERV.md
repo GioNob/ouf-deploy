@@ -1,5 +1,12 @@
 # A5 — backup fuori VPS e ricostruzione su Hyper-V
 
+> **Superato per il ripristino fisico del sito nuovo.** Resta un riferimento per il laboratorio Hyper-V e gli inventari precedenti. Per la copia cifrata corrente seguire [Installare OUF](INSTALLARE_OUF.md#ricostruzione) e [il recupero fisico](OUF_CAPTURE_AND_REBUILD.md#dopo-la-perdita).
+
+Per una VM isolata mantenere `tls.profilo` su `interno` o lasciare i valori del
+modello con i nomi di prova. Per provare l'emissione usare solo un'autorità di prova.
+Prima di ripristinare una macchina pubblica leggere la
+[procedura di recupero ACME](OUF_A5_TLS_PUBBLICO.md#ripristino).
+
 A5/D-120 prova la ricostruzione di OUF su una VM locale e usa la distinta D-065 per stabilire che cosa deve essere disponibile fuori dal VPS. La VM proposta è Debian 13 generic amd64, generazione 2, 8 vCPU, 16 GiB di RAM fissa e VHDX dinamico da 200 GiB su D:. Adeguare lo spazio alla distinta effettiva prima della prova.
 
 D-120 colloca la prova dopo R3 v40 e il rilascio Semantic, con le finestre A3/A4.

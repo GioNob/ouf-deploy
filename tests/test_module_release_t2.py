@@ -25,7 +25,7 @@ from test_mcp_image_swap import bundle as mcp_artifact
 from test_module_install import Engine as InstallEngine, setup_profile
 from test_module_release_readiness_tls import make_certificates
 from test_module_release_ready_return import DeltaEngine
-from tools.module_release import frame, frame_spec, install_operation, operation, return_operation, transport
+from tools.module_release import dossier, frame, frame_spec, install_operation, operation, return_operation, transport
 from tools.module_release.contract import package
 
 
@@ -85,6 +85,7 @@ class T2Release(unittest.TestCase):
         self.key.write_bytes(os.urandom(32))
         self.files = {}
         self.enterContext(patch.object(frame_spec, "bind_facts", side_effect=self.bind_facts))
+        self.enterContext(patch.object(dossier, "mounted", side_effect=lambda bind: self.files[bind["source"]]))
 
     def directory(self, name):
         path = self.root / name
@@ -279,7 +280,7 @@ class T2Release(unittest.TestCase):
         self.enterContext(patch.object(gateway.operation, "package",
                                      side_effect=lambda profile, *_: (ci, gateway.bundle.verify(raw, ci, profile["values"]))))
         self.enterContext(patch.object(gateway.operation, "connect",
-                                     side_effect=lambda _: nullcontext((admin, "fixture-generation"))))
+                                     side_effect=lambda _: nullcontext((admin, dict(cid="fixture-generation", pid=1)))))
         self.enterContext(patch.object(gateway.store, "trusted", side_effect=lambda path, **_: path))
         self.enterContext(patch.object(gateway.store, "sync_dir"))
 

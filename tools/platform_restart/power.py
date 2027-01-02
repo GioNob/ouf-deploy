@@ -9,6 +9,7 @@ import stat
 import time
 import uuid
 
+from ..module_release import messages
 from .docker import GateHeld
 from .power_boot import SUPERVISOR, publish, secure_next_boot
 from .power_engine import InventoryDocker, PowerController, check_exit, frame, volatile, role
@@ -85,7 +86,7 @@ class Cycle:
         self.units = units
         raw = json.dumps(dict(containers=self.photo, units=units), indent=2, sort_keys=True).encode() + b"\n"
         self.state = dict(id=uuid.uuid4().hex, phase="stopping", hash=sha(raw), config=sha(canonical(self.cfg)),
-                          boot=self.boot, starts={}, java={}, since={r["cid"]: r["startedAt"] for r in rows})
+                          boot=self.boot, starts={}, since={r["cid"]: r["startedAt"] for r in rows})
         return raw
 
     @property
@@ -217,7 +218,7 @@ class Cycle:
                 try:
                     self.system.change("start", name)
                 except Held as exc:
-                    self.say(str(exc))  # final observation decides the outcome
+                    self.say(str(exc) + ". " + messages.describe(str(exc)))  # final observation decides the outcome
 
     def compare_units(self):
         self.restore_runners(self.system.snapshot())
@@ -282,7 +283,7 @@ class Cycle:
         if fresh:
             raw = self.capture(live, units)
         elif reboot:
-            self.state.update(starts={}, java={}, seen={}, runners=[])
+            self.state.update(starts={}, seen={}, runners=[])
         self.expected = {s["name"]: s for s in self.photo}
         rows = self.inventory(starting=not stop)
         ctl = PowerController(self, rows)
@@ -463,6 +464,10 @@ def stopped_on_purpose(directory, boot):
 
 def main(action):
     parser = argparse.ArgumentParser(allow_abbrev=False)
+    if action == "releases":
+        from .register import show
+        parser.add_argument("--json", action="store_true", help="stampa il registro in JSON")
+        return show(parser.parse_args().json)
     parser.add_argument("--prova", action="store_true")
     if action == "stop":
         mode = parser.add_mutually_exclusive_group()
@@ -522,12 +527,12 @@ def main(action):
         finally:
             os.close(fd)
     except BlockingIOError:
-        say("FERMO altra operazione in corso")
+        say("FERMO altra operazione in corso sulla piattaforma, attendere il completamento")
     except Held as exc:
-        say(f"FERMO {exc}")
+        say(f"FERMO {exc}. " + messages.describe(str(exc)))
     except KeyboardInterrupt:
         say("INTERROTTO si può riprendere o invertire il comando")
         return 130
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, re.error) as exc:
-        say(f"FERMO impossibile verificare dati o file locali ({type(exc).__name__})")
+        say(f"FERMO impossibile verificare i file locali di Power. Verificare formato e permessi della fotografia e del profilo")
     return 1

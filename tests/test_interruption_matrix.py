@@ -100,7 +100,14 @@ def gateway_scenario(trace, version, returning=False):
             f.assertEqual(f.admin.data, expected)
             return dict(f.return_req(result), releaseRun=run)
 
+        def plan_return(req):
+            preview = dict(req, phase="plan", receipt=req["digest"])
+            preview["digest"] = mandate.intent(preview)
+            f.assertEqual(phase(preview)["digest"], req["digest"])
+
         def restore(req):
+            if not (f.root / req["run"] / "gateway.plan.review").exists():
+                plan_return(req)
             f.assertEqual(phase(req)["status"], "RETURNED")
             f.assertEqual(f.admin.data, baseline)
             return "RETURNED"
@@ -129,6 +136,7 @@ def gateway_scenario(trace, version, returning=False):
         f.admin.write = checked_write
         if returning:
             req = apply(gateway.REQ["run"])
+            plan_return(req)
             def recover():
                 head = store.read(f.root / "gateway-head")
                 if head is None:
@@ -201,7 +209,8 @@ def module_scenario(trace, mode):
                 signature = hashlib.sha512(body).digest()
                 if "-sign" in argv:
                     signatures.append(signature)
-                    f.assertEqual(signatures.count(signature), 1)
+                    # A cut before the link loses the output, never a published signature.
+                    f.assertFalse((Path(argv[argv.index("-in") + 1]).with_suffix(".ed25519")).exists())
                     return Mock(returncode=0, stdout=signature)
                 verified = Path(argv[argv.index("-sigfile") + 1]).read_bytes() == signature
                 return Mock(returncode=int(not verified))
@@ -262,6 +271,11 @@ def module_scenario(trace, mode):
                     # A fresh plan is read-only after the durable terminal receipt.
                     def observe_completion():
                         row = store.read(completed[0])
+                        signature = completed[0].with_suffix(".ed25519")
+                        signed = signature.exists()
+                        if mode == "none" and (f.root / "module-mcp.ready").exists():
+                            f.assertTrue(signed)
+                        calls = len(signatures) if mode == "none" else 0
                         try:
                             call("plan", mandate.intent(dict(req, run="2", phase="plan")), "2", 0)
                         except mandate.Held as exc:
@@ -269,6 +283,13 @@ def module_scenario(trace, mode):
                             if str(exc).split()[0] != "ALREADY_INSTALLED":
                                 raise
                         if row["status"] == "READY":
+                            if mode == "none":
+                                f.assertEqual(len(signatures), calls + int(not signed))
+                                f.assertEqual(signature.read_bytes(), hashlib.sha512(completed[0].read_bytes()).digest())
+                            phase = "migrate" if "migrationSha256" in row else "apply"
+                            tip = store.read(f.root / ("module-" + f.p["module"] + ".ready"))
+                            f.assertEqual(tip, dict(run="1", phase=phase, planSha256=completed[0].parent.name))
+                            f.assertEqual(store.read(f.root / "1" / (phase + ".result")), row)
                             return ready(modules.NEW)
                         f.assertEqual(row["rollback"], "ROLLED_BACK")
                         return ready(modules.OLD)
@@ -568,7 +589,164 @@ def authorize(req, cfg, root, count):
                              "commit":{"sha":req["commit"]}}, env, reviews]), root)
 
 
+def d213_scenario(trace):
+    import d213
+    from test_privileged_executor import Review
+    with fixture(Review) as f, ExitStack() as stack:
+        root = f.state
+        path = root / "123"
+        pg = dict(journal="/new")
+        plan = dict(pg, operation="postgres-instance", networkId="1"*64, sourceSystem="81")
+        stamp = mandate.digest(plan)
+        peer = dict(plan, status="READY", planSha256=stamp, postgresCid="2"*64, system="82")
+        databases = {m: dict(pg, module=m, instanceSha256=stamp, role="app_"+m, database="db_"+m,
+                             source=None, ip="192.0.2."+str(i)) for i, m in enumerate(d213.MODULES, 1)}
+        modules = {m:dict(container=m, inbox="/fixture", install={}, ci={}) for m in d213.MODULES}
+        transport = dict(inbox="/fixture", modules={m:dict(destination=m, ci={}) for m in modules})
+        batch = dict(strategy="D-213", status="DRAFT", instanceReceipt=None, receipts={}, instance=pg,
+                     origin=dict(modules={}), modules=modules, transport=transport,
+                     inventories={m:dict(artifact={}) for m in modules},
+                     instancePlan=plan, databases=databases)
+        source = root / "batch"
+        source.write_bytes(mandate.canonical(batch))
+        f.cfg["d213"] = dict(path=str(source), sha256=mandate.digest(batch))
+        stack.enter_context(patch.object(store, "trusted", side_effect=lambda p, **kw: Path(p)))
+        f.run["path"] = ".github/workflows/d213-databases.yml"
+        def planned(body):
+            return dict(status="PLANNED", planSha256=mandate.digest(body), plan=body)
+        wait = dict(status="RETRY")
+        stack.enter_context(patch.object(d213.instance, "plan", side_effect=[wait, planned(plan), planned(plan)]))
+        stack.enter_context(patch.object(d213.instance, "apply", side_effect=[wait, peer, peer]))
+        stack.enter_context(patch.object(d213.instance, "approved", return_value=peer))
+        stack.enter_context(patch.object(d213.bootstrap, "plan", side_effect=lambda db: planned(d213.bootstrap.proposal(db, peer))))
+        created = {}
+        def create(db, stamp):
+            body = d213.bootstrap.proposal(db, peer)
+            assert stamp == mandate.digest(body)
+            if db["module"] == "ingestion" and "wait" not in created:
+                created["wait"] = True
+                return wait
+            return created.setdefault(stamp, dict(body, status="CREATED", planSha256=stamp, roleOid=str(10+len(created)), databaseOid=str(20+len(created))))
+        stack.enter_context(patch.object(d213.bootstrap, "apply", side_effect=create))
+        def run():
+            req = dict(run="123", attempt="1", commit=f.cfg["commit"], operation="d213-databases", until="2099-01-01T00:00:00Z")
+            digest = mandate.intent(req)
+            for phase, target in zip(("plan", "apply", "bootstrap"), ("plan", "apply.result", "bootstrap.result")):
+                req.update(phase=phase, digest=digest)
+                if (path / target).exists():
+                    digest = mandate.digest(store.read(path / target))
+                    continue
+                while True:
+                    outcome = d213.execute(f.cfg, root, req, f.invoke(req))
+                    if outcome["status"] != "RETRY":
+                        digest = outcome["digest"]
+                        break
+                    f.run["run_attempt"] += 1
+            assert store.read(path / "approvals") == ["apply"]
+            result = store.read(path / "bootstrap.result")
+            assert set(result["bootstrapReceipts"]) == set(databases) and result["batchSha256"] == mandate.digest(batch)
+            assert digest == mandate.digest(result) and len(created) == 6
+            return "RESUMED"
+        trace.transaction(root, run, run)
+
+
+def maintenance_scenario(trace):
+    from module_operation import maintenance_proof
+    from module_release import generation, install_operation
+    from test_privileged_executor import Review
+    with fixture(Review) as f, patch.object(install_operation, "snapshot", return_value="b"*64):
+        rt = Mock()
+        cid = "c"*64
+        rt.inspect.return_value = dict(Id=cid, State=dict(Running=True))
+        rt.probe.return_value = (204, b"")
+        f.enterContext(patch.object(generation.op, "snapshot", return_value="b"*64))
+        profile = dict(ci=dict(imageId="image"), install=dict(user="10005:10005"),
+                       readiness=dict(attempts=3, functionsPath=None, acceptStatus=[204], path="/health/ready"))
+        receipt = dict(cid=cid, frameSha256="b"*64, planSha256="a"*64, imageId="image", readyHttp=204)
+        started = {}
+        def api(method, path, body=None, *, missing=False):
+            if path.endswith("/exec"):
+                assert body["Cmd"][1:] == ["maintenance-worker", "--once"]
+                return dict(Id=str(len(started)+1)*64)
+            ident = path.split("/")[2]
+            if method == "POST":
+                assert ident not in started
+                started[ident] = 1 if not started else 0
+            else:
+                return dict(ID=ident, ContainerID=cid, Running=False, ExitCode=started.get(ident))
+        rt.api.side_effect = api
+        def run():
+            for _ in range(3):
+                try:
+                    maintenance_proof(profile, rt, f.state, receipt)
+                    assert list(started.values()) == [1, 0]
+                    return "RESUMED"
+                except generation.Retry:
+                    pass
+        trace.transaction(f.state, run, run)
+
+
+def transport_scenario(trace):
+    from tools.module_release import transport
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        assets = []
+        for data in (b"sql", b"image"):
+            pin = hashlib.sha256(data).hexdigest()
+            path = root / pin
+            path.write_bytes(data)
+            assets.append((path, pin))
+        def run():
+            for path, pin in assets:
+                transport.publish_zip(path, root, pin)
+                assert (root / (pin + ".zip")).read_bytes() == path.read_bytes()
+            return "RESUMED"
+        trace.transaction(root, run, run)
+
+
+def wait_scenario(trace):
+    from module_operation import ModuleInstall
+    from module_release import install_operation
+    from test_privileged_executor import Review
+    with fixture(Review) as f, patch.object(install_operation, "engine"), patch.object(
+            install_operation, "plan", return_value=dict(status="RETRY", reason="DATABASE_CONNECTION_UNAVAILABLE")):
+        req = f.install_request()
+        f.cfg["modules"]["mcp"].update(module="mcp", journal=str(f.state), generation={}, readiness=dict(
+            functionsPath=None, path="/health/ready", acceptStatus=[204]))
+        review = f.install_call(req)
+        def run():
+            result = ModuleInstall(f.cfg, f.state, req).execute(review)
+            assert result["digest"] == req["digest"] and result["status"] == "RETRY"
+            f.run["run_attempt"] = 2
+            assert f.install_call(req, id=9000) == review
+            return "RESUMED"
+        trace.transaction(f.state, run, run)
+
+
+def gateway_wait_scenario(trace):
+    with fixture(gateway.Phases) as f:
+        f.cfg["d213Gateway"] = {"sha256": "a"*64}
+        req = dict(gateway.REQ, opening="chatbot")
+        req["digest"] = mandate.intent(req)
+        review = authorize(req, f.cfg, f.root, 0)
+        f.package.side_effect = mandate.Held("MCP_WORKER_PROOF_PENDING")
+        def run():
+            result = gateway.operation.GatewayRelease(f.cfg, f.root, req).execute(review, gateway.SECRET)
+            assert result["status"] == "RETRY" and not f.admin.writes
+            assert store.read(f.root / req["run"] / "approvals") == []
+            assert authorize(req, f.cfg, f.root, 0) == review
+            with f.assertRaises(mandate.Held):
+                mandate.gateway_retry(f.root / req["run"], dict(req, digest="c"*64), review, 0)
+            return "RESUMED"
+        trace.transaction(f.root, run, run)
+
+
 SCENARIOS = {
+    "d213_install_wait": wait_scenario,
+    "d213_gateway_wait": gateway_wait_scenario,
+    "d213_transport": transport_scenario,
+    "d213_databases": d213_scenario,
+    "d213_worker": maintenance_scenario,
     **{"a2_" + mode: partial(a2_scenario, mode=mode) for mode in
        ("forward", "image", "return", "next_forward", "next_return_unsigned", "next_return_signed", "renewal")},
     **{"module_" + mode: partial(module_scenario, mode=mode)
@@ -665,6 +843,173 @@ def check_scenario(name):
     rows = sweep(SCENARIOS[name], expected)
     unittest.TestCase().assertEqual(expected, rows, name)
     return len(rows) // 2
+
+
+class CompletionPublication(unittest.TestCase):
+    """Only executor projections can be missing. No second native dispatch."""
+
+    @contextmanager
+    def before_result(self, phase):
+        import module_operation as executor
+        from interruption_sweep import ProcessLost
+        save, confirm = executor.save, executor.operation.confirm
+        name = phase + ".result"
+
+        def cut(path, *args, **kw):
+            if path.name == name:
+                raise ProcessLost
+            return save(path, *args, **kw)
+
+        def cut_confirm(root, key, value):
+            if key == name:
+                raise ProcessLost
+            return confirm(root, key, value)
+
+        with patch.object(executor, "save", cut), patch.object(executor.operation, "confirm", cut_confirm):
+            with self.assertRaises(ProcessLost):
+                yield
+
+    def test_incomplete_or_conflicting_proof_keeps_release_open(self):
+        for fault in ("receipt", "cid", "frame", "return", "review", "approval", "ambiguous", "plan", "result"):
+            with self.subTest(fault=fault), fixture(mcp.Release) as f:
+                stamp = f.planned()["digest"]
+                with self.before_result("apply"):
+                    f.call("apply", stamp)
+                tx, run = f.root / stamp, f.root / "1"
+                target = run / "apply.result"
+                receipt = store.read(tx / "receipt.json")
+                if fault == "receipt":
+                    store.save(tx / "receipt.json", dict(receipt, successorFrameSha256="a"*64), replace=True)
+                elif fault == "cid":
+                    f.rt.docs[modules.NEW]["Id"] = "9"*64
+                elif fault == "frame":
+                    f.rt.docs[modules.NEW]["State"]["Pid"] += 1
+                elif fault == "return":
+                    store.save(tx / "return-intent.json", dict(cid=modules.NEW, planSha256=stamp))
+                elif fault == "review":
+                    claim = store.read(run / "apply.review")
+                    claim["request"]["run"] = "7"
+                    store.save(run / "apply.review", claim, replace=True)
+                elif fault == "approval":
+                    store.save(run / "approvals", [], replace=True)
+                elif fault == "ambiguous":
+                    other = f.root / "7"
+                    other.mkdir()
+                    for name in ("plan", "plan.review", "apply.review", "approvals"):
+                        record = store.read(run / name)
+                        if name.endswith(".review"):
+                            request = record["request"]
+                            request["run"] = other.name
+                            if name == "plan.review":
+                                request["digest"] = mandate.intent(request)
+                        store.save(other / name, record)
+                elif fault == "plan":
+                    store.save(tx / "plan.json", dict(store.read(tx / "plan.json"), oldCid="b"*64), replace=True)
+                else:
+                    store.save(target, dict(receipt, readyHttp=503))
+                events = list(f.rt.events)
+                with self.assertRaisesRegex(mandate.Held, "DRIFT|CHANGED|RELEASE_TRANSACTION_OPEN"):
+                    f.call("plan", mandate.intent(dict(f.req, run="2")), run="2", approved=False)
+                self.assertEqual(f.rt.events, events)
+                self.assertFalse((f.root / "module-mcp.ready").exists())
+                self.assertEqual(target.exists(), fault == "result")
+                if target.exists():
+                    self.assertEqual(store.read(target)["readyHttp"], 503)
+
+    def test_signed_reviewed_release_survives_another_cut_before_pointer(self):
+        import module_operation as executor
+        from interruption_sweep import ProcessLost
+        from module_release_return_cases import attest_fixture
+        with fixture(modules.ReleaseTest) as f:
+            f.p.update(readyReturn=True, migration={"mode": "none", "rollbackCompatible": True},
+                       receiptSigning=dict(privateKey=str(f.root / "fixture.key"),
+                                           publicKey=dict(path=str(f.root / "fixture.der"), sha256="d"*64)))
+            call, req = f.governed_dispatch()
+            stamp = call(0)["digest"]
+            req.update(phase="apply", digest=stamp)
+            with patch.object(executor.module_receipt, "signing_key"), self.before_result("apply"):
+                call(1)
+            events = list(f.rt.events)
+            pointer = f.root / ("module-" + f.p["module"] + ".ready")
+            result = f.root / "1/apply.result"
+            claim = f.root / ("module-apply-" + stamp)
+            original = store.read(claim)
+            save = executor.save
+
+            def next_plan(run):
+                req.update(phase="plan", run=run)
+                req["digest"] = mandate.intent(req)
+                return call(0)
+
+            def cut(path, *args, **kwargs):
+                if path == pointer:
+                    raise ProcessLost
+                return save(path, *args, **kwargs)
+
+            with patch.object(executor.module_receipt, "attest", side_effect=attest_fixture) as attest:
+                store.save(claim, dict(original, request=dict(original["request"], run="7")), replace=True)
+                with self.assertRaisesRegex(mandate.Held, "MODULE_APPROVAL_DRIFT"):
+                    next_plan("2")
+                attest.assert_not_called()
+                self.assertFalse(result.exists())
+                store.save(claim, original, replace=True)
+                with patch.object(executor, "save", cut), self.assertRaises(ProcessLost):
+                    next_plan("3")
+                self.assertFalse(pointer.exists())
+                self.assertEqual(f.rt.events, events)
+                self.assertEqual(store.read(result), store.read(f.root / stamp / "receipt.json"))
+                signature = (f.root / stamp / "receipt.ed25519").read_bytes()
+                with self.assertRaisesRegex(mandate.Held, "ALREADY_INSTALLED"):
+                    next_plan("4")
+                self.assertEqual(store.read(pointer), dict(run="1", phase="apply", planSha256=stamp))
+                self.assertEqual((f.root / stamp / "receipt.ed25519").read_bytes(), signature)
+                self.assertEqual(f.rt.events, events)
+
+    def test_completed_release_rollback_is_recorded_on_next_plan(self):
+        with fixture(mcp.Release) as f:
+            stamp = f.planned()["digest"]
+            f.call("apply", stamp)
+            with self.before_result("rollback"):
+                f.call("rollback", stamp, run="2")
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "CUSTODY_NAME_OCCUPIED"):
+                f.call("plan", mandate.intent(dict(f.req, run="3")), run="3", approved=False)
+            self.assertEqual(store.read(f.root / "2/rollback.result"), store.read(f.root / stamp / "return-receipt.json"))
+            self.assertEqual(f.rt.events, events)
+
+    def test_install_and_park_are_recorded_on_next_plan(self):
+        import test_module_install as installs
+        from module_release import frame_spec
+        with fixture(installs.InstallTest) as f, patch.object(frame_spec, "bind_facts", return_value=({}, {"ino": 42})):
+            f.p["module"] = "onboarding"
+            call, req = modules.ReleaseTest.governed_dispatch(f)
+            req.update(operation="module-install", schema="ouf.module-install.v1")
+            workflow = ".github/workflows/module-install.yml"
+
+            def plan(run):
+                req.update(run=run, phase="plan")
+                req["digest"] = mandate.intent(req)
+                return call(0, workflow)
+
+            stamp = plan("1")["digest"]
+            req.update(phase="apply", digest=stamp)
+            with self.before_result("apply"):
+                call(1, workflow)
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "SERVICE_EXISTS"):
+                plan("2")
+            self.assertEqual(store.read(f.root / "1/apply.result"), store.read(f.root / stamp / "receipt.json"))
+            tip = dict(run="1", phase="apply", planSha256=stamp)
+            self.assertEqual(store.read(f.root / "module-onboarding.installed"), tip)
+            self.assertEqual(f.rt.events, events)
+            req.update(run="3", phase="rollback", digest=stamp)
+            with self.before_result("rollback"):
+                call(1, workflow)
+            events = list(f.rt.events)
+            with self.assertRaisesRegex(mandate.Held, "CUSTODY_NAME_OCCUPIED"):
+                plan("4")
+            self.assertEqual(store.read(f.root / "3/rollback.result"), store.read(f.root / stamp / "parked.json"))
+            self.assertEqual(f.rt.events, events)
 
 
 class InterruptionMatrix(unittest.TestCase):

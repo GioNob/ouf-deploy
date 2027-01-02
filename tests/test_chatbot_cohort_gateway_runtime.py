@@ -149,6 +149,7 @@ class GatewayRuntime(unittest.TestCase):
         with patch.object(preparation.secrets,'token_hex',side_effect=AssertionError('must not generate')):
             with self.assertRaisesRegex(ValueError,'PARTIAL_OR_CONFLICTING'):preparation.stage_proposal_key(directory)
 
+    @unittest.skipUnless(GATEWAY,'Set OUF_GATEWAY_SOURCE to the Gateway checkout')
     def test_complete_collector_uses_observed_aliases_and_only_cohort_upstreams(self):
         owner,native,f=self.fixture()
         from tools.compile_config import compile_config
@@ -217,6 +218,7 @@ class GatewayRuntime(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'PROJECTED_APPLICATION_DNS_ALIAS_UNPROVEN'):
                 preparation.prepare_gateway(package,record,native.engine,drift_binding,'ouf-semantic',output,'fixture')
 
+    @unittest.skipUnless(GATEWAY,'Set OUF_GATEWAY_SOURCE to the Gateway checkout')
     def test_exact_allowlist_delta_and_source_routes_reference_match(self):
         updated=preparation.expose_environment(CONFIG,'PROPOSAL_KEY')
         self.assertEqual(updated.replace(b'  - PROPOSAL_KEY\n',b''),CONFIG)

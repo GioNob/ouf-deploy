@@ -1,3 +1,15 @@
+# ouf-deploy
+
+Questo repository fa parte di **ouf**, piattaforma aperta per dare significato, qualità e provenienza ai dati della pubblica amministrazione. Contiene la parte che cura installazione, aggiornamento, copie, ripristino e collaudo della piattaforma ouf.
+
+- **Autore:** Giovanni Enrico Nobili
+- **Licenza:** [Apache 2.0](LICENSE)
+- **Da dove cominciare:** [installare ouf](docs/INSTALLARE_OUF.md)
+- **Perché ouf è fatto così:** [Blue Paper](https://github.com/GioNob/ouf-blue-paper), il framework teorico in 25 capitoli
+- [Progetti esecutivi tecnologici dei moduli](docs/baseline/v1.7/package/docs/l1) e [documenti d'insieme](docs/baseline/v1.7/package/docs/l0).
+
+---
+
 > **1 novembre — provenienza Semantic conservata riconciliata:** sorgente originale firmato `eccef11a`, configurazione `29e32c14` ed envelope `b61bc39c` collegati alla ricevuta target. Verificati198blob Git e7membri firmati. La scansione aggiornata dell'immagine conservata rileva3HIGH e il gate la mantiene HELD; il candidato sostitutivo resta distinto. Due origini residue Gateway-owner/MinIO, coorte privata e M2 ancora aperti. [Handoff corrente](docs/handoffs/OUF_M2_RUNTIME_PROVENANCE_RECONCILIATION_20261101.md). Scope12consumato/12controlli/35GET: nessun vecchio comando da rilanciare, nessun nuovo comando VPS richiesto da questo checkpoint.
 
 # CURRENT — Cattura fa95 acquisita; verifica privata dei byte QUALIFICATA, target da eseguire

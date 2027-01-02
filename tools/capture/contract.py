@@ -1,7 +1,7 @@
 """The shipped schemas are the runtime contracts. Only their vocabulary is supported."""
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 from platform_restart.profile import Held, canonical, custody, private_dir, require, sha, unique
@@ -72,6 +72,8 @@ def profile(path, entries):
     custody(path)
     require(path.stat().st_mode & 0o077 == 0, "PRIVATE_PROFILE_REQUIRED")
     cfg = read_json(path)
+    if cfg.get("schema") == "ouf.capture-profile.v2":
+        return survey_profile(cfg, path)
     validate(cfg, schema("capture-profile"))
     for key in ("postgres", "etcd", "inventory", "images", "paths", "excludePaths",
                 "units", "volumes", "databases"):
@@ -105,4 +107,66 @@ def profile(path, entries):
             "AMBIGUOUS_SELECTOR")
     require("capture.r3-keys" in {r["id"] for r in cfg["excludePaths"]}, "R3_EXCLUSIONS_REQUIRED")
     private_dir(output)
+    return cfg
+
+
+def survey_profile(cfg, path):
+    from .survey import CLASSES
+    base = schema("capture-profile")
+    keys = set(base["required"]) - {"paths", "excludePaths", "units", "volumes", "absent", "inventory", "images"}
+    if "proposal" in cfg:
+        require(not cfg["proposal"]["decisions"], "PROPOSAL_DECISIONS_PENDING")
+        cfg = {k: v for k, v in cfg.items() if k != "proposal"}
+    require(cfg.keys() == keys | {"survey"}, "INVALID_PROFILE_FIELDS")
+    for key in keys - {"schema", "postgres", "etcd"}:
+        validate(cfg[key], base["properties"][key])
+    for key, fields in (("postgres", ("container", "user", "database")), ("etcd", ("container",))):
+        require(cfg[key].keys() == set(fields), "INVALID_DATABASE_BINDING")
+        for field in fields:
+            validate(cfg[key][field], base["properties"][key]["properties"][field])
+    s = cfg["survey"]
+    s.setdefault("scope", "completo")
+    s.setdefault("iamDatabase", "")
+    require(s.keys() - {"lab", "omissions", "links", "smallMiB"} == set("scope run iamDatabase roots denied rules sources defaults public destination "
+                            "keycloak gatewayPrefix storage proxy workflows".split()), "INVALID_SURVEY_FIELDS")
+    require(s["scope"] == "completo" and re.fullmatch("[0-9a-f]{32}", s["run"])
+            and s["roots"] and s["denied"] and s["sources"] and s["rules"], "INVALID_SURVEY")
+    require(type(s.get("smallMiB", 16)) is int and s.get("smallMiB", 16) > 0, "INVALID_LIMIT")
+    for key, reason in s.get("omissions", {}).items():
+        require(key and isinstance(reason, str) and reason.strip() and reason.isprintable(), "INVALID_OMISSION")
+    require(isinstance(s.get("links", []), list), "INVALID_LINK")
+    for pattern, field, table, column in s.get("links", []):
+        require(all(isinstance(x, str) and x for x in (pattern, field, table, column))
+                and len(table.split("/")) == 3, "INVALID_LINK")
+    if s["keycloak"].get("mode") == "iam-data":
+        require(not s["iamDatabase"] and set(s["keycloak"]) == {"mode", "container"}, "IAM_BINDING")
+        validate(s["keycloak"]["container"], base["properties"]["postgres"]["properties"]["container"])
+    else:
+        validate(s["iamDatabase"], base["properties"]["postgres"]["properties"]["database"])
+        require(s["keycloak"] == {"mode": "postgres"} or "tokenFile" in s["keycloak"], "IAM_AUTH_REQUIRED")
+    for kind, pattern, cls, family in s["rules"]:
+        require(kind in ("volume", "file", "table", "layer", "etcd") and pattern and cls in CLASSES
+                and re.fullmatch("[A-Za-z0-9_.-]+", family), "INVALID_CLASSIFICATION")
+    require(isinstance(s["public"], list) and isinstance(s["defaults"], dict)
+            and {"keycloak", "gateway"} <= s["sources"].keys(), "COMPARISON_INPUTS")
+    dest = s["destination"]
+    require(dest["mode"] in ("local", "ssh", "pull"), "INVALID_DESTINATION")
+    owners = {r["id"] for r in cfg["secretOwners"]}
+    required = {k for k, e in registry().items() if e.get("kind") and e["secrets"]}
+    require(owners == required and len(owners) == len(cfg["secretOwners"]), "SECRET_CUSTODY_MISSING")
+    output = PurePosixPath(cfg["outputDir"])
+    require(output.name == s["run"] and len(cfg["recipients"]) == 1, "CAPTURE_RUN_DIRECTORY")
+    for filename in [*s["roots"], *s["denied"], cfg["dockerSocket"], cfg["outputDir"], str(path),
+                     s["workflows"], *(cfg[k]["path"] for k in ("nice", "age", "docker"))]:
+        p = PurePosixPath(filename)
+        require(p.is_absolute() and ".." not in p.parts and str(p) == filename and filename != "/",
+                "INVALID_PATH")
+    for files in s["sources"].values():
+        require(isinstance(files, list), "SOURCES_REQUIRED")
+        for filename in files:
+            require(PurePosixPath(filename).is_absolute() and ".." not in PurePosixPath(filename).parts, "INVALID_PATH")
+    if Path(output).exists():
+        private_dir(output)
+    else:
+        private_dir(output.parent)
     return cfg

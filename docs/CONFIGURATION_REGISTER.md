@@ -169,6 +169,13 @@ Per il 58q, la voce di custodia prevista è `deploy.module-release.config-delta@
 | `deploy.module-install.journal@1` | Vista coerente cifrata di piano, intenti, CID, generazione, claim USR1 e isolamento | Ripristinare insieme allo stato per run, verificare nome e label prima della ripresa |
 | `deploy.module-install.store@1` | Prima dell’apply acquisire con il proprietario applicativo le directory RW, owner, ACL e copia consistente del DB condiviso, inclusi WAL e SHM quando presenti | Ripristinare con i writer coordinati, verificare consistenza e accessi del servizio, del collector e delle sonde |
 
+## Ripartenza automatica, memoria e chiave dell'emittente
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Sezione `resilience` · custode del profilo di rilascio | In `modules.<modulo>` ripartenza, attese, limite di memoria e quota Java. Nessun segreto. | Con il profilo privato del modulo e la ricevuta del rilascio. | Ripetere il rilascio approvato e verificare le due righe del plan. [Procedura](OUF_SERVICE_SELF_RECOVERY.md) |
+| Configurazione di `issuer_public_key.py` · custode del rinnovo dei token | Emittente, CA, percorsi del token e del PEM pubblico, gruppo e tempi. Il file del token è segreto e resta escluso. | Configurazione e CA. Il PEM si rigenera dall'emittente. | Eseguire `--once` e verificare `CURRENT`. |
+
 ## Adattatore southbound Gateway (D-115)
 
 Collegare queste voci alla distinta privata di `modules.gateway-source-api`, al profilo Onboarding e alle ricevute di installazione, quota e bundle. Proteggere i pin privati con il meccanismo HMAC del rilascio. [Procedura M5–M6](OUF_MODULE_RELEASE.md#adattatore-southbound-gateway-d-115-m5m6)
@@ -215,11 +222,29 @@ Il [registro D-065 dei profili](../contracts/row-model-register.json) completa i
 
 | Voce D-065 | Tipo, contenuto e segreti | Cattura | Ripristino |
 |---|---|---|---|
-| `deploy.row-model.profile@2` | Configurazione senza segreti. Matrice, delta, host, tenant, issuer, realm, audience, sessione e CSRF, opzioni Gateway, RowDraft, row-control, URL POST/lookup, scope e riferimenti TLS per destinatario, pin e percorsi I, workload, storico U e Flyway. | A2 conserva H del profilo, matrice estratta, routes-file e riferimenti per replica. Escludere valori risolti. | Rimontare per nodo a opzioni spente. Riconciliare certificato/client e sei canali, verificare entrambe le location a ogni avvio U. |
+| `deploy.row-model.profile@4` | Configurazione senza segreti. Matrice, delta, host, tenant, issuer, realm, audience, sessione e CSRF, opzioni Gateway, RowDraft, row-control, URL POST/lookup, scope e riferimenti TLS per destinatario, pin e percorsi I, workload, storico U e Flyway. | A2 conserva H del profilo, matrice estratta, routes-file e riferimenti per replica. Escludere valori risolti. | Rimontare per nodo a opzioni spente. Riconciliare certificato/client e canali dello schema condiviso, verificare entrambe le location a ogni avvio U. Dopo il ripristino di un database, stessa data minima dei permessi in UDP e Onboarding. |
 | `deploy.row-model.selection@2` | Configurazione privata senza segreti. Manifest, generation, regola, source, PAIR, evidenza di riga sintetica, units e H O/MCP, archivio nativo e preflight. | Copia cifrata immutabile con pin dei singoli proprietari. | Ricalcolare H, ordine e copertura. Rileggere storico e autorità prima dei consumatori. |
 | `deploy.row-model.keys@2` | Segreti. Chiavi CSV e avvio, certificati e chiavi O/Authorization separati per destinatario, token per scope, token-directory I, trust e file privati dei driver. | Custode dei segreti, versioni e ACL cifrate separatamente. Nessun valore negli export. | Bind RO, rotazione con drenaggio, verifica tra repliche prima della prima pagina e riemissione dei token scaduti. |
 | `deploy.row-model.state@2` | Stato protetto con segreti. Journal I, authority-directory, V61/V62, revoche e audit IAM, ACK, lookup, checkpoint, storico V48/V49 e job U. | Snapshot coerenti dei volumi e PostgreSQL, lock, watermark e fencing. | Solo in isolamento, riconciliare teste, lacune e dinieghi prima delle letture. Mai restore come ritorno D-080. |
-| `deploy.row-model.qualification@2` | Prove senza segreti. Quattro vettori, piano e stato Lab, digest del banco, riferimenti CI/A2, bundle exchange e campioni sintetici con code, riavvio e pool. | Custode CI conserva artefatti originali e pin indipendenti per revisione. | Rileggere per digest, invalidare prove temporali e ripetere il confronto offline con la medesima topologia sintetica. |
+| `deploy.row-model.qualification@2` | Prove senza segreti. Sei vettori, piano e stato Lab, digest del banco, riferimenti CI/A2, bundle exchange e campioni sintetici con code, riavvio e pool. | Custode CI conserva artefatti originali e pin indipendenti per revisione. | Rileggere per digest, invalidare prove temporali e ripetere il confronto offline con la medesima topologia sintetica. |
+
+I parametri della visibilità dopo la pubblicazione fanno parte di `deploy.row-model.profile@4`. Nessuno contiene segreti e tutti sono spenti o assenti di serie. I valori di serie sono in [visibility-settings.json](../profiles/row-model/visibility-settings.json). Prima di cambiarne uno si controlla la [combinazione](OUF_ROW_MODEL_PROFILES.md#visibilità-dopo-la-pubblicazione).
+
+| Parametro | Modulo e valore di serie | Effetto |
+|---|---|---|
+| `OUF_GATEWAY_INCLUDE_PUBLISHED_DATA` | Gateway, variabile di CI. Assente. Solo `true` letterale accende | Pagina dei dati pubblicati. Con lo scambio privato anche le due rotte della visibilità |
+| `OUF_UDP_VISIBILITY_ENABLED` | UDP. `false` | Accetta le chiusure e le aperture decise da una persona. Spento risponde 503 |
+| `OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED` | Onboarding. `false` | Pagina e comandi per chiudere e aprire |
+| `OUF_UDP_PERMITS_NOT_BEFORE`, `OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE` | UDP, vuoto. Onboarding, `1970-01-01T00:00:00Z`. Data e ora con secondi e fuso | Solo dopo il ripristino di un database: i permessi più vecchi non valgono più. Stesso istante nei due moduli |
+| `OUF_DISPLAY_TIME_ZONE` | MCP. Assente, decide il modulo. Nome IANA | Fuso di date e ore mostrate in chat |
+
+Fanno parte dello stesso profilo i client dei servizi per i CSV. Nessuno è un segreto.
+
+| Parametro | Modulo e valore di serie | Effetto |
+|---|---|---|
+| `OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT` | Onboarding. Vuoto | Client di Onboarding. Uguale a `OUF_UDP_ONBOARDING_WORKLOAD` |
+| `ouf.udp.mapping-reader` | UDP. Vuoto | Client di UDP. Con i lotti accesi UDP non si avvia se manca o se coincide con quello di Ingestion |
+| `OUF_ONB_ROW_MODEL_INGESTION_NEXT_CLIENT`, `OUF_ONB_ROW_MODEL_UDP_NEXT_CLIENT` | Onboarding. Vuoti | Client nuovo dello stesso servizio, solo durante la rotazione. Le decisioni appartengono al ruolo e continuano la stessa sequenza |
 
 ## Installazione · Runner per host
 

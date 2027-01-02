@@ -1,0 +1,33 @@
+name: Ingresso pubblico con APISIX vero
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-ingresso.yml
+      - tests/integration/prova_ingresso.py
+      - tools/site_profile/foundation.py
+      - tools/privileged_executor/gateway_policy.py
+
+permissions:
+  contents: read
+
+env:
+  APISIX: apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281
+  PYTHON: python:3.12-alpine
+
+jobs:
+  ingresso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Rotte pubbliche aperte, interne chiuse, indirizzo del chiamante vero
+        run: |
+          set -eu
+          python3 -c "import yaml" || sudo apt-get -o Acquire::Retries=4 install -y python3-yaml
+          for image in "$APISIX" "$PYTHON"; do
+            docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
+          done
+          python3 -B tests/integration/prova_ingresso.py "$APISIX" "$PYTHON"

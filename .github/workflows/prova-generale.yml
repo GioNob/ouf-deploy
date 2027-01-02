@@ -1,0 +1,337 @@
+name: Prova generale D-213
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-generale.yml
+      - scripts/a5/**
+      - scripts/install-ouf-a2.py
+      - tests/integration/custode_macchina.py
+      - scripts/ouf-salute
+      - ops/systemd/ouf-salute.*
+      - tools/site_health/**
+      - tools/platform_restart/recovery.py
+      - tools/capture/**
+      - tests/test_a5_*.py
+      - tests/test_site_*.py
+      - tests/test_gateway_release.py
+      - tests/test_first_recovery.py
+      - tests/test_collaudo*.py
+      - tests/integration/test_macchina_completa.py
+      - tests/integration/prova*
+      - tests/integration/prova-campioni/**
+      - tests/integration/TypedColumns.java
+      - tests/integration/DiscoveryPressureTest.java
+      - tests/fixtures/csv-discovery/**
+      - tests/fixtures/catalog-lab.json
+      - tests/integration/test_prova*.py
+      - tests/integration/test_postgres_generation.py
+      - tests/integration/seaweed_generation.py
+      - tests/integration/site_*
+      - tools/collaudo/**
+      - tools/site_profile/**
+      - tools/ontopia_egress/**
+      - ops/*egress*.json
+      - ops/live-catalog.example.json
+      - tests/test_live_egress.py
+      - tests/test_d213_pipeline.py
+      - tests/test_catalog_fence.py
+      - tools/cert_autorenew/**
+      - tools/row_model_profiles/**
+      - tools/analysis_mandate_deploy/**
+      - tools/iam_profile/**
+      - tools/storage/**
+      - tools/semantic_discovery_digest/**
+      - tools/semantic_policy_token_owner/**
+      - tools/module_release/**
+      - tools/privileged_executor/**
+      - profiles/row-model/open-data-settings.example.json
+      - releases/seaweedfs-452-generation33-candidate-lock-20261104.json
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: "1"
+      PYTHONPATH: tests/integration:tests:tools:.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Dipendenze dei test
+        run: sudo apt-get -o Acquire::Retries=4 update -qq && sudo apt-get install -y python3-yaml python3-jsonschema python3-requests python3-cryptography
+      - name: Simulazioni senza privilegi
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -B -m unittest test_prova_generale test_prova_percorso test_prova_sentinelle test_macchina_completa \
+            test_first_recovery.Recovery.test_postgres_follows_dynamic_address_after_restart test_d213_pipeline.Pipeline.test_selfcheck
+          for group in 'test_a5_*.py' 'test_site_*.py' 'test_collaudo*.py'; do
+            /usr/bin/python3 -B -m unittest discover -s tests -p "$group"
+          done
+
+  contratti:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    env:
+      PGHOST: 127.0.0.1
+      OUF_UDP_LAKE_REQUIRED: "false"
+      PGUSER: postgres
+      PGPASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepara tre basi di prova separate per i collegamenti
+        run: |
+          for database in ouf_semantic ouf_onboarding ouf_udp; do
+            createdb "$database"
+          done
+          psql -d ouf_udp -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS postgis'
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+      - name: Confronta i contratti dei commit della distinta
+        run: |
+          python3 -B - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from scripts.a5 import artifacts
+          with TemporaryDirectory() as work:
+              artifacts.check_contracts(Path(work))
+              env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="tests/integration:tests:tools:.",
+                         OUF_AUTHORIZATION_SOURCES=os.pathsep.join(str(Path(work)/name)
+                             for name in ("onboarding","mcp","gateway")),
+                         OUF_GATEWAY_SOURCE=str(Path(work)/"gateway"),
+                         OUF_MCP_SOURCE=str(Path(work)/"mcp"),
+                         OUF_SEMANTIC_SOURCE=str(Path(work)/"semantic"),
+                         OUF_ONBOARDING_SOURCE=str(Path(work)/"onboarding"))
+              from xml.etree import ElementTree
+              # Exercise the producer on an empty DB. Class presence cannot prove discovery.
+              suites = {
+                  "semantic": ("SEM", "ReferenceCandidatesTest,ReferenceCandidatesRuntimeTest,ReferenceDefinitionApiTest,"
+                                      "DiscoveryPressureTest,CsvDiscoveryProofTest,"
+                                      "DiscoveryWorkerFetchRecoveryTest#meaningWaitRechecksPersistedReceiptAfterRestart+residualSearchSurvivesWindowRolloverButNotRevocation,"
+                                      "LiveCatalogRuntimeTest#proofSurvivesRestartAnd26HoursButNeverCertifiesMissingPagesOrCancelledJobs+externalColumnKeepsCandidateIdentityAndRequiresHumanPublication"),
+                  "udp": ("UDP", "ReferenceKeysTest,ReferenceKeysPostgresTest,ReferenceIngressTest,LotReferencesServingTest,"
+                                 "LotReferencesProcessTest,LotCsvVersionScaleTest#frozenReferencePagesRecheckVisibility+governedReferencesResumeAndDecideAtomically"),
+                  "onboarding": ("ONB", "ReferenceSaturationTest,ReferenceDiscoveryTest,ReferencePostgresTest,ReferenceDoubtsTest,"
+                                        "ReferenceBindingTest,ReferenceReviewTest,ReferenceThsApiTest,"
+                                        "CsvDiscoveryEligibilityTest,CsvDiscoveryOffersTest,CsvDiscoveryThsApiTest,"
+                                        "RowCsvPersistenceTest#discoveryDeliveryCrashAndConcurrentDecisions+discoveryCancellationRollsBackAtomicallyThenStopsVerificationAcrossRestart+publishedLexiconAndServiceAuthorityAfterPause+discoveryOutageIsSharedDurableAndNeverExhausted"),
+              }
+              # Only the temporary checkout receives the additional deployment test.
+              fixture, = (Path(work)/"onboarding/src/test/java").rglob("RowCsvPracticeFixture.java")
+              with fixture.with_name("ReferenceSaturationTest.java").open("xb") as test:
+                  test.write(Path("tests/integration/ReferenceSaturationTest.java").read_bytes())
+              fixture, = (Path(work)/"semantic/src/test/java").rglob("DiscoveryWorkerFetchRecoveryTest.java")
+              with fixture.with_name("DiscoveryPressureTest.java").open("xb") as test:
+                  test.write(Path("tests/integration/DiscoveryPressureTest.java").read_bytes())
+              for service, (prefix, classes) in suites.items():
+                  cwd = Path(work)/service
+                  db = "OUF_"+prefix+"_DB_"
+                  settings = dict(os.environ)
+                  settings.update({db+"URL":"jdbc:postgresql://127.0.0.1:5432/ouf_"+service,
+                                   db+"USER":env["PGUSER"], db+"PASSWORD":env["PGPASSWORD"]})
+                  for command in (["bash","scripts/install-authorization-sdk.sh"],
+                                  ["mvn","-B","-ntp","-Dtest="+classes,"-Dsurefire.failIfNoSpecifiedTests=true","test"]):
+                      result = subprocess.run(command,cwd=cwd,env=settings,timeout=1000,text=True,errors="replace",
+                                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                      if result.returncode:
+                          # The reason, not the whole log: failed tests and compiler errors.
+                          print("\n".join([row[:400] for row in result.stdout.splitlines()
+                                           if row.startswith("[ERROR]")][:40]),flush=True)
+                          raise SystemExit("Prove collegamenti fallite in "+service+" ("+command[0]+")")
+                  for name in classes.split(","):
+                      name, _, methods = name.partition("#")
+                      report, = (cwd/"target/surefire-reports").glob("TEST-*."+name+".xml")
+                      cases = ElementTree.parse(report).findall("testcase")
+                      executed = {c.get("name").split("(")[0].split("[")[0] for c in cases}
+                      if methods and not set(methods.split("+")) <= executed:
+                          raise SystemExit("Metodi mancanti "+name)
+                      if not cases or any(c.find("skipped") is not None for c in cases):
+                          raise SystemExit("Prova non eseguita "+name)
+                      print(name,len(cases),"OK",flush=True)
+              import json
+              result = subprocess.run(["go","test","-json","./internal/analysis","-count=1","-run","^TestExternalV2"],
+                                      cwd=Path(work)/"mcp",check=True,timeout=600,stdout=subprocess.PIPE)
+              passed = {event.get("Test") for event in map(json.loads,result.stdout.splitlines()) if event["Action"]=="pass"}
+              for test in ("Contract","PartialAndPressure","HumanAndTargets","DelegatedDelivery","WaitPollAndRevoke",
+                           "IncompleteEvidence","SharedProviderWait"):
+                  if "TestExternalV2"+test not in passed:
+                      raise SystemExit("Prova MCP mancante "+test)
+              # The pages always speak Italian time. These tests compute the expected text in the local one.
+              result = subprocess.run(["node","--test","tests/browser/references.test.cjs","tests/browser/csv-execution.test.cjs"],
+                                      cwd=Path(work)/"onboarding",env=dict(os.environ,TZ="Europe/Rome"),text=True,errors="replace",
+                                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              if result.returncode:
+                  print("\n".join([row[:400] for row in result.stdout.splitlines()
+                                   if row.lstrip().startswith(("not ok","✖","error:"))][:40]),flush=True)
+                  raise SystemExit("Prove delle pagine fallite in onboarding")
+              subprocess.run([sys.executable,"-B","-m","unittest","test_prova_generale.ReferenceInstallation",
+                              "test_prova_generale.FirstReference","test_prova_generale.ExternalDiscovery"],env=env,check=True)
+
+              subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                              "test_site_authorization.Authorization.test_bootstrap",
+                              "test_gateway_release.PublishedGateway.test_reference_delivery",
+                              "test_gateway_release.PublishedGateway.test_published_reference_script",
+                              "test_gateway_release.PublishedGateway.test_real_bundle_through_first_install",
+                              "test_gateway_release.PublishedGateway.test_internal_review_denials",
+                              "test_gateway_release.PublishedGateway.test_selectors",
+                              "test_gateway_release.PublishedGateway.test_open_data_and_private_versions_fail_closed",
+                              "test_live_egress", "test_catalog_fence"], env=env, check=True)
+          PY
+
+  laboratorio:
+    needs: contratti
+    strategy:
+      fail-fast: false
+      matrix:
+        prova: [tls, funzionale, estensioni]
+        ordine: [source, target]
+        exclude:
+          - {prova: tls, ordine: target}
+          - {prova: estensioni, ordine: target}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      STEP: tests/integration/prova_step.sh
+      PROVA: ${{ matrix.prova }}
+      OUF_REFERENCE_ORDER: ${{ matrix.ordine }}
+    # Each runner owns its engine, receipts, IAM and CA. No live state crosses jobs.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: Ambiente Linux
+        timeout-minutes: 20
+        run: |
+          set -eu
+          test "${{ runner.environment }}" = github-hosted
+          if (( $(df -BG --output=avail / | tail -1 | tr -dc 0-9) < 28 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
+          df -h /
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          if ! apt-cache show postgresql-client-17 >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=4 install -y postgresql-common
+            key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+            test -s "$key"
+            echo "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+              sudo tee /etc/apt/sources.list.d/ouf-pgdg.list >/dev/null
+            sudo apt-get -o Acquire::Retries=4 update -qq
+          fi
+          jdk=${JAVA_HOME_21_X64:-/usr/lib/jvm/java-21-openjdk-amd64}
+          packages=(busybox-static nftables postgresql-client-17 python3-yaml python3-requests python3-jsonschema)
+          test -x "$jdk/bin/javac" || packages+=(openjdk-21-jdk-headless)
+          command -v mvn >/dev/null || packages+=(maven)
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends "${packages[@]}"
+          for tool in java javac keytool; do
+            sudo update-alternatives --install "/usr/bin/$tool" "$tool" "$jdk/bin/$tool" 3000
+            sudo update-alternatives --set "$tool" "$jdk/bin/$tool"
+          done
+          /usr/lib/postgresql/17/bin/psql --version | grep ' 17\.'
+          bash tests/integration/proxy_statico.sh
+          sudo unshare --mount --propagation private true
+          sudo install -d -m 700 /lab
+          if [[ $PROVA == funzionale ]]; then
+            command -v google-chrome
+            sudo /usr/bin/python3 -m pip install --target /lab/browser playwright==1.52.0
+          fi
+          # A2 validates the installed library against HEAD in a root-owned checkout.
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin ouf-lab-a2
+          # Hosted images leave /opt open to everyone. A server does not, and A5 refuses it.
+          sudo chown root:root /opt
+          sudo chmod 0755 /opt
+          # The A2 installer checks every sudoers file. The hosted one has its own loose mode.
+          sudo find /etc/sudoers.d -type f -exec chmod 0440 {} +
+          sudo /usr/sbin/visudo -c
+          sudo test ! -e /opt/ouf-rehearsal
+          sudo cp -R --no-preserve=ownership "$GITHUB_WORKSPACE" /opt/ouf-rehearsal
+          sudo chmod -R go-w /opt/ouf-rehearsal
+          test "$(sudo git -C /opt/ouf-rehearsal rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo python3 - <<'PY'
+          import json, pathlib
+          path = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(path.read_bytes()) if path.exists() else {}
+          cfg.setdefault("labels", []).append("ouf.rehearsal=csv732")
+          path.write_text(json.dumps(cfg))
+          PY
+          sudo systemctl restart docker
+          DOCKER_API_VERSION=1.44 docker version
+      - name: raccogli
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$STEP" raccogli
+      - name: prepara
+        timeout-minutes: 20
+        run: bash "$STEP" prepara
+      - name: distinta
+        timeout-minutes: 10
+        run: bash "$STEP" distinta
+      - name: accendi
+        timeout-minutes: 12
+        run: bash "$STEP" accendi
+      - name: permessi
+        timeout-minutes: 45
+        run: bash "$STEP" permessi
+      - name: rinnova
+        if: matrix.prova == 'tls'
+        timeout-minutes: 50
+        run: bash "$STEP" rinnova
+      - name: controlla
+        timeout-minutes: 5
+        run: bash "$STEP" controlla
+      - name: percorso
+        if: matrix.prova == 'funzionale'
+        timeout-minutes: 71
+        run: bash "$STEP" percorso
+      - name: sentinelle
+        if: matrix.prova == 'funzionale'
+        timeout-minutes: 32
+        run: bash "$STEP" sentinelle
+      - name: estensioni
+        if: matrix.prova == 'estensioni'
+        timeout-minutes: 114
+        run: bash "$STEP" estensioni
+      - name: Ricevute della finestra D-213
+        if: matrix.prova == 'funzionale'
+        timeout-minutes: 2
+        run: bash "$STEP" finestra
+      - name: Diagnostica prima dello spegnimento
+        timeout-minutes: 2
+        if: failure()
+        run: sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs
+      - name: spegni
+        if: always()
+        timeout-minutes: 4
+        run: bash "$STEP" spegni
+      - name: Stato e conteggi dei log
+        timeout-minutes: 1
+        if: failure()
+        run: |
+          sudo test -f /lab/status.json || sudo /usr/bin/python3 -B tests/integration/prova_ci.py logs
+          sudo cat /lab/status.json > "$RUNNER_TEMP/status.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        timeout-minutes: 1
+        with:
+          name: diagnostica-${{ matrix.prova }}-${{ matrix.ordine }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/status.json
+          retention-days: 1
+          if-no-files-found: warn

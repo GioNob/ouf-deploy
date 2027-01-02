@@ -19,6 +19,7 @@ COHORT_LABS = {
 HOSTED_LABELS = {"ubuntu-latest", "ubuntu-24.04", "windows-2022"}
 RESTORE_CHECKOUT = "Restore full checkout"
 SPARSE_JOBS = {
+    "d213-databases": "plan apply bootstrap",
     "gateway-authority-module-release": "plan apply migrate rollback",
     "gateway-analysis-batch-module-release": "plan apply rollback",
     "gateway-iam-adapter-module-release": "plan apply migrate rollback",
@@ -27,9 +28,10 @@ SPARSE_JOBS = {
     "mcp-module-release": "plan apply migrate mcp-retention-admin-032 analysis-retention-once rollback",
     "module-install": "plan apply rollback",
     "onboarding-module-release": "plan apply migrate rollback",
-    "semantic-a2-cutover": "plan apply migrate sign proof",
+    "semantic-a2-cutover": "plan apply migrate sign",
     "semantic-database-migration": "plan",
     "source-api-quota": "plan",
+    "semantic-module-release": "plan apply migrate rollback",
     "udp-module-release": "plan apply migrate rollback",
     "vertical-mock-admin": "intent",
     "vertical-mock-module-release": "plan apply",
@@ -66,20 +68,78 @@ def calls_cohort_lab(job):
     return directory in {"./.github/workflows", "gionob/ouf-deploy/.github/workflows"} and name in COHORT_LABS
 
 
+# A mutation that can wait keeps its approval in a separate job, so that a failed-job
+# rerun does not ask for it again. The executor counts the same environment approvals.
+SEPARATE_REVIEWS = {"d213-databases", "gateway-release", "module-install", "semantic-a2-cutover"}
+
+
+def needs_of(job):
+    value = job.get("needs", [])
+    return [value] if isinstance(value, str) else value
+
+
 class ManualVpsWorkflows(unittest.TestCase):
+    def assert_review(self, jobs, phase, workflow):
+        job, name = jobs[phase], "review_" + phase
+        review = jobs[name]
+        self.assertNotIn("environment", job, phase)
+        self.assertIn(name, needs_of(job))
+        self.assertEqual(review["environment"], "ouf-vps-privileged", name)
+        self.assertIn(review["runs-on"], HOSTED_LABELS)
+        self.assertEqual(review["name"], "review " + job["name"])
+        self.assertEqual(review["steps"], [{"run": 'echo "Review recorded"'}])
+        self.assertNotIn("continue-on-error", review)
+        condition = str(job.get("if", ""))
+        self.assertNotIn("always()", condition)
+        self.assertNotIn("failure()", condition)
+        if workflow == "gateway-release" and phase == "apply":
+            # D213 verifies the parent approval again at apply (test_window_one_review_and_same_run_retry).
+            self.assertEqual(review["needs"], "plan")
+            self.assertEqual(review["if"], "needs.plan.outputs.phase == 'apply' && inputs.window_run == ''")
+            self.assertEqual(condition, (
+                "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.phase == 'apply' && "
+                "(needs.review_apply.result == 'success' || (inputs.action == 'release' && "
+                "inputs.window_run != '' && needs.review_apply.result == 'skipped'))"
+            ))
+        elif "cancelled()" in condition:
+            # A status function drops the implicit success(): the review must be explicit.
+            clause = f"needs.{name}.result == 'success'"
+            self.assertRegex(condition, re.escape(clause) + r"(?: &&|\s*(?:\}\})?$)")
+            self.assertNotIn("||", condition.split(clause)[0])
+
+    def test_separate_reviews_cannot_be_skipped(self):
+        for name in SEPARATE_REVIEWS:
+            with self.subTest(workflow=name):
+                jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
+                phases = {key for key in jobs if not key.startswith("review_")} - {"intent", "plan"}
+                if name == "d213-databases":
+                    self.assertEqual(jobs["bootstrap"]["needs"], "apply")
+                    self.assertNotIn("environment", jobs["bootstrap"])
+                    phases.remove("bootstrap")
+                if name == "module-install":
+                    self.assertEqual(jobs["review_apply"]["if"], "inputs.window_run == ''")
+                    self.assertIn("inputs.window_run != '' && needs.review_apply.result == 'skipped'", jobs["apply"]["if"])
+                self.assertTrue(phases)
+                self.assertEqual({key for key in jobs if key.startswith("review_")}, {"review_" + p for p in phases})
+                self.assertNotIn("environment", jobs["plan"])
+                for phase in phases:
+                    self.assert_review(jobs, phase, name)
+
     def test_release_plan_runs_on_vps_and_only_mutations_use_environment(self):
         for name in ("onboarding-module-release", "mcp-module-release", "udp-module-release",
-                     "ingestion-module-release", "vertical-mock-module-release",
+                     "semantic-module-release", "ingestion-module-release", "vertical-mock-module-release",
                      "gateway-authority-module-release", "gateway-iam-adapter-module-release",
                      "gateway-source-api-module-release", "gateway-analysis-batch-module-release", "gateway-release",
                      "semantic-a2-cutover", "semantic-database-migration", "source-api-quota"):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
-                self.assertIn("ouf-vps-test", jobs["plan"]["runs-on"])
+                self.assertEqual(jobs["plan"]["runs-on"][-1], "ouf-vps-test" if name == "vertical-mock-module-release"
+                                 else "${{ vars.OUF_RUNNER_LABEL }}")
                 self.assertNotIn("environment", jobs["plan"])
-                for phase in jobs.keys() - {"intent", "plan"}:
-                    self.assertEqual(jobs[phase]["environment"], "ouf-vps-privileged", phase)
-                if name in ("onboarding-module-release", "udp-module-release", "ingestion-module-release"):
+                if name not in SEPARATE_REVIEWS:
+                    for phase in jobs.keys() - {"intent", "plan"}:
+                        self.assertEqual(jobs[phase]["environment"], "ouf-vps-privileged", phase)
+                if name in ("onboarding-module-release", "udp-module-release", "semantic-module-release", "ingestion-module-release"):
                     self.assertEqual(jobs["plan"]["if"], "inputs.return_plan == ''")
                     rollback = jobs["rollback"]
                     self.assertEqual(rollback["needs"], "intent")
@@ -87,11 +147,14 @@ class ManualVpsWorkflows(unittest.TestCase):
                     self.assertEqual(rollback["env"]["PHASE"], "rollback")
                     self.assertEqual(rollback["runs-on"], jobs["plan"]["runs-on"])
                 if name == "gateway-release":
-                    for phase in ("plan", "return"):
-                        self.assertEqual(jobs[phase]["needs"], "intent")
-                        self.assertEqual(jobs[phase]["if"], f"needs.intent.outputs.phase == '{phase}'")
+                    self.assertEqual(jobs["return"]["needs"], ["plan", "review_return"])
+                    self.assertEqual(jobs["review_return"]["needs"], "plan")
+                    self.assertEqual(jobs["review_return"]["if"], "needs.plan.outputs.phase == 'return'")
+                    self.assertEqual(jobs["plan"]["needs"], "intent")
+                    for phase, parent in (("plan", "intent"), ("return", "plan")):
+                        self.assertEqual(jobs[phase]["if"], f"needs.{parent}.outputs.phase == '{phase}'")
                         self.assertEqual(jobs[phase]["env"]["PHASE"], phase)
-                    self.assertEqual(jobs["apply"]["needs"], "plan")
+                    self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
 
     def test_gateway_source_api_release_and_transport_require_protected_default_branch(self):
         for name, job in (("gateway-source-api-module-release", "intent"),
@@ -124,7 +187,7 @@ class ManualVpsWorkflows(unittest.TestCase):
         self.assertEqual({name for name, job in jobs.items() if "environment" in job}, {"apply", "return"})
         for phase in ("plan", "apply", "verify", "return"):
             job = jobs[phase]
-            self.assertIn("ouf-vps-test", job["runs-on"])
+            self.assertEqual(job["runs-on"][-1], "${{ vars.OUF_RUNNER_LABEL }}")
             self.assertIn("git sparse-checkout disable", job["steps"][1]["run"])
             self.assertEqual(job["name"], phase + " ${{ needs." + (
                 "intent" if phase in ("plan", "return") else "plan") + ".outputs.digest }}")

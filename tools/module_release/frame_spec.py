@@ -34,7 +34,7 @@ def path(value):
     return PurePosixPath(value)
 
 
-def validate_env(entries, allowlist=None) -> list[str]:
+def validate_env(entries, allowlist=None, *, mcp_install=False) -> list[str]:
     check(isinstance(entries, list), "INVALID_ENV")
     check(allowlist is None or isinstance(allowlist, Collection) and not isinstance(allowlist, (str, bytes)),
           "INVALID_ENV_ALLOWLIST")
@@ -48,7 +48,9 @@ def validate_env(entries, allowlist=None) -> list[str]:
         if name.endswith("_FILE"):
             path(value)
         else:
-            check(not credential_name(name)
+            oidc = mcp_install and name == "MCP_OIDC_TOKEN_ENDPOINT" and matches(
+                r"https://[a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?/realms/[A-Za-z0-9_-]+/protocol/openid-connect/token", value)
+            check((oidc or not credential_name(name))
                   and not re.search(r"(?i)://[^/\s]*@|-----BEGIN .*PRIVATE KEY|\bbearer\s+", value),
                   "SECRET_ENV_DENIED")
         result[name] = value
@@ -81,7 +83,7 @@ def bind_shape(entry, roots, profile):
     return bind_mount(entry, source, target)
 
 
-def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
+def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=(), fresh=False):
     mount = bind_shape(entry, roots, profile)
     check(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"), "BIND_CUSTODY_UNPROVEN")
     parts = path(entry["source"]).parts[1:]
@@ -101,6 +103,25 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
         fd = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK, fd)
         info = os.fstat(fd)
         owners = bind_owners(entry, mount, info, writable_uid)
+        if entry["target"] == "/var/lib/ouf-mcp":
+            check(stat.S_ISDIR(info.st_mode) and not mount["ReadOnly"]
+                  and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (10005, 10005, 0o700),
+                  "MCP_PROBE_BIND")
+        if fresh and not mount["ReadOnly"]:
+            check(stat.S_ISDIR(info.st_mode) and info.st_uid == writable_uid
+                  and stat.S_IMODE(info.st_mode) == 0o700, "GENERATION_WRITABLE_OWNER_OR_MODE")
+            with os.scandir(fd) as entries:
+                check(next(entries, None) is None, "GENERATION_WRITABLE_NOT_EMPTY")
+        if entry["mode"] == "dirRo" and "generation" in profile:
+            for variable in profile["install"].get("env", []):
+                if not variable["name"].endswith("_FILE"):
+                    continue
+                child = path(variable["value"])
+                if child.parent == path(entry["target"]):
+                    meta = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+                    check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                          and meta.st_uid in owners and not meta.st_mode & 0o027,
+                          "GENERATION_FILE_CUSTODY")
         shared = not mount["ReadOnly"] and info.st_gid in writable_groups
         check(info.st_uid in owners and not info.st_mode & (0o002 if shared else 0o022)
               and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)), "BIND_SOURCE_CUSTODY")
@@ -190,21 +211,26 @@ def install_shape(spec):
     for root in section["bindRoots"]:
         path(root)
     mounts = [bind_shape(row, section["bindRoots"], spec) for row in section["binds"]]
+    if spec.get("module") == "mcp" and len(spec.get("migration", {}).get("migrations", [])) >= 42:
+        check(section["user"] == "10005:10005" and any(
+            m["Target"] == "/var/lib/ouf-mcp" and not m["ReadOnly"] for m in mounts), "MCP_PROBE_BIND")
     tmp = [validate_tmpfs(row) for row in section["tmpfs"]]
     targets = [path(m["Target"]) for m in mounts] + [path(target) for target, _ in tmp]
     check(all(disjoint(target, targets[:i]) for i, target in enumerate(targets)), "MOUNT_TARGET_OVERLAP")
-    env = validate_env(section["env"])
-    check_file_env(env, mounts)
+    env = validate_env(section["env"], mcp_install=spec.get("module") == "mcp" and "generation" in spec)
+    check_file_env(env, mounts, generation="generation" in spec)
     return mounts, dict(tmp), env
 
 
-def check_file_env(env, mounts):
+def check_file_env(env, mounts, *, generation=False):
     """Check validated NAME=value entries against the final Docker HostConfig.Mounts."""
-    ro = {m["Target"] for m in mounts if m["Type"] == "bind" and m.get("ReadOnly") is True}
+    ro = {m["Target"]: m for m in mounts if m["Type"] == "bind" and m.get("ReadOnly") is True}
     for entry in env:
         name, _, value = entry.partition("=")
         if name.endswith("_FILE"):
-            check(value in ro, "FILE_ENV_REQUIRES_RO_BIND")
+            parent = ro.get(str(path(value).parent), {})
+            check(value in ro or generation and parent.get("BindOptions") == {"NonRecursive": True},
+                  "FILE_ENV_REQUIRES_RO_BIND")
 
 
 def check_image_volumes(image_config_volumes, spec) -> None:
@@ -226,22 +252,23 @@ def create_request(spec, image_facts, plan_sha256):
           and argv(spec["gate"]["command"]), "INVALID_CREATE_IDENTITY")
     check_image_volumes(image_facts["Config"].get("Volumes"), spec)
     endpoints = validate_networks(spec["networks"], image_facts["networks"])
-    return {"Image": image_facts["imageId"], "User": section["user"], "Env": env,
+    return resilient(spec, image_facts, {"Image": image_facts["imageId"], "User": section["user"], "Env": env,
             "Entrypoint": list(ENTRY), "Cmd": list(spec["gate"]["command"]),
             "Labels": {"ouf.install.plan": plan_sha256},
             "NetworkingConfig": {"EndpointsConfig": endpoints},
             "HostConfig": {"NetworkMode": sorted(endpoints)[0], "Mounts": mounts, "Tmpfs": tmpfs,
                            "ReadonlyRootfs": section["readonlyRootfs"], "GroupAdd": section["groupAdd"],
-                           "RestartPolicy": {"Name": "no"}}}
+                           "RestartPolicy": {"Name": "no"}}})
 
 
-def create_with_custody(spec, image_facts, plan_sha256):
+def create_with_custody(spec, image_facts, plan_sha256, *, fresh=False):
     request = create_request(spec, image_facts, plan_sha256)
     section = install_section(spec["install"])
     uid = int(section["user"].split(":")[0])
     groups = set(map(int, section["groupAdd"] + section["user"].split(":")[1:]))
     try:
-        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid, writable_groups=groups)[1]
+        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid,
+                              writable_groups=groups, fresh=fresh)[1]
                    for row in section["binds"]]
     except OSError:
         raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
@@ -272,3 +299,14 @@ def bind_owners(entry, mount, info, writable_uid):
         check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
         owners.add(writable_uid)
     return owners
+
+
+def resilient(spec, image_facts, request):
+    if "resilience" not in spec:
+        return request
+    from . import resilience  # The installer checks this grammar without the release modules.
+    resilience.launch(spec, request, request["HostConfig"])
+    if "generation" in spec and "previousWritablePaths" in spec["generation"]:
+        from .protections import host
+        request["HostConfig"].update(host(spec["module"], request["HostConfig"]["Memory"]))
+    return resilience.check_launch(spec, request, image_facts["Config"])

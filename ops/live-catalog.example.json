@@ -1,0 +1,77 @@
+{
+  "bridge": "192.0.2.0/29",
+  "settings": null,
+  "gateway": {
+    "installation": "lab",
+    "hostname": "gateway.example",
+    "network": "semantic-private",
+    "address": "198.51.100.10",
+    "issuer": "https://issuer.example",
+    "issuerAddress": "198.51.100.11",
+    "audience": "southbound",
+    "scope": "catalog.read",
+    "workload": "semantic",
+    "tenants": [
+      "lab"
+    ],
+    "uid": 65534,
+    "semanticUid": 10001,
+    "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "quota": {
+      "count": 300,
+      "timeWindowSeconds": 60
+    },
+    "trust": "/etc/ouf-catalog-egress/trust.pem",
+    "listener": "/etc/ouf-catalog-egress/listener.pem",
+    "key": "/etc/ouf-catalog-egress/listener.key",
+    "oidcEnv": "/etc/ouf-catalog-egress/oidc.env",
+    "semanticSecret": "/etc/ouf-catalog-egress/client-semantic"
+  },
+  "fence": {
+    "control": "local",
+    "uplink": "lab0",
+    "resolver": "192.0.2.53",
+    "exclude_cidrs": [],
+    "image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "tlsName": "egress.example",
+    "catalogs": [
+      {
+        "id": "one",
+        "name": "One",
+        "order": 1,
+        "authority": "LOW",
+        "baseUrl": "https://one.example",
+        "queryPath": "/query",
+        "profile": "sparql-v1",
+        "graph": "https://vocab.example/graph",
+        "namespaces": [
+          "https://vocab.example/"
+        ],
+        "metadataPrefixes": [],
+        "ca": "system",
+        "credentialFile": null,
+        "timeoutSeconds": 4,
+        "maxRequestBytes": 65536,
+        "maxResponseBytes": 1048576,
+        "concurrency": 3,
+        "quotaPerMinute": 30
+      }
+    ]
+  },
+  "semantic": {
+    "one": {
+      "probe-term": "colore",
+      "probe-resource": "https://vocab.example/colore",
+      "h-lazy": {
+        "profile-ttl": "24h",
+        "max-queries": 6,
+        "accept-threshold": 4.5,
+        "local-threshold": 5.0
+      },
+      "connect-timeout": "2s",
+      "max-candidates": 10,
+      "max-search-words": 3,
+      "min-matched-words": 2
+    }
+  }
+}

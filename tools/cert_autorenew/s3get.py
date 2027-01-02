@@ -13,11 +13,11 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MAX_BODY = 32 * 1024 * 1024
 
 
-def authorization(access, secret, region, path, headers):
+def authorization(access, secret, region, path, headers, method="GET"):
     names = sorted(headers)
     signed_headers = ";".join(names)
     canonical_headers = "".join(f"{name}:{' '.join(headers[name].split())}\n" for name in names)
-    canonical = "\n".join(("GET", path, "", canonical_headers, signed_headers,
+    canonical = "\n".join((method, path, "", canonical_headers, signed_headers,
                            headers["x-amz-content-sha256"]))
     stamp = headers["x-amz-date"]
     scope = f"{stamp[:8]}/{region}/s3/aws4_request"

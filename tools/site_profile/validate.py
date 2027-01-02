@@ -328,10 +328,17 @@ def _listeners(profile, active, subnets, allocations, gateways):
         require(ref in networks and ep["hostId"] == mod["hostId"] and ref not in owners,
                 "INVALID_LISTENER", field)
         require(urlsplit(ep["internalOrigin"]).scheme in ("http", "https"), "INVALID_PROTOCOL", field)
+        probe_port = ep["listenPort"]
+        if mod["module"] == "mcp":
+            from .access import MCP_LOCAL_PORT
+            require(urlsplit(ep["internalOrigin"]).scheme == "https", "TLS_REQUIRED", ENDPOINT + "internalOrigin")
+            require(probe_port != MCP_LOCAL_PORT, "INVALID_LISTENER", field)
+            if probe_port == 8080:
+                probe_port = MCP_LOCAL_PORT
         owners[ref] = key
         networks[ref].intersection_update(mod["networkIds"])
         _listener_address(ep, networks[ref], subnets, allocations, key)
-        require(ep["listenPort"] == mod["readiness"]["port"], "READINESS_PORT", MODULE + "readiness.port")
+        require(probe_port == mod["readiness"]["port"], "READINESS_PORT", MODULE + "readiness.port")
     for ref, attached in networks.items():
         if ref not in owners:
             _listener_address(endpoints[ref], attached, subnets, allocations, None)

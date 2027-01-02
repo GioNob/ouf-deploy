@@ -1,0 +1,136 @@
+name: OntoPiA settimanale e permessi del chatbot dal vivo
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-dal-vivo.yml
+      - tests/integration/prova-generale.json
+      - tests/integration/prova_ontopia_settimanale.py
+      - tests/integration/prova_keycloak_chatbot.py
+      - tests/integration/prova_keycloak_banca.py
+      - tests/test_gateway_release.py
+      - tools/privileged_executor/gateway_*.py
+      - tools/semantic_discovery_digest/**
+      - tools/site_profile/**
+
+permissions:
+  contents: read
+
+jobs:
+  ontopia:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # Every revision comes from the one list of the rehearsal.
+      - &distinta
+        id: distinta
+        run: |
+          set -eu
+          for role in gateway semantic onboarding mcp; do
+            ref=$(jq -er --arg r "$role" '.runs[$r][1]' tests/integration/prova-generale.json)
+            [[ "$ref" =~ ^[a-f0-9]{40}$ ]]
+            echo "$role=$ref" >> "$GITHUB_OUTPUT"
+          done
+          echo "postgres=postgis/postgis@sha256:$(jq -er .sha256.postgres tests/integration/prova-generale.json)" >> "$GITHUB_OUTPUT"
+          echo "keycloak=$(jq -er .images.keycloak tests/integration/prova-generale.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-semantic-registry
+          ref: ${{ steps.distinta.outputs.semantic }}
+          path: .pairwise/semantic
+          persist-credentials: false
+      - name: Costruisce Semantic
+        run: |
+          set -eu
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          bash .pairwise/semantic/scripts/install-authorization-sdk.sh
+          timeout --kill-after=30s 12m mvn -B -ntp -q -f .pairwise/semantic/pom.xml -DskipTests package
+          ls .pairwise/semantic/target/semantic-registry-*.jar
+      - name: Copia A, B, ritorno ad A e di nuovo B
+        env:
+          POSTGRES: ${{ steps.distinta.outputs.postgres }}
+          JAVA: eclipse-temurin:21-jdk-noble
+        run: |
+          set -eu
+          printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq git\n' "$JAVA" | docker build -q -t ouf-jdk-git -
+          docker pull -q "$POSTGRES" || { sleep 20; docker pull -q "$POSTGRES"; }
+          jar=$(ls .pairwise/semantic/target/semantic-registry-*.jar | grep -v original | head -1)
+          python3 -B tests/integration/prova_ontopia_settimanale.py --postgres "$POSTGRES" --java ouf-jdk-git --jar "$jar"
+
+  chatbot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - *distinta
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.distinta.outputs.gateway }}
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Permessi esatti, rifiuti e tre spegnimenti bruschi
+        env:
+          POSTGRES: ${{ steps.distinta.outputs.postgres }}
+          KEYCLOAK: ${{ steps.distinta.outputs.keycloak }}
+          PYTHON: python:3.12-slim
+          OUF_GATEWAY_SOURCE: ${{ github.workspace }}/.pairwise/gateway
+        run: |
+          set -eu
+          python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema requests
+          for image in "$POSTGRES" "$KEYCLOAK" "$PYTHON"; do
+            docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
+          done
+          PYTHONPATH=.:tools:tests python3 -B - "$RUNNER_TEMP/gateway.json" <<'PY'
+          import json, sys
+          import test_gateway_release as release
+          published = release.publisher()
+          bundle = json.loads(json.dumps(published[1]))
+          release.operation.chatbot_routes(bundle, published[2], "APERTO")
+          with open(sys.argv[1], "w") as out:
+              json.dump(bundle, out)
+          PY
+          python3 -B tests/integration/prova_keycloak_chatbot.py "$POSTGRES" "$KEYCLOAK" "$PYTHON" "$RUNNER_TEMP/gateway.json"
+
+  # The installer and the three modules it asks permissions of must agree before any long rehearsal.
+  permessi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - *distinta
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-source-onboarding
+          ref: ${{ steps.distinta.outputs.onboarding }}
+          path: .pairwise/onboarding
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-mcp-server
+          ref: ${{ steps.distinta.outputs.mcp }}
+          path: .pairwise/mcp
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.distinta.outputs.gateway }}
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Catalogo, ruoli e proposta iniziale sulle revisioni della distinta
+        env:
+          OUF_AUTHORIZATION_SOURCES: ${{ github.workspace }}/.pairwise/onboarding:${{ github.workspace }}/.pairwise/mcp:${{ github.workspace }}/.pairwise/gateway
+          PYTHONPATH: tests/integration:tests:tools:.
+        run: |
+          set -o pipefail
+          python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema requests cryptography
+          python3 -B -m unittest -k test_bootstrap test_site_authorization 2>&1 | tee "$RUNNER_TEMP/permessi.log"
+          grep -qx 'Ran 1 test in .*' "$RUNNER_TEMP/permessi.log"
+          ! grep -q skipped "$RUNNER_TEMP/permessi.log"

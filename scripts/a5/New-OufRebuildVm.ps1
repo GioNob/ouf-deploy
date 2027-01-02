@@ -9,6 +9,8 @@ param(
     [ValidatePattern('^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')][string]$VmName,
     [string]$RunRoot,
     [string]$SwitchName,
+    # Disposable D-238 lab only. Leave Docker provisioning to the offline installer.
+    [ValidatePattern('^[a-z0-9][a-z0-9.-]{0,62}[a-z0-9]$')][string]$LabDnsName,
     [string]$ImagePath,
     [ValidatePattern('^[0-9a-fA-F]{128}$')][string]$ExpectedSha512,
     [string]$QemuImg,
@@ -36,6 +38,9 @@ function Test-A5Ssh {
     param([string]$Address, [string]$Config, [string]$Alias)
     $ErrorActionPreference = 'Continue'
     $check = 'test -f /var/lib/cloud/instance/boot-finished || exit 43; sudo -n cloud-init status >/dev/null 2>&1 && test -f /run/a5-docker-ready || exit 42'
+    if ($LabDnsName) {
+        $check = 'test -f /var/lib/cloud/instance/boot-finished || exit 43; sudo -n cloud-init status >/dev/null 2>&1 || exit 42'
+    }
     & $Ssh -F $Config -o "HostName=$Address" $Alias $check 2>$null | Out-Null
     $LASTEXITCODE
 }
@@ -99,6 +104,7 @@ if (-not $projection) {
 Import-Module Hyper-V
 $switches = @(Get-VMSwitch -Name $SwitchName)
 if ($switches.Count -ne 1 -or $switches[0].Name -cne $SwitchName) { throw 'Switch mismatch.' }
+if ($LabDnsName -and $switches[0].SwitchType -ne 'Internal') { throw 'Use an internal lab switch.' }
 if (Get-VM | Where-Object Name -eq $VmName) { throw 'Hyper-V already has a VM with this name.' }
 
 $security = [Security.AccessControl.DirectorySecurity]::new()
@@ -144,7 +150,6 @@ try {
         $clientPublic = (Get-Content -LiteralPath "$clientKey.pub" -Raw).Trim()
         $hostPublic = ((Get-Content -LiteralPath "$hostKey.pub" -Raw).Trim() -split '\s+')[0..1] -join ' '
         $hostPrivate = ((Get-Content -LiteralPath $hostKey | ForEach-Object { "    $_" }) -join [char]10)
-        $installer = ((Get-Content -LiteralPath "$PSScriptRoot\install-docker.sh" | ForEach-Object { "      $_" }) -join [char]10)
         $userData = @"
 #cloud-config
 users:
@@ -161,6 +166,13 @@ ssh_keys:
   ed25519_public: $hostPublic
   ed25519_private: |
 $hostPrivate
+"@
+        if ($LabDnsName) {
+            $userData += "`nfqdn: $LabDnsName`nprefer_fqdn_over_hostname: true`nmanage_etc_hosts: true`n"
+        } else {
+            $installer = ((Get-Content -LiteralPath "$PSScriptRoot\install-docker.sh" | ForEach-Object { "      $_" }) -join [char]10)
+            $userData += @"
+
 write_files:
   - path: /usr/local/sbin/a5-install-docker
     permissions: '0700'
@@ -169,6 +181,7 @@ $installer
 runcmd:
   - [/usr/local/sbin/a5-install-docker]
 "@
+        }
         Write-A5Text (Join-Path $seedDirectory 'user-data') $userData
         Write-A5Text $knownHosts "$alias $hostPublic$([char]10)"
         # Forward slashes preserve Windows paths with spaces in OpenSSH configuration files.

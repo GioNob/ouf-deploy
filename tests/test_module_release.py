@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools"), *(str(ROOT / "tools" / folder) f
                 ("privileged_executor", "semantic_provider_r3", "semantic_application_cutover"))]
 
 from tools.module_release.contract import ENTRY, Held
-from tools.module_release import docker
+from tools.module_release import docker, frame
 from tools.module_release.frame import merge_image
 from tools.module_release.operation import apply, migrate, plan
 from tools.module_release.transport import select
@@ -100,13 +100,14 @@ class GateProcessTest(unittest.TestCase):
         self.assertFalse(rt.process(doc, gated=True))
 
 
-def artifact(p, root, *, image_env=None, revision_label=TESTED, **manifest_changes):
+def artifact(p, root, *, image_env=None, revision_label=TESTED, image_config=None, layer=None, **manifest_changes):
     ci = p["ci"]
     tag = ci["imageName"] + ":" + TESTED
     defaults = {"Labels": {"org.opencontainers.image.revision": revision_label,
                            "org.opencontainers.image.source": "https://github.com/" + ci["repository"]}}
     if image_env is not None:
         defaults["Env"] = image_env
+    defaults.update(image_config or {})
     raw = json.dumps({"config": defaults}).encode()
     config = sha(raw)
     publisher = json.dumps({"config": {"digest": "sha256:" + config}}).encode()
@@ -114,6 +115,10 @@ def artifact(p, root, *, image_env=None, revision_label=TESTED, **manifest_chang
     members = {"blobs/sha256/" + config: raw, "blobs/sha256/" + sha(publisher): publisher,
                "index.json": json.dumps({"manifests": [{"digest": manifest_id, "size": len(publisher)}]}).encode(),
                "manifest.json": json.dumps([{"Config": "blobs/sha256/" + config, "RepoTags": [tag]}]).encode()}
+    if layer is not None:
+        name = "blobs/sha256/" + sha(layer)
+        members[name] = layer
+        members["manifest.json"] = json.dumps([dict(json.loads(members["manifest.json"])[0], Layers=[name])]).encode()
     image = io.BytesIO()
     with tarfile.open(fileobj=image, mode="w:gz") as tar:
         for name, data in members.items():
@@ -265,6 +270,56 @@ class Engine:
 def dedicated_profile(profile):
     profile["module"] = "mcp"
     profile["migration"].update(mode="dedicated", command=["/usr/local/bin/ouf-mcp", "migrate"])
+
+
+class RetryClient(unittest.TestCase):
+    def test_retry_changed_digest_stops(self):
+        module_call = runpy.run_path(str(ROOT / ".github/scripts/release_review.py"))["module_call"]
+        result = dict(status="RETRY", digest="b"*64, reason="READINESS_NOT_UP")
+        response = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
+        with patch.dict(os.environ, REVIEW_TOKEN="fixture"), patch("subprocess.run", return_value=response) as call:
+            with self.assertRaisesRegex(SystemExit, "INVALID_EXECUTOR_RESPONSE"):
+                module_call(dict(phase="migrate", digest="a"*64))
+            call.assert_called_once()
+
+    def test_retry_clients(self):
+        import textwrap
+        for operation in ("module-release", "module-install"):
+            for terminal in (True, False):
+                with self.subTest(operation=operation, terminal=terminal), tempfile.TemporaryDirectory() as tmp:
+                    summary, output = Path(tmp, "summary"), Path(tmp, "out")
+                    env = dict(GITHUB_RUN_ID="11", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="b"*40,
+                               DIGEST="a"*64, MODULE="udp", PHASE="apply", REVIEW_TOKEN="fixture",
+                               RESUME_PLAN="", GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+                    def reply(*args, **kwargs):
+                        status = "READY" if terminal and call.call_count == 2 else "RETRY"
+                        body = dict(status=status, digest="a"*64, reason="READINESS_NOT_UP", receipt={})
+                        return subprocess.CompletedProcess([], 0, json.dumps(body).encode())
+                    with patch.dict(os.environ, env, clear=True), patch("time.sleep") as sleep, \
+                            patch("subprocess.run", side_effect=reply) as call:
+                        def invoke():
+                            if operation == "module-release":
+                                runpy.run_path(str(ROOT / ".github/scripts/module-release.py"), run_name="__main__")
+                            else:
+                                workflow = (ROOT / ".github/workflows/module-install.yml").read_text(encoding="utf-8")
+                                code = workflow.split("&invoke", 1)[1].split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+                                exec(textwrap.dedent(code), {})
+                        if terminal:
+                            invoke()
+                            self.assertEqual(call.call_count, 2)
+                            sleep.assert_called_once_with(5)
+                        else:
+                            with self.assertRaises(SystemExit) as exc:
+                                invoke()
+                            self.assertEqual(exc.exception.code, 75)
+                            self.assertEqual(call.call_count, 3)
+                            self.assertEqual([c.args for c in sleep.call_args_list], [(5,), (10,)])
+                            report = summary.read_text(encoding="utf-8")
+                            self.assertIn("da riprendere", report)
+                            self.assertIn("resume_plan=" if operation == "module-install" else "piano in corso", report)
+                            self.assertIn("status=RETRY", output.read_text())
+                        self.assertEqual(len({c.kwargs["input"] for c in call.call_args_list}), 1)
+                        self.assertIn("READINESS_NOT_UP", summary.read_text(encoding="utf-8"))
 
 
 class ReleaseTest(unittest.TestCase):
@@ -477,6 +532,9 @@ class ReleaseTest(unittest.TestCase):
         req.update(run="4")
         self.assertEqual(call(1), {"status": "ROLLED_BACK", "digest": stamp})
         receipt = json.loads((journal / "return-receipt.json").read_bytes())
+        from module_release.operation import event_fields
+        self.assertIn("eventAt", event_fields(receipt))
+        receipt.pop("eventAt")
         self.assertEqual(receipt, dict(status="ROLLED_BACK", planSha256=stamp, restoredCid=OLD,
                                        predecessorReadiness="UP", predecessorReadyHttp=200))
         restored = rt.inspect(self.p["container"])
@@ -630,6 +688,20 @@ class ReleaseTest(unittest.TestCase):
             migrate(self.p, approved, staged["migrationSha256"], self.rt)
         self.assertNotIn("signal:2", self.rt.events)
         self.assertFalse((self.root / approved / "migration-review-consumed.json").exists())
+
+    def test_engine_restart_does_not_change_the_signed_frame(self):
+        """Seen on Engine 29: after a power cut three absent lists come back empty."""
+        adapter = docker.Docker(self.p)
+        host = dict(Dns=None, DnsOptions=None, DnsSearch=None, Memory=5)
+        doc = dict(self.rt.docs[OLD], HostConfig=host)
+        def signed(**change):
+            with patch.object(adapter, "api", return_value=dict(doc, HostConfig=dict(host, **change))):
+                return frame.immutable(adapter.inspect(OLD))
+        self.assertEqual(signed(Dns=[], DnsOptions=[], DnsSearch=[]), signed())
+        self.assertNotEqual(signed(Dns=["192.0.2.1"]), signed())
+        self.assertNotEqual(signed(Memory=6), signed())
+        with patch.object(adapter, "api", return_value=None):
+            self.assertIsNone(adapter.inspect(OLD, missing=True))
 
     def test_dedicated_migration_before_signal(self):
         dedicated_profile(self.p)
@@ -815,6 +887,17 @@ class TransportProvenanceTest(unittest.TestCase):
             select(self.ci, 15, 17, self.api)
         self.assertEqual(self.read_paths(), [self.run_path])
 
+    def test_a_later_push_does_not_withdraw_the_approved_version(self):
+        listed = {"number": 42, "head": {"sha": "c" * 40, "ref": self.ci["sourceBranch"]}}
+        self.run["pull_requests"] = [listed]
+        commit = f"repos/{self.ci['repository']}/commits/{self.ci['sourceCommit']}/pulls"
+        known, owners = self.api.side_effect, [self.pr]
+        self.api.side_effect = lambda path: owners if path == commit else known(path)
+        self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+        owners[:] = [dict(self.pr, number=43)]
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+
     def test_empty_list_accepts_unique_merged_pr_with_reviewed_head(self):
         self.run["created_at"] = "2026-12-02T11:00:00+01:00"
         self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
@@ -906,3 +989,38 @@ class TransportProvenanceTest(unittest.TestCase):
         with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
             select(self.ci, 15, 17, self.api, artifact_prefix="unused")
         self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+
+class SharedTag(unittest.TestCase):
+    """Every MCP image is called ouf-mcp:ci, so the tag names the predecessor until the load."""
+    NEW, OLD = "sha256:" + "b" * 64, "sha256:" + "a" * 64
+
+    def runtime(self, present, arrives=None):
+        rt = docker.Docker(dict(ci=dict(imageId=self.NEW, repository="GioNob/x"), dockerSocket="x"))
+        rt.tag, rt.loads = self.OLD, 0
+
+        def api(method, path, body=None, *, archive=None, missing=False):
+            if method == "POST":
+                rt.loads += 1
+                rt.tag = arrives or self.NEW
+                present.add(rt.tag)
+                return None
+            identity = rt.tag if "ouf-mcp" in path else self.NEW
+            return dict(Id=identity, Architecture="amd64", Config=dict(Labels={})) if identity in present else None
+        rt.api = api
+        return rt
+
+    def load(self, rt):
+        with patch.object(docker, "verify_labels"):
+            rt.load(object(), dict(imageTag="ouf-mcp:ci", testedCommit="c" * 40), guard=lambda: None)
+
+    def test_predecessor_with_the_same_tag(self):
+        rt = self.runtime({self.OLD})
+        self.load(rt)
+        self.load(rt)
+        self.assertEqual(rt.loads, 1)
+
+    def test_another_image_in_the_archive(self):
+        rt = self.runtime({self.OLD}, arrives="sha256:" + "d" * 64)
+        with self.assertRaisesRegex(Held, "LOADED_IMAGE_CHANGED"):
+            self.load(rt)

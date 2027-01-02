@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from tools.row_model_profiles import H, load
-from tools.row_model_profiles import exchange, profile, release, selection, vectors
+from tools.row_model_profiles import channels, exchange, profile, release, selection, vectors
 from tools.row_model_profiles.profile import packaged
 from tools.row_model_profiles.measurements import report
 from test_row_model_profiles import ID, LATER, NOW, edge, envelope, sample, save
@@ -97,34 +97,86 @@ class Vectors(unittest.TestCase):
         self.assertRaisesRegex(ValueError, "MISSING_EXCHANGE_ROUTE", packaged, dict(resources=[]),
                                fixture("row-model-exchange")["channels"])
 
-    def test_control(self):
-        settings, routes, identities = {}, [], {}
+    def control(self, source="$CSV", drop=()):
+        """A routes file written from the shared schema, as Onboarding reads it."""
         origin = "https://gateway.invalid:9443"
-        for recipient, target in (("INGESTION_RUNTIME", "ingestion"), ("UDP", "udp")):
-            prefix = "OUF_UDP_" if target == "udp" else "OUF_ING_"
-            settings[prefix+"IAM_ISSUER"] = "https://iam.invalid/realm"
-            settings[prefix+"IAM_AUDIENCE"] = target
-            for op in ("PUBLISH", "WITHDRAW", "MAPPING_READ"):
-                prod = "AUTHORIZATION" if op == "MAPPING_READ" else "ONBOARDING"
-                settings["OUF_UDP_"+prod+"_WORKLOAD"] = prod
-                kind = "withdrawals" if op == "WITHDRAW" else "decisions"
-                url = f"{origin}/api/internal/v1/{target}/row-model/{prod.lower()}/{kind}"
-                scope = f"ouf.{target}.{prod.lower()}.{kind}.write"
-                common = dict(tenant="synthetic", sourceId="s", scope=scope, sslBundle=prod+target,
-                              tokenFile="/fixture/"+scope)
-                routes.append(dict(common, producer=prod, recipient=recipient, operation=op, url=url,
-                                   lookupUrl=url+"/lookup"))
-                pin = H([prod, target])
-                identities[scope] = dict(common, client=prod, issuer=settings[prefix+"IAM_ISSUER"],
-                                         audience=target, certificate=pin, boundCertificate=pin)
-        args = dict(routes=routes), identities, settings, "synthetic", "s", origin
-        profile.control(*args)
-        for key in ("issuer", "client", "audience", "boundCertificate", "scope"):
-            broken = deepcopy(args)
-            next(iter(broken[1].values()))[key] = "wrong"
-            self.assertRaises(ValueError, profile.control, *broken)
-        routes.pop()
-        self.assertRaisesRegex(ValueError, "COVERAGE", profile.control, *args)
+        settings, routes, identities = {}, [], {}
+        for prefix, audience in (("OUF_UDP_", "udp"), ("OUF_ING_", "ingestion")):
+            settings[prefix+"IAM_ISSUER"], settings[prefix+"IAM_AUDIENCE"] = "https://iam.invalid/realm", audience
+        for channel in channels.catalogue(source).values():
+            op, producer, recipient = (channel[k] for k in ("operation", "producer", "recipient"))
+            if op in drop:
+                continue
+            settings["OUF_UDP_"+producer+"_WORKLOAD"] = producer
+            pair = [producer] if source == "$CSV" else [producer, recipient]
+            common = dict(tenant="synthetic", sourceId=source, scope=channel["scope"], sslBundle="-".join(pair),
+                          tokenFile="/fixture/"+channel["scope"])
+            url = origin+channel["path"]
+            extra = dict(lookupUrl=url+"/lookup") if "lookupUrl" in channel["fields"] else {}
+            if op == "PREFLIGHT":
+                extra = dict(gatewayCertificateSha256=H("gateway"), fetchScope="ouf.object-storage.content.read")
+                if source != "$CSV":
+                    extra["policyUntil"] = LATER
+            routes.append(dict(common, producer=producer, recipient=recipient, operation=op, url=url,
+                               clientId=producer, **extra))
+            prefix = "OUF_UDP_" if recipient == "UDP" else "OUF_ING_"
+            identities[channel["scope"]] = dict(
+                common, client=producer, issuer=settings[prefix+"IAM_ISSUER"], audience=settings[prefix+"IAM_AUDIENCE"],
+                certificate=H(pair), boundCertificate=H(pair))
+        return [dict(routes=routes), identities, settings, "synthetic", "s", origin]
+
+    def test_control(self):
+        for source in ("$CSV", "s"):
+            args = self.control(source)
+            profile.control(*args)
+            changed = deepcopy(args)
+            route, = [r for r in changed[0]["routes"] if r["operation"] == "PREFLIGHT"]
+            if source == "$CSV":
+                route["policyUntil"] = LATER
+            else:
+                del route["policyUntil"]
+            self.assertRaises(ValueError, profile.control, *changed)
+            for key in ("issuer", "client", "audience", "boundCertificate", "scope", "sslBundle"):
+                broken = deepcopy(args)
+                next(iter(broken[1].values()))[key] = "wrong"
+                self.assertRaises(ValueError, profile.control, *broken)
+            for key in ("url", "scope", "clientId", "producer", "operation", "tenant", "sourceId", "tokenFile"):
+                for position in range(len(args[0]["routes"])):
+                    broken = deepcopy(args)
+                    broken[0]["routes"][position][key] = "wrong"
+                    self.assertRaises(ValueError, profile.control, *broken)
+            doubled = deepcopy(args)
+            doubled[0]["routes"].append(doubled[0]["routes"][0])
+            self.assertRaisesRegex(ValueError, "CONTROL_ROUTE", profile.control, *doubled)
+
+    def test_control_channels_come_from_the_shared_files(self):
+        schema = fixture("row-control-routes.schema")["properties"]["routes"]["items"]
+        template, single = channels.catalogue("$CSV"), channels.catalogue("s")
+        self.assertEqual(len(template), len(schema["then"]["oneOf"]))
+        self.assertEqual({row["operation"] for row in (template | single).values()},
+                         set(schema["properties"]["operation"]["enum"]))
+        visible = [row for row in template.values() if row["operation"] == "VISIBILITY"]
+        self.assertEqual([(row["producer"], row["recipient"], row["scope"]) for row in visible],
+                         [("ONBOARDING", "UDP", "ouf.udp.onboarding.visibility.write")])
+        self.assertFalse(any(row["operation"] == "VISIBILITY" for row in single.values()))
+
+    def test_control_coverage(self):
+        self.control_accepts("$CSV", ("CUSTODY", "VISIBILITY"))
+        self.control_accepts("s", ("PREFLIGHT", "INSTALLED", "HEAD", "CUSTODY", "DISTINCT", "DECISION"))
+        args = self.control(drop=("VISIBILITY",))
+        with self.assertRaisesRegex(ValueError, "COVERAGE"):
+            profile.control(*args, visibility=True)
+        profile.control(*self.control(), visibility=True)
+        # A periodic source needs its five reads together.
+        self.assertRaisesRegex(ValueError, "COVERAGE", profile.control, *self.control("s", ("HEAD",)))
+        for source, needed in (("$CSV", ("PREFLIGHT", "CHECK", "INSTALL", "HEAD", "WITHDRAW")), ("s", ("CHECK", "INSTALL"))):
+            for operation in needed:
+                self.assertRaisesRegex(ValueError, "COVERAGE", profile.control, *self.control(source, (operation,)))
+
+    def control_accepts(self, source, drop):
+        for count in range(len(drop)+1):
+            if source == "$CSV" or count in (0, len(drop)):
+                profile.control(*self.control(source, drop[:count]))
 
     def test_session_and_replicas(self):
         origin = "https://semantic.invalid"
@@ -219,6 +271,13 @@ class Streams(unittest.TestCase):
         self.head(1)
         self.assertFalse(self.store.allowed(publish, "UDP", self.clock))
         self.assertRaises(ValueError, self.head, 0)
+
+    def test_decisions_belong_to_the_role(self):
+        self.head(0)
+        self.assertEqual([exchange.json.loads(row["scope"])[2] for row in self.d if row["operation"] == "MAPPING_READ"],
+                         ["INGESTION_RUNTIME", "UDP", "INGESTION_RUNTIME"])
+        old = dict(self.d[2], scope=self.d[2]["scope"].replace('"UDP"', '"synthetic-u"'))
+        self.assertRaisesRegex(ValueError, "READ_SCOPE", self.send, old)
 
     def test_head_and_stream(self):
         self.head(0)

@@ -1,5 +1,75 @@
 # Sprint 05 · 45 · Profili spenti e prova composta
 
+## Open data
+
+La sezione facoltativa `openData` di `ouf.site-profile.v1` segue lo
+[schema](../config/site-profile/profile.schema.json). Copiare la sezione
+dell'[esempio sintetico](../profiles/row-model/open-data-settings.example.json)
+nel profilo privato. Usare l'origine HTTPS senza percorso, un prefisso in
+minuscolo senza barra finale, come lo accetta il Gateway, e solo caselle funzionali degli uffici. Ogni elenco in `roots`
+sostituisce la corrispondente [famiglia di serie](../profiles/row-model/open-data-roots.json).
+La generazione preliminare include la sezione risolta nelle proiezioni degli
+host interessati. Immagini e pacchetti di trasporto restano identici.
+Senza sezione la generazione conserva anche i byte del piano precedente.
+
+Nel fascicolo riportare la sezione risolta in `approved.openData`, coperta
+dall'impronta di approvazione. Impostare `stableRowIds` a `true` solo dopo
+la verifica degli identificativi stabili delle righe CSV (514, fetta 2).
+Gli interruttori descrivono il passo previsto. Si accendono nell'ordine
+Semantic, UDP, Gateway, MCP, Onboarding. Dal passo Gateway il confronto
+del bundle verifica i due POST privati open data, la lettura delle famiglie
+e una sola rotta pubblica con URI, filtro del prefisso e nome file coerenti.
+
+### Compilazione di openData
+
+| Campo | A che cosa serve | Chi lo decide |
+|---|---|---|
+| publicOrigin, path | Origine HTTPS e percorso del catalogo | Gestore del sito |
+| tenant, publisher, ipaCode | Identificativo già in tenants, denominazione e codice IPA | Ente |
+| offices, catalog | Nomi e caselle funzionali, titolo e descrizione anche su più righe | Ente |
+| language, license | Lingua UE e licenza completa di URI, nome, tipo italiano ed etichetta | Ente, partendo dai valori italiani |
+| themes, frequencies, hvdCategories | Associare codici ufficiali a nomi leggibili | Responsabile catalogo |
+| national, roots | Riconoscere possibili dati personali e relative classi | Responsabile dati |
+| fileStem | Nome dei file senza estensione, condiviso con Gateway | Gestore |
+| limits.editionIntervalSeconds, draftHours, maxWorkers | Cadenza, scadenza bozze e capacità di calcolo | Gestore UDP |
+| limits.maxHeldPercent, concurrentDownloads | Soglia percentuale e download per replica | Ente e gestore UDP |
+| limits.requestsPerMinute, downloadsPerAddress, downloadsTotal, maxDurationSeconds | Frequenza, simultaneità per indirizzo e totale, durata in secondi | Gestore Gateway |
+| udpPublicBaseUrl, mcpPublicBaseUrl | Verificare eventuali URL già previsti contro publicOrigin + path | Gestore, facoltativi |
+| includeTerritorial, stableRowIds, switches | Politica territoriale, dichiarazione sulle righe e passi previsti | Ente e responsabile installazione |
+
+I [valori italiani](../profiles/row-model/open-data-defaults.json) si applicano
+alle proprietà omesse. Per sostituire una mappa, una licenza o il gruppo
+national fornire l’intero gruppo. Nei profili precedenti sostituire la stringa
+license con l’oggetto completo o ometterla se vale la licenza di serie.
+Compilare tenant e i tre nuovi limiti Gateway. Il [riepilogo dei parametri](OUF_OPEN_DATA_PARAMETERS.md)
+elenca formati e limiti. In ogni proiezione interessata openData.bindings
+mostra i parametri pianificati. Escludere bindings dalla sezione di ingresso
+e dal fascicolo. La generazione preliminare non attiva servizi.
+Prima di quel passo, o senza la sezione, un bundle che apre gli open data è rifiutato.
+Spegnendo Onboarding si fermano le nuove regole. Spegnendo UDP o Gateway
+si sospendono gli scarichi. Alla ripresa verificare le approvazioni in vigore.
+
+### Strumenti di controllo
+
+| Comando | Uso |
+|---|---|
+| `& $python -B -m tools.row_model_profiles open-data profiles/row-model/open-data-settings.example.json` | Controlla il frammento di configurazione. Il rifiuto indica il campo interessato. |
+| `& $python -B -m tools.row_model_profiles.public --base "$Base" --file "$Tabella=$Impronta" --draft "$Bozza" --removed "$Tolta"` | Lettura HTTPS anonima dopo l'accensione. Usare come base l'origine e il prefisso. |
+
+Ripetere `--file` per ogni tabella attiva a catalogo, con il nome pubblico
+e lo SHA-256 approvato del CSV in formato `sha256:…`. Usare
+`--outside-catalog` con lo stesso formato per una tabella territoriale
+esclusa. Il controllo confronta i dataset e le distribuzioni del catalogo
+RDF/XML, i dati dell'editore, l'identificativo IPA, il collegamento al CSV,
+l'impronta dei byte, ETag e la risposta parziale al primo byte. Per la bozza
+richiede 404 e per il file tolto 410 con scheda mantenuta.
+`--timeout` sono i secondi di silenzio ammessi, `--max-seconds` la durata
+massima di ogni risposta, `--max-catalog-bytes` la dimensione massima del
+catalogo. Un catalogo con DTD è rifiutato. `--file-stem` indica il nome dei
+file, se diverso da `dati`. Per DCAT-AP 3.0.1 usare
+`--shacl "$FormeLocali"` con le forme Turtle e le librerie locali
+`rdflib` e `pyshacl`. L'esito distingue il controllo SHACL richiesto.
+
 ## Perimetro e riproduzione
 
 Preparazione offline per sei moduli e V. Nessun ingresso nell'esecutore, nessun invio al sito. Il [profilo](../profiles/row-model/profile.json) elenca proprietà esatte, sorgenti e riferimenti per installazione. Il [piano](../releases/row-model-plan.json) è chiuso con `apply=false` e `rollbackCompatible=false`. Il [registro D-065](../contracts/row-model-register.json) usa il formato del registro di configurazione. Il profilo host operativo rimane invariato.
@@ -22,13 +92,13 @@ python -B -m tools.row_model_profiles load "$CampioniSintetici"
 
 ### Formato di scambio proposto per la qualifica
 
-* `approved.json` viene dal coordinatore. Passare H del file JSON canonico dal canale di approvazione indipendente. Contiene pin di piano, profilo, A2, manifest pubblico, parametri, selezione, catalogo, checksum nativi, candidato, istanti, ambiti già legati e archi D-080. Ogni arco indica previous, candidate, previousConfig, candidateConfig, database, sql, migrations, states e ciHash della prova del modulo. Ogni `<modulo>-ci.json` riporta gli stessi dati, immagine, configurazione e database al riavvio, dipendenze conservate, controlli superati, fault e v1. Vedere [confronto per salto](../tools/row_model_profiles/release.py).
+* `approved.json` viene dal coordinatore. Passare H del file JSON canonico dal canale di approvazione indipendente. Contiene pin di piano, profilo, A2, manifest pubblico, parametri, valori previsti della visibilità, selezione, catalogo, checksum nativi, candidato, istanti, ambiti già legati e archi D-080. Ogni arco indica previous, candidate, previousConfig, candidateConfig, database, sql, migrations, states e ciHash della prova del modulo. Ogni `<modulo>-ci.json` riporta gli stessi dati, immagine, configurazione e database al riavvio, dipendenze conservate, controlli superati, fault e v1. Vedere [confronto per salto](../tools/row_model_profiles/release.py).
 * `observed.json` contiene sequenza, eventi A2, bindings estratti dagli artefatti candidati per le sole proprietà in matrice, switches osservati, delta, parametri, opzioni Gateway e osservazioni del bundle. Gli export devono essere indipendenti dal profilo atteso. Includere `a2.zip` originale, `gateway-qualification.json` con le quattro generazioni off, dual, signed ed exchange e `gateway-routes.json` con i gruppi routes, gateway.rowModel.catalogMethod, catalogBodyBytes e limits osservati. L'autenticità del canale CI e delle ricevute è a carico della pipeline esistente. Una simulazione con i due lati prodotti dalla stessa fixture prova il confronto soltanto.
 * `manifest.json`, `release.json`, `semantic-view.json` di 31, `profiles.json` dai byte del file O, `sources.json`, `pairs.json` e `approval32.json` di 32. Le ultime tre liste (per l'approvazione il membro selection) seguono l'ordine delle sole regole v2. Le impronte delle singole PAIR sono parte dell'approvazione. I campi di prova locali non si aggiungono al comando firmato.
 * `candidate.json` è la busta pubblicata da 32. `runtime.json` è la risposta runtime con il documento nativo in bundle. Confrontare anche le ricevute originali dei consumatori fuori da questa sintesi. La qualifica incrociata sulle revisioni finali 31–36 è pendente.
 
 * `qualification.json` è vincolato da `approved.qualificationHash`. Contiene routes (documento RowControlGateway), identities indicizzate per scope, origin privata, recovery e trustedOrigin Semantic, udpReplicas e flyway per start/restart, semanticReplicas, csv e rotation, packageHash di `exchange-bundle.json`. Le attestazioni di sessione confrontano hash, mai cookie in chiaro. `receipts.json` contiene le risposte I e U con pin esterni `approved.ownerPins`, digest immagine, istante, H candidato ed evidence, configurazione materializzata e job U ripreso dal grant I. Il confronto dipende dalla provenienza autenticata degli export a monte. Non firma e non emette ricevute.
-* `--vectors <directory>` permette di confrontare le quattro copie esterne con i pin integrali della decisione 40 incorporati in [vectors.py](../tools/row_model_profiles/vectors.py). Le copie locali sono sufficienti. L'archivio THS passa la prova di forma. Il preflight rimuove soltanto `evidence.attestations`, anche da H(evidence). Il candidato `sha256:7cd717aca936de7a3a444cbf9bad0e27c6c436e049aac600f361d304a20f7379` manca di pin nativi di esecuzione e regole richieste da U. Il suo esempio di installazione resta inammissibile. Occorre la pubblicazione completa di O con pin ricalcolati e controlli reali, decisioni correnti, job U INSTALLED e grant I confermato prima dell'installazione I. L'attivazione è distinta.
+* `--vectors <directory>` permette di confrontare le sei copie esterne con i pin integrali incorporati in [vectors.py](../tools/row_model_profiles/vectors.py). Le copie locali sono sufficienti. L'archivio THS passa la prova di forma. Il preflight rimuove soltanto `evidence.attestations`, anche da H(evidence). Il candidato `sha256:7cd717aca936de7a3a444cbf9bad0e27c6c436e049aac600f361d304a20f7379` manca di pin nativi di esecuzione e regole richieste da U. Il suo esempio di installazione resta inammissibile. Occorre la pubblicazione completa di O con pin ricalcolati e controlli reali, decisioni correnti, job U INSTALLED e grant I confermato prima dell'installazione I. L'attivazione è distinta.
 
 ## Banco locale e riferimento Lab
 
@@ -74,10 +144,17 @@ Ogni chiave sotto `bindings.<modulo>` è la proprietà consumata o l'opzione di 
 | Catalogo e unità | OUF_ANALYSIS_TABLE_CATALOG_HASH, OUF_ANALYSIS_ROW_MODEL_V2_UNITS e suffisso _HASH | 33 | assenti | H catalogo di 31, H selezione di 32 | mantenere terna e pratica già fissate |
 | ouf.ingestion.mapping-bundle.enabled e ouf.ingestion.vertical.enabled | proprietà diretta e OUF_ING_VERTICAL_ENABLED | 34 | false o V storica | riserva prima della rilevabilità, poi attivazione separata | drenare con lock, trattenere riserva |
 | directory, publication-checksums, max-partition-bytes, poll-ms | ouf.ingestion.mapping-bundle.* | 34 | richiesti per la prova | volume privato assoluto, lock esclusivo, fsync e sostituzione atomica, token e certificato client | riagganciare journal e checkpoint senza doppio writer |
+| ouf.udp.visibility.enabled | OUF_UDP_VISIBILITY_ENABLED | UDP | false | [controllo delle combinazioni](#visibilità-dopo-la-pubblicazione), permesso di servizio e rotte Gateway | spegnere non riapre nulla, lo stato salvato resta |
+| ouf.udp.permits-not-before, ouf.onboarding.row-model.permits-not-before | OUF_UDP_PERMITS_NOT_BEFORE, OUF_ONB_ROW_MODEL_PERMITS_NOT_BEFORE | UDP, Onboarding | assenti (nessun limite) | solo dopo il ripristino di un database, stesso istante nei due moduli e su tutte le repliche | mantenerli finché esistono permessi più vecchi |
+| ouf.onboarding.row-model.visibility-enabled | OUF_ONB_ROW_MODEL_VISIBILITY_ENABLED | Onboarding | false | ultimo ad accendersi | primo a spegnersi, mantenendo la rotta per le consegne già salvate |
+| --publishedData | OUF_GATEWAY_INCLUDE_PUBLISHED_DATA | Gateway | assente | solo true letterale nella variabile di CI, poi pubblicare il bundle. Con --include-row-model-exchange aggiunge le due rotte private della visibilità | bundle precedente dopo i moduli |
+| OUF_DISPLAY_TIME_ZONE | OUF_DISPLAY_TIME_ZONE | MCP | assente (decide il modulo) | nome IANA, uguale su tutte le repliche | togliere la variabile |
 | ouf.udp.deferred-visibility.enabled, ouf.udp.materialization-recovery.enabled | OUF_UDP_DEFERRED_VISIBILITY_ENABLED, OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED | 35 | false o recovery storica | policy, storico OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH, profili e worker | isolare candidate e conservare ACK |
-| ouf.onboarding.row-model.units-hash e row-control.enabled, routes-file, poll-ms | OUF_ONB_ROW_MODEL_V2_UNITS_HASH e OUF_ONB_ROW_CONTROL_* | 32 | controllo spento | sei route O/Authorization, due destinatari e URL lookup con medesimo scope | preservare outbox e audit |
+| ouf.onboarding.row-model.units-hash e row-control.enabled, routes-file, poll-ms | OUF_ONB_ROW_MODEL_V2_UNITS_HASH e OUF_ONB_ROW_CONTROL_* | 32 | controllo spento | canali dello [schema condiviso delle rotte](../profiles/row-model/row-control-routes.schema.json), URL lookup con medesimo scope | preservare outbox e audit |
 | authority-directory, token-directory, withdrawal-client, pin SHA-256 client e Gateway, decision-path | ouf.ingestion.mapping-bundle.* e activation.tenant-id | 34 | percorsi espliciti | IAM, due GET e H del grant integrale | riconciliare autorità e journal |
 | IAM e workload O, Authorization, I | OUF_ING_IAM_*, OUF_UDP_IAM_*, OUF_UDP_TENANT_ID, OUF_UDP_*_WORKLOAD | 34/35 | storico preservato | issuer, audience, client e certificato attestati | isolare permessi e storico |
+| Client dei servizi per i CSV | OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT, OUF_ONB_ROW_MODEL_INGESTION_CLIENT, OUF_ONB_ROW_MODEL_UDP_CLIENT, ouf.udp.mapping-reader | Onboarding, UDP | assenti | uno diverso per ogni servizio. `ouf.udp.mapping-reader` è il client di UDP: senza, UDP con i lotti accesi non si avvia | ripristinare insieme in Onboarding e UDP |
+| Secondo client durante la rotazione | OUF_ONB_ROW_MODEL_INGESTION_NEXT_CLIENT, OUF_ONB_ROW_MODEL_UDP_NEXT_CLIENT | Onboarding | vuoti | client nuovo dello stesso servizio, diverso da tutti gli altri. UDP può usare il client attuale o quello nuovo | svuotarli a rotazione conclusa |
 | spring.flyway.locations | SPRING_FLYWAY_LOCATIONS | 35 | classpath:db/migration,classpath:db/lot | tutte le repliche candidate e ogni riavvio | predecessore con propria configurazione |
 | --include-row-model-exchange | OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE | 36 | assente | solo con v2, artefatto completo, nessun grant | preservare lookup durante il drenaggio |
 | --include-row-model, --include-row-model-v2 | OUF_GATEWAY_INCLUDE_ROW_MODEL, OUF_GATEWAY_INCLUDE_ROW_MODEL_V2 | 36 | assenti | solo true letterale, firma v1 richiede --include-analysis-batch-start | mantenere rotte per drenaggio |
@@ -87,6 +164,44 @@ Ogni chiave sotto `bindings.<modulo>` è la proprietà consumata o l'opzione di 
 | verticalMock, projection e sourceQuota | riferimenti vertical | 39 | spento | D-119/126, D-117 | isolare il mock e preservare cursore |
 
 Gli slot `installationRefs` sono riferimenti logici `ref:…` della preparazione privata. Ripetere perHost per ogni modulo, Authorization, verticale e IAM esterno. Host, domini, IP, CIDR, rete, porta, container, identità, trust, registri, release e quote possono differire. Il piano non risolve segreti. Fornire al processo solo il suo mount o percorso e il relativo client. Riutilizzare i [binding D-104](OUF_D104_MANDATE_INSTALLATION.md) per issuer, listener e le due identità. Nessuna eredità di grant fra fonti.
+
+### Visibilità dopo la pubblicazione
+
+Una persona può chiudere o aprire una colonna di un file già pubblicato solo se quattro moduli sono d'accordo. Il controllo confronta i valori insieme, prima di toccare un modulo. Non accende nulla e non legge l'installazione.
+
+Il controllo fa parte della verifica del fascicolo: `integrated` richiede `visibility.json`, con i valori previsti **dopo** l'accensione, vincolato da `approved.visibilityHash`. Una combinazione sbagliata ferma il fascicolo con il motivo, prima dell'approvazione. Con la visibilità accesa in UDP legge le rotte da `exchange-bundle.json`. Per provare i valori da soli, o ripetere il controllo a ogni passo dell'accensione:
+
+1. Copiare i [valori di serie](../profiles/row-model/visibility-settings.json) in un file privato e scrivere i valori che i moduli avranno **dopo** la modifica. Tutti i nomi devono esserci.
+2. Con la visibilità accesa in UDP aggiungere il `bundle.json` del Gateway installato. Le variabili dicono che cosa si è chiesto, il bundle dice quali rotte esistono davvero.
+3. Ripetere prima di ogni passo di accensione o di spegnimento. Proseguire solo con `SETTINGS OK / NO APPLY`.
+
+```powershell
+python -B -m tools.row_model_profiles visibility "$ValoriPrivati" --bundle "$BundleGateway"
+```
+
+Prima di ogni interruttore preparare il permesso `ouf.udp.onboarding.visibility.write` del servizio Onboarding e, nell’IAM installato con ouf o preesistente, lo [scope `profile` della sessione THS](PROCEDURE_RILASCIO.md#3-dichiarare-una-capability-nuova). Solo dopo aggiungere `profile` alla configurazione di Onboarding: con l’ordine inverso Keycloak può rifiutare l’accesso alla THS.
+
+Ordine di accensione: righe CSV in Onboarding e lotti in UDP, lettura dei dati pubblicati in UDP, rotte Gateway, visibilità in UDP, pagina in Onboarding, visibilità in Onboarding. Per spegnere, l'ordine inverso. L'uscita riporta il motivo e i nomi da correggere, mai i valori.
+
+| Motivo | Combinazione rifiutata | Che cosa succederebbe |
+|---|---|---|
+| `EXCHANGE_REQUIRES_V2` | Scambio privato senza v2 | Il Gateway non genera il bundle |
+| `UDP_LOTS_OFF` | Visibilità o lettura dei dati pubblicati in UDP senza lotti | UDP non registra le rotte |
+| `UDP_PUBLISHED_DATA_OFF`, `GATEWAY_PUBLISHED_DATA_OFF` | Pagina o rotte dei dati pubblicati senza chi risponde | La pagina si apre e non mostra i dati |
+| `GATEWAY_VISIBILITY_ROUTES_OFF`, `GATEWAY_BUNDLE_WITHOUT_VISIBILITY` | Visibilità in uso senza le due rotte del Gateway | Le decisioni non arrivano. In UDP una colonna pubblica nuova nasce chiusa e nessuno può aprirla |
+| `GATEWAY_BUNDLE_REQUIRED` | Visibilità accesa in UDP senza il bundle da controllare | Le rotte non sono verificate |
+| `UDP_VISIBILITY_OFF` | Visibilità accesa, o data del ripristino, in Onboarding con UDP spento | UDP risponde 503 e Onboarding ripete senza fine |
+| `ONBOARDING_CONTROL_OFF`, `ONBOARDING_PAGE_OFF`, `ONBOARDING_VISIBILITY_INCOMPLETE` | Visibilità o pagina in Onboarding senza consegna, righe CSV, sessione THS o scelta delle colonne | Mancano la pagina o l'invio delle decisioni |
+| `PERMITS_NOT_BEFORE_DIFFERENT` | Date del ripristino diverse fra UDP e Onboarding | Un modulo considera validi permessi che l'altro rifiuta |
+| `PERMITS_NOT_BEFORE_FORMAT` | Data senza secondi o senza fuso | Il modulo non si avvia |
+| `TIME_ZONE_UNKNOWN`, `TIME_ZONE_DATABASE_REQUIRED` | Fuso sconosciuto, oppure postazione senza l'elenco dei fusi | MCP non si avvia. Nel secondo caso ripetere il controllo su Linux o con il pacchetto `tzdata` |
+| `SETTINGS_NAMES`, `SETTINGS_LITERAL` | Nome mancante o sconosciuto, interruttore diverso da `true` e `false` | Il confronto non sarebbe completo |
+
+Il file delle rotte di Onboarding si controlla con lo schema copiato dal modulo e con il vettore degli scambi: nessun elenco di canali è scritto nel codice. Il file può contenere il modello `$CSV` oppure i canali di una sola fonte API. Per D-244 la rotta `PREFLIGHT` del modello `$CSV` omette `policyUntil`. Per la rotta `PREFLIGHT` di una fonte API resta obbligatorio un istante. Le prove di lettura durano al massimo 24 ore e terminano prima se scadono autenticazione, consenso o un permesso temporaneo. Con la visibilità in uso la voce `VISIBILITY` del modello è obbligatoria, altrimenti è ammessa e può mancare.
+
+L'esecutore dei rilasci vede un modulo alla volta e non legge il fascicolo: un `configDelta` preparato senza fascicolo non passa da questo controllo.
+
+Il permesso di servizio e lo scope `profile` stanno in un altro servizio: questo controllo non li vede e vanno verificati a parte.
 
 ### Flyway per il candidato UDP
 
@@ -102,7 +217,7 @@ Per questo salto mantenere `expectedTail` con V47, V48 (`188485382`) e V49 (`989
 2. **Chiave CSV**. AES-256-GCM, 32 byte binari in file regolare senza link. Il custode verifica mount RO effettivo, stessa versione e materiale fra repliche, chiave #317 separata. Bloccare sessioni, drenare o isolare checkpoint per generazione, custodire la precedente e cambiare insieme. Riautorizzare sulla seconda replica, riprendere da offset e snapshot verificati una volta sola. Per tornare ripetere blocco e isolamento, rimontare la precedente ovunque e riprovare la ripresa. Ritirare solo a drenaggio dimostrato. Il test locale controlla file temporanei e ordine, la prova crittografica del servizio rimane a 31.
 3. **32/34/35**. Fissare publication nativa, mapping ed evidence. Escludere attestations dal calcolo di candidateHash e richiedere entrambi i destinatari con riferimenti distinti e validi. Confrontare bundle runtime con publication. La forma osservata per CSV lega configurationHash alla decisione nativa. Per API il consumatore 35 in task 27 verifica insieme version della scheda e configurationHash con decisione THS autonoma. La decisione 40 conferma cinque campi API e quattro CSV. Verificare anche politica corrente, storico accessibile, proiezioni, ricevuta RAW estesa, file indipendente, conclusioni e checkpoint contiguo. Promuovere solo dopo COMPLETE. Un diniego resta efficace anche su cache e replay.
 4. **36**. Generare prima spento, poi solo v2 per mediazione duale senza firma, poi v1 con firma separata senza grant. Qualificare catalog, assess, attest, catalog-changed, project, read, propose, reconcile, codelist, csv-evidence e retry HUMAN. Sessione trusted, stessa origine, cookie `__Host-OUF-SEM-XSRF` uguale a `X-XSRF-TOKEN`. Rifiutare X-CSRF-TOKEN. Confrontare 64 KiB HUMAN, retry 8192 byte, pagine CSV 2 MiB e read a 1 MiB meno uno, esatto e più uno senza troncamento. Verificare 429 e Retry-After, rifiuto anonimo, mTLS e limiti SERVICE sulle rotte private. I flag di generazione non concedono permessi.
-5. **Ritiri**. [Vettore comune](../profiles/row-model/withdrawals.json). V61 ha sette campi, sequence contigua per tenant e fonte anche cambiando bundle, version UUID opaco. Solo V62 ha authorityVersion numerica crescente per produttore, tenant, fonte e scope immutato. Entrambi i lettori registrano PUBLISH e MAPPING_READ, ciascuno applica il proprio grant. Testa ignota, buco, scadenza, deriva o revoca bloccano gli assensi. TTL massimo 24 ore. ACK per destinatario dopo commit. Su incertezza solo lookup, reinvio ammesso dopo ABSENT 200 esatto e autorità corrente. Diniego prioritario anche su buco, mai reinviare l'assenso superato. Il simulatore in memoria non prova durabilità o disponibilità del feed IAM.
+5. **Ritiri**. [Vettore comune](../profiles/row-model/withdrawals.json). V61 ha sette campi, sequence contigua per tenant e fonte anche cambiando bundle, version UUID opaco. Solo V62 ha authorityVersion numerica crescente per produttore, tenant, fonte e scope immutato. Entrambi i lettori registrano PUBLISH e MAPPING_READ, ciascuno applica il proprio grant. Il terzo campo dello scope MAPPING_READ è il ruolo, `UDP` o `INGESTION_RUNTIME`, mai il client. Testa ignota, buco, scadenza, deriva o revoca bloccano gli assensi. TTL massimo 24 ore. ACK per destinatario dopo commit. Su incertezza solo lookup, reinvio ammesso dopo ABSENT 200 esatto e autorità corrente. Diniego prioritario anche su buco, mai reinviare l'assenso superato. Il simulatore in memoria non prova durabilità o disponibilità del feed IAM.
 
 ## Sequenza protetta e D-080
 

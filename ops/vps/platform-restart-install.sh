@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this delivery commit after review (D-001).
-C=1d1b79abfd98d4413937194f7f1a058a5eab2b5e
+C=9cb0ec69f6d597eed86b0f75fd71774afa8a18e6
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   { echo 'Pin della consegna mancante' >&2; exit 2; }
 [[ ${OUF_PYTHON-} == /* && -x $OUF_PYTHON ]] ||
@@ -15,17 +15,11 @@ fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
+# Whole packages: install.py alone knows which files enter the boot archive.
 files=(scripts/platform-restart.py ops/vps/systemd/ouf-platform-start.service
-       tools/platform_restart/__init__.py tools/platform_restart/controller.py
-       tools/platform_restart/docker.py tools/platform_restart/identity.py
-       tools/platform_restart/install.py tools/platform_restart/profile.py
-       tools/module_release/__init__.py tools/module_release/contract.py tools/module_release/frame.py
-       tools/module_release/public_output.py tools/module_release/fingerprints.py)
-for file in "${files[@]}"; do
-  mkdir -p -- "$stage/$(dirname -- "$file")"
-  GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 git --no-replace-objects -C "$repo" cat-file blob "$C:$file" > "$stage/$file"
-  expected=$(sha256sum < "$stage/$file")
-  delivered=$(sha256sum < "$repo/$file")
-  [[ $delivered == "$expected" ]] || { echo 'Hash della consegna diverso' >&2; exit 1; }
-done
+       tools/platform_restart tools/module_release tools/cert_autorenew
+       tools/site_profile tools/analysis_mandate_deploy tools/row_model_profiles)
+export GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1
+git --no-replace-objects -C "$repo" diff --quiet "$C" -- "${files[@]}" || { echo 'Hash della consegna diverso' >&2; exit 1; }
+git --no-replace-objects -C "$repo" archive "$C" -- "${files[@]}" | tar -x -C "$stage"
 env -i LC_ALL=C PATH="$(getconf PATH)" "$OUF_PYTHON" -I -B "$stage/tools/platform_restart/install.py" "$C" "$@"

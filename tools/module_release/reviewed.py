@@ -1,11 +1,12 @@
 """Opt-in release and return journal. All callers hold the installation flock."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal as signals
 import tempfile
 
 from . import operation as op
-from . import frame
+from . import dossier, frame, history, resilience
 from .docker import Docker
 from .config_delta import approval_lines, expected_after, validate_delta
 from .contract import SHA, digest, matches, require
@@ -14,8 +15,8 @@ from .profile_options import reviewed as enabled
 OWNER_LABEL = "ouf.release.plan"
 
 
-def projected(p, old):
-    return expected_after(old, p["configDelta"]) if "configDelta" in p else old
+def configured(p, old):
+    return resilience.project(p, expected_after(old, p["configDelta"]) if "configDelta" in p else old)
 
 
 def request(p, old, defaults):
@@ -36,7 +37,7 @@ def request(p, old, defaults):
     removed = [r["name"] for r in p.get("configDelta", {}).get("env", []) if r["after"] is None]
     if removed:
         req["Env"] = [e for e in req["Env"] if e.partition("=")[0] not in removed] + removed
-    return req
+    return resilience.check_launch(p, req, defaults)
 
 
 def stamp_request(req, root):
@@ -44,19 +45,19 @@ def stamp_request(req, root):
     return req
 
 
-def review_lines(p):
-    return approval_lines(p["configDelta"], p.get("showValues", ()))
+def review_lines(p, plan):
+    return dossier.lines(plan) + approval_lines(p["configDelta"], p.get("showValues", ())) + resilience.lines(p)
 
 
 def bind_plan(p, body, old):
-    body["createPlanLabel"] = OWNER_LABEL
+    body.update({**resilience.review(p), **dossier.review(p)}, createPlanLabel=OWNER_LABEL)
     if "configDelta" in p:
         body.update(configDeltaSha256=op.public_output.binding("configDelta", p["configDelta"]),
-                    approvalLines=review_lines(p))
+                    approvalLines=review_lines(p, body))
     # Re-planning after an interruption before stop may observe exactly the same generation.
     directory = Path(p["journal"])
-    while (directory / digest(body) / "return-receipt.json").is_file():
-        body["previousReturn"] = digest(body)
+    for previous in op.journal_history(directory, "", "return-receipt.json", lambda: digest(body)):
+        body["previousReturn"] = previous
     return body, old
 
 
@@ -107,29 +108,65 @@ def unlock(lock, stamp):
     cleanup(lock, stamp)
 
 
+def retire_untouched(p):
+    """A release refused before touching the service must not prevent the next, corrected one."""
+    lock = lock_path(p)
+    if not (lock / "owner.json").is_file():
+        return
+    stamp = op.read(lock, "owner.json")["planSha256"]
+    require(matches(SHA, stamp), "LOCK_OWNER_UNPROVEN")
+    root = lock.parent / stamp
+    if not (root / "receipt.json").is_file():
+        return
+    result = op.read(root, "receipt.json")
+    if result.get("status") == "HELD" and result.get("planSha256") == stamp and history.no_effect(root, result):
+        unlock(lock, stamp)
+
+
 def apply(p, stamp, runtime, previous, defer):
     result = {"operation": "module-release", "status": "HELD", "planSha256": stamp}
     try:
         require(matches(SHA, stamp), "PLAN_DIGEST_REQUIRED")
         lock = lock_path(p)
-        require(not lock.exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
         rt = runtime or op.Docker(p)
-        body, old = op.observe(p, rt, previous)
-        require(digest(body) == stamp, "PLAN_CHANGED")
         root = lock.parent / stamp
-        require(not root.exists(), "PLAN_ALREADY_CONSUMED")
-        acquire(lock, stamp, body)
-        root.mkdir(mode=0o700)
+        continuing = getattr(rt, "local_resume", False) is True and lock.exists()
+        if continuing:
+            owner(lock, stamp)
+            require(not (root/"stop-intent.json").exists(), "PLAN_ALREADY_CONSUMED")
+        else:
+            require(not lock.exists(), "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
+            require(not root.exists(), "PLAN_ALREADY_CONSUMED")
+        try:
+            body, old = op.observe(p, rt, previous)
+            require(digest(body) == stamp, "PLAN_CHANGED")
+            if p.get("sameSchema") and p["module"] == "mcp":
+                # Keep the potentially long image load outside the SQL fence.
+                # No service journal or STOP until the database admits us.
+                op.load_package(p, rt, body, lock.parent)
+                rt.begin_admission(old)
+        except Exception as exc:
+            from .generation import transient
+            if p.get("sameSchema") and (transient(exc) or op.reason(exc) == "PREDECESSOR_NOT_READY"):
+                return dict(result, status="RETRY", reason=op.reason(exc), waiting=True)
+            raise
+        if not continuing:
+            acquire(lock, stamp, body)
+        root.mkdir(mode=0o700, exist_ok=continuing)
         op.sync_dir(root.parent)
         if "configDeltaSha256" in body:
-            result["configDeltaSha256"] = body["configDeltaSha256"]
+            result.update(dossier.receipt(body))
         try:
             op.execute(p, rt, body, old, root, result, defer)
+        except op.SignalRetry as exc:
+            return dict(result, status="RETRY", reason=op.reason(exc))
         except Exception as exc:
             result["reason"] = op.reason(exc)
         publish_result(rt, root, result)
         if result["status"] == "READY" or result.get("rollback") == "ROLLED_BACK":
             unlock(lock, stamp)
+        else:
+            retire_untouched(p)
     except Exception as exc:
         result.update(status="HELD", reason=op.reason(exc))
     return result
@@ -160,7 +197,7 @@ def defaults(p, image_defaults, restoring):
 
 
 def body_args(p, old, doc, image, config_image, restoring):
-    if not restoring and "configDelta" in p:
+    if not restoring and ("generation" in p or "configDelta" in p or resilience.enabled(p)):
         old = projected(p, old)
         removed = removals(p)
         if removed:
@@ -182,7 +219,8 @@ def stable(doc):
     # Docker normalizes explicit false (CREATE) back to null on first start.
     if host.get("OomKillDisable") is False:
         host["OomKillDisable"] = None
-    return op.public_output.observed_binding("stable-frame", doc, [doc["Id"], doc["Image"], frame.configuration(doc), host, doc["Mounts"], doc["Path"], doc["Args"]])
+    mounts = frame.frame_mounts(doc)
+    return op.public_output.observed_binding("stable-frame", doc, [doc["Id"], doc["Image"], frame.configuration(doc), host, mounts, doc["Path"], doc["Args"]])
 
 
 def endpoints(old, doc, *, candidate=False):
@@ -264,8 +302,14 @@ def park_guard(p, rt, old, root, cid):
                     and (not signal or signal["epoch"] == observed), "START_GENERATION_CHANGED")
         else:
             require(state["Pid"] == 0 and (op.never_started(doc) or state["Status"] == "exited"), "STOP_UNCONFIRMED")
-            require(op.never_started(doc) or binding or signal or park or started,
-                    "START_GENERATION_UNCONFIRMED")
+            if not (op.never_started(doc) or binding or signal or park or started):
+                # The first process may have exited before the first inspect.
+                # This evidence authorizes isolation only, never a new START.
+                require("generation" in p and observed[1] and observed[1] != "0001-01-01T00:00:00Z"
+                        and optional(root, "created.json") == {"cid": cid}
+                        and optional(root, "create-proof.json") == {"cid": cid, "stableFrameSha256": stable(doc)}
+                        and optional(root, "start-intent.json") == {"cid": cid}
+                        and not (root / "migration-plan.json").exists(), "START_GENERATION_UNCONFIRMED")
             endpoints(projected(p, old), doc, candidate=True)
         return doc
     return verify
@@ -302,8 +346,8 @@ def check_present(root, name, expected, reason):
 def save_frame(root, saved, plan):
     # Docker cannot report detached endpoints. Retain their authenticated
     # preimage and the approved plan together before the first stop.
-    op.record(root, "baseline.private.json", saved)
-    op.record(root, "return-frame.json", {"baseline": saved, "plan": plan})
+    op.confirm(root, "baseline.private.json", saved)
+    op.confirm(root, "return-frame.json", {"baseline": saved, "plan": plan})
 
 
 def return_state(p, rt, old, root, plan, receipt=None):
@@ -358,24 +402,27 @@ def release_gate(check, p, rt, old, cid, restoring):
     return generation, checked
 
 
-def claim_signal(p, rt, checked, root, name, claim):
-    op.record(root, name, claim)
-    if p["configDelta"].get("binds"):
-        check_binds(p, rt, checked())
-
-
-def signal(rt, checked):
+@contextmanager
+def prepared_signal(rt, checked):
+    """Keep the verified task pinned across the caller's journal write and send."""
     if not isinstance(rt, Docker):
-        rt.signal(checked()["Id"])
+        yield rt.signal, checked()["Id"]
         return
     # Pin the task before the final CID, epoch, argv and installed-handler checks.
     doc = checked()
     fd = os.pidfd_open(doc["State"]["Pid"])
     try:
         require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        signals.pidfd_send_signal(fd, signals.SIGUSR1)
+        yield signals.pidfd_send_signal, fd, signals.SIGUSR1
     finally:
         os.close(fd)
+
+
+def signal(rt, checked, *, before_send=None):
+    with prepared_signal(rt, checked) as (send, *args):
+        if before_send:
+            before_send()
+        send(*args)
 
 
 def recycle_edge(root, cycle):
@@ -500,7 +547,7 @@ def restored(p, rt, old, cid, root, plan):
         parked = park_guard(p, rt, old, root, cid)(rt.inspect(cid))
         require(parked["Name"] == "/" + p["failedName"] and not parked["State"]["Running"]
                 and not parked["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
-    status = op.ready_status(rt, checked(), p["readiness"])
+    status = restored_status(p, rt, old, root, checked)
     require(status, "PREDECESSOR_READINESS_NOT_UP")
     return {"status": "ROLLED_BACK", "planSha256": root.name, "restoredCid": old["Id"],
             "predecessorReadiness": "UP", "predecessorReadyHttp": status,
@@ -515,14 +562,14 @@ def confirm_return(root, cid, stamp):
         op.confirm(root, "return-intent.json", intent)
 
 
-def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, published_receipt=None):
+def restore_release(p, stamp, runtime, *, publication=None, approved_plan=None, published_receipt=None):
     from .profile_options import reviewed_return_allowed
     require(matches(SHA, stamp) and reviewed_return_allowed(p), "INVALID_RETURN_PLAN")
     lock = lock_path(p)
     root = lock.parent / stamp
     result = {"planSha256": stamp, "status": "HELD"}
     try:
-        op.validate_profile_options(p)
+        op.validate(p) if "generation" in p else op.validate_profile_options(p)
         if lock.exists():
             owner(lock, stamp)
         if (root / "plan.json").exists():
@@ -577,7 +624,7 @@ def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, publi
             final = restored(p, rt, old, cid, root, plan)
             saved = op.read(root, "return-receipt.json")
             require(saved.get("predecessorReadyHttp") in p["readiness"]["acceptStatus"] and
-                    dict(final, predecessorReadyHttp=saved["predecessorReadyHttp"]) == saved, "RETURN_RECEIPT_CHANGED")
+                    dict(final, predecessorReadyHttp=saved["predecessorReadyHttp"], **op.event_fields(saved)) == saved, "RETURN_RECEIPT_CHANGED")
             if lock.exists():
                 unlock(lock, stamp)
             else:
@@ -595,11 +642,16 @@ def return_run(p, stamp, runtime, *, publication=None, approved_plan=None, publi
         confirm_return(root, cid, stamp)
         op.restore(p, rt, old, cid, root)
         final = restored(p, rt, old, cid, root, plan)
+        op.stamp_event(final)
         op.confirm(root, "return-receipt.json", final)
         unlock(lock, stamp)
         return final
     except Exception as exc:
         result["reason"] = op.reason(exc)
+        if "generation" in p:
+            from .generation import transient
+            if transient(exc):
+                result["status"] = "RETRY"
         return result
 
 
@@ -613,12 +665,24 @@ def rollback(p, rt, old, root, result, exc):
         if cid:
             result["successorCid"] = cid
         status = op.restore(p, rt, old, cid, root)
+        if p.get("sameSchema"):
+            op.verify_flyway_return(p, rt, old, root)
+            op.verify_database(p, rt, old, root)
+            parked = rt.inspect(cid)
+            require(parked["Id"] == cid and parked["Name"] == "/" + p["failedName"]
+                    and not parked["State"]["Running"] and not parked["NetworkSettings"]["Networks"],
+                    "PARK_UNCONFIRMED")
+            proof = dict(cid=cid, name=p["failedName"], isolated=True,
+                         databaseSha256=plan.get("databaseSha256") or digest(plan["flywayBaseline"]),
+                         restored=op.read(root, "restore-generation.json"))
+            op.confirm(root, "return-proof.json", proof)
+            result["returnProofSha256"] = digest(proof)
         result.update(rollback="ROLLED_BACK", restoredCid=old["Id"], predecessorReadiness="UP", predecessorReadyHttp=status)
     except Exception as failure:
         result["rollbackReason"] = op.reason(failure)
 
 
-def verify_restore_schema(p, rt, old, root):
+def verify_shared_schema(p, rt, old, root):
     if enabled(p) and "database" in p["migration"]:
         receipt = optional(root, "receipt.json") or {}
         if receipt.get("status") == "READY":
@@ -633,7 +697,7 @@ def verify_restore_schema(p, rt, old, root):
 
 def return_compatible(p, root, candidate=None, rt=None):
     migration = p["migration"]
-    if migration["rollbackCompatible"] is True:
+    if "generation" in p or migration["rollbackCompatible"] is True:
         return
     if migration["mode"] == "none":
         raise op.Held("MIGRATION_ROLLBACK_BLOCKED")
@@ -695,6 +759,10 @@ def resume(p, rt, stamp):
     plan = op.read(root, "plan.json")
     old = op.load_predecessor(p, rt, root)
     receipt = op.read(root, "receipt.json") if (root / "receipt.json").exists() else {}
+    local = getattr(rt, "local_resume", False) is True
+    if local:
+        require(digest(plan) == stamp and op.read(root, "stop-intent.json") == {"cid": old["Id"]},
+                "STOP_CLAIM_CHANGED")
     require(frame.snapshot(old) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
     cid = return_state(p, rt, old, root, plan)
     if receipt.get("status") == "READY":
@@ -710,7 +778,7 @@ def resume(p, rt, stamp):
         return receipt
     result = {"operation": "module-release", "planSha256": stamp, "status": "HELD", "predecessorCid": old["Id"]}
     if "configDelta" in p:
-        result["configDeltaSha256"] = plan["configDeltaSha256"]
+        result.update(dossier.receipt(plan))
     if cid:
         result["successorCid"] = cid
     if (not receipt and cid and (root / "migration-plan.json").is_file() and rt.inspect(cid)["State"]["Running"]
@@ -721,15 +789,37 @@ def resume(p, rt, stamp):
         result.update(status="GATED", migrationSha256=op.public_output.migration_binding(stage))
         op.confirm(root, "stage.json", result)
         return result
-    if (not receipt and cid and (root / "start-generation.json").is_file() and rt.inspect(cid)["State"]["Running"]
-            and not (root / "rollback-intent.json").exists()):
-        op.retained(p, rt, old)
+    started = (root/"start-generation.json").is_file()
+    if (not receipt and not (root/"rollback-intent.json").exists()
+            and (local and not started or started and cid and rt.inspect(cid)["State"]["Running"])):
+        if started:
+            op.retained(p, rt, old)
+        else:
+            require(not cid or (root/"create-intent.json").is_file(), "RECOVERY_CREATE_CHANGED")
+            req = op.candidate_request(p, rt, old, plan)
+            if p["module"] == "mcp" and rt.inspect(old["Id"])["State"]["Running"]:
+                rt.begin_admission(old)
+            op.verify_database(p, rt, old, root)
+            op.verify_before_stop(p, rt, old, plan, req, root)
         try:
+            if not started:
+                op.switch_candidate(p, rt, old, plan, req, root, result, continuing=True, new=cid)
+                cid = result["successorCid"]
             op.finish_apply(p, rt, plan, old, cid, root, result, True)
+        except op.SignalRetry as exc:
+            return dict(result, status="RETRY", reason=op.reason(exc))
         except Exception as exc:
             rollback(p, rt, old, root, result, exc)
         publish_result(rt, root, result)
         if result["status"] == "READY" or result.get("rollback") == "ROLLED_BACK":
+            unlock(lock_path(p), stamp)
+        return result
+    if local and cid:
+        if (root/"stage.json").exists():
+            result["migrationSha256"] = op.read(root, "stage.json")["migrationSha256"]
+        rollback(p, rt, old, root, result, op.Held("INTERRUPTED_RELEASE_RESTORED"))
+        publish_result(rt, root, result)
+        if result.get("rollback") == "ROLLED_BACK":
             unlock(lock_path(p), stamp)
         return result
     final = return_run(p, stamp, rt)
@@ -761,11 +851,11 @@ def recovery_review(p, root, body, proposal, old):
     if "configDelta" in p:
         delta = p["configDelta"]
         require(op.public_output.binding("configDelta", delta) == body["configDeltaSha256"], "RECOVERY_PROFILE_CHANGED")
-        proposal["approvalLines"] = review_lines(p)
+        proposal["approvalLines"] = review_lines(p, body)
     for claim in root.glob("restore-after-*/*.json"):
         name = claim.relative_to(root).as_posix()
         proposal["journal"][name] = op.public_output.journal_binding(name, op.read(claim.parent, claim.name))
-    return proposal
+    return {**resilience.review(p), **proposal}
 
 
 def reconnect_and_start(p, rt, old, root, attached):
@@ -781,8 +871,38 @@ def reconnect_and_start(p, rt, old, root, attached):
 def publish_result(rt, root, result):
     if result["status"] == "READY" and hasattr(rt, "release_run"):
         result["releaseRun"] = rt.release_run
+    op.stamp_event(result)
     op.confirm(root, "stage.json" if result["status"] == "GATED" else "receipt.json", result)
 
 
 from .public_output import release_output
-return_run = release_output(return_run)
+
+
+@release_output
+def return_run(p, stamp, runtime, **publication):
+    if "generation" in p:
+        from .generation import run
+        return run(p, stamp, runtime, returning=True, **publication)
+    return restore_release(p, stamp, runtime, **publication)
+
+
+def projected(p, old):
+    after = configured(p, old)
+    if "generation" in p:
+        from .generation import project
+        return project(p, after)
+    return after
+
+
+def verify_restore_schema(p, rt, old, root):
+    if "generation" in p:
+        from .generation import verify_origin
+        return verify_origin(p, rt, old, op.read(root, "plan.json"))
+    return verify_shared_schema(p, rt, old, root)
+
+
+def restored_status(p, rt, old, root, checked):
+    status = op.ready_status(rt, checked(), p["readiness"])
+    if "generation" in p:
+        verify_restore_schema(p, rt, old, root)
+    return status

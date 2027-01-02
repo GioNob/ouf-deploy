@@ -5,6 +5,396 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "externalSearchMachine1472": {
+    "dateLocal": "2027-01-02",
+    "variant": "ricerca-esterna",
+    "guest": "tests/integration/macchina_ricerca.py",
+    "offlineTests": "tests/test_macchina_ricerca.py",
+    "qemuVerified": false,
+    "externalReviewVerified": false
+  },
+  "localModuleRelease1455": {
+    "dateLocal": "2027-01-02",
+    "guide": "docs/INSTALLARE_OUF.md#rilascio-locale-senza-runner",
+    "command": "scripts/a5/rilascia.py",
+    "scope": "production runner=false, ordinary same-schema release",
+    "offlineTests": ["UDP Flyway gate", "MCP without migration", "Ed25519", "resume", "automatic rollback"],
+    "liveReleaseVerified": false
+  },
+  "localProductionMachine1459": {
+    "dateLocal": "2027-01-02",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PROVA_MACCHINA_1456.md",
+    "variant": "produzione-locale",
+    "runner": false,
+    "syntheticCustodian": "EXPLICIT_QEMU_ONLY",
+    "defaultCustody": "MANUAL",
+    "publicPort": 443,
+    "backupProfile": "SALUTE_IF_RECIPIENT_CONFIGURED",
+    "excluded": ["aggiorna", "ritorno", "copia"],
+    "qemu": "NOT_RUN",
+    "pending": ["Kit with updated code", "Installation, THS and Caddy", "Reboots, power cut and acceptance checks"]
+  },
+  "localProductionMachine1456": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PROVA_MACCHINA_1456.md",
+    "variant": "produzione-locale",
+    "runner": false,
+    "tls": "catena-fornita",
+    "syntheticCustodian": "REFUSED",
+    "qemu": "NOT_RUN",
+    "pending": ["Manual approvals on isolated QEMU", "THS login probe", "Backup availability without runner"]
+  },
+  "liveCatalogMachine1445": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "model": "modello produzione --cataloghi",
+    "providers": [
+      "public",
+      "eu"
+    ],
+    "offlineDestinations": "attesa",
+    "updatesLimitMinutes": 360,
+    "pending": [
+      "Linux guest with Docker, restart, power loss, updates and cold backup",
+      "European CDM graph and probe against the live service"
+    ]
+  },
+  "recoveries1446": {
+    "dateLocal": "2027-01-01",
+    "journey": "tests/integration/prova_percorso.py#recuperi",
+    "live": "NOT_RUN",
+    "reminder": "THS_READ_ONLY",
+    "pending": ["CSV_PARTIAL_REVIEW", "CSV_VISIBLE_ANOMALIES", "MINE_STOP", "REMINDER_READ"]
+  },
+  "operatorLocks1430": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "lockWaitSeconds": 120,
+    "pythonPassed": 282,
+    "pythonSkipped": 1,
+    "checks": "Sei percorsi manuali, scadenza e contesa simulate, priorità allo spegnimento, secondo giro con 121 prove superate su copia notturna, certificati e percorsi correlati",
+    "limits": "Windows, senza flock Linux reale, systemd, rete, Docker o installazione"
+  },
+  "tlsInstallationArchive1426": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 62,
+    "tlsModelSweeps": 8640,
+    "archive": "MCP sostitutivo, piano prima di CREATE, approvazione e maintenance.proof di prova, giornale e puntatore A2 dopo readiness",
+    "checks": "Lettura da un secondo processo Python isolato, riavvio e cambio CA simulati, rifiuto di CID, immagine o etichetta diversi e ricevuta mancante",
+    "pending": "CI Linux per custodia root, Docker e systemd con rinnovi ripetuti e cambio di CA"
+  },
+  "referencePermissions1425": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "document": "docs/OUF_PERMESSI_COLLEGAMENTI_1425.md",
+    "restrictedRelationshipGrants": {
+      "titolare": ["urban.relationship.read", "urban.object.related_search"],
+      "riferimenti": ["urban.relationship.read"]
+    },
+    "restrictedObjectAccessAdded": false,
+    "groupDecision": "IN_ATTESA_PERMESSO_GRUPPO_1336",
+    "pythonPassed": 441,
+    "pythonSkipped": 8,
+    "mcpCallsValidated": 288,
+    "liveVerified": false
+  },
+  "certificateInterruption1422": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "interruptedCases": 28,
+    "pythonPassed": 207,
+    "pythonFailed": [
+      "test_platform_restart.PlatformTests.test_delivery_pin_matches_current_commit"
+    ],
+    "launcherCommit": "99dafe008c22610c894fe8a445af1860b09539ee",
+    "isolatedKeytool": [
+      "standard",
+      "recovery"
+    ],
+    "simulatedRenewalResumed": true,
+    "liveVerified": false
+  },
+  "certificateRotation1419": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 260,
+    "pythonSkipped": 3,
+    "rotatedMountsVerified": ["restart", "coldCopy", "restore"],
+    "activeModuleVerified": ["install", "signedRelease", "automaticReturn"],
+    "liveVerified": false
+  },
+  "stillProcessTree1399": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_LINUX_TESTS",
+    "cause": "STORAGE_SUPERVISOR_FORKED_EVERY_SECOND",
+    "pythonPassed": 20,
+    "counterproofRed": true,
+    "liveRetirementVerified": false
+  },
+  "acceptanceRepeatedQuestion1400": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS_AND_TEST_MACHINE",
+    "pythonPassed": 81,
+    "liveMatrixVerified": true,
+    "fullAcceptanceVerified": false
+  },
+  "processReadAgain1398": {
+    "dateLocal": "2027-01-01",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 64,
+    "liveVerified": false
+  },
+  "referenceLists1389": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_COLLEGAMENTI_1389.md",
+    "scope": "LOCAL_TESTS",
+    "mcpCallsValidated": 272,
+    "pythonPassed": 254,
+    "pythonSkipped": 1,
+    "installedPairVerified": false
+  },
+  "storageCaRetirement1387": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_RITIRO_DEPOSITO_1387.md",
+    "scope": "LOCAL_TESTS",
+    "pythonPassed": 799,
+    "pythonSkipped": 14,
+    "historicalTriggerConfirmed": false,
+    "liveRetirementVerified": false
+  },
+  "powerCutRecovery1388": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_STACCO_1388.md",
+    "scope": "OFFLINE",
+    "pythonPassed": 873,
+    "pythonSkipped": 14,
+    "incidentCauseConfirmed": false,
+    "liveRestartVerified": false
+  },
+  "ordinaryRelationRehearsal1386": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_RELAZIONE_ORDINARIA_1386.md",
+    "scope": "OFFLINE",
+    "pythonPassed": 215,
+    "pythonSkipped": 1,
+    "goPassed": 1,
+    "javaPostgresPassed": 2,
+    "integratedOrdersVerified": false
+  },
+  "liveCatalogRehearsal1377": {
+    "dateLocal": "2027-01-01",
+    "document": "docs/OUF_RICERCA_DAL_VIVO_1377.md",
+    "scope": "OFFLINE",
+    "passed": 241,
+    "skipped": 1,
+    "emptyColumnVerified": false,
+    "liveRestartVerified": false
+  },
+  "tlsRehearsal1357": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_DOPPIA_FIDUCIA_1357.md",
+    "scope": "OFFLINE",
+    "passed": 129,
+    "skipped": 1,
+    "stallObservations": 60,
+    "installedManagerChanged": false,
+    "githubTlsVerified": false
+  },
+  "installerSettings1356": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_IMPOSTAZIONI_1356.md",
+    "offlineTestsPassed": 7,
+    "runtimeChanged": false,
+    "open": [
+      "row-revocation-client-and-scope",
+      "first-lot-source-ids",
+      "excel-source-time-zone"
+    ]
+  },
+  "installerClock1329": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_OROLOGIO_M8_1329.md",
+    "scope": "OFFLINE",
+    "maxErrorMs": 1000,
+    "timesyncdMaxSec": 512,
+    "missedReplies": 2,
+    "growthUs": 768000,
+    "passed": 332,
+    "skipped": 1,
+    "siteChanged": false,
+    "vmBootVerified": false
+  },
+  "referencesAndRenewals1335": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_COLLEGAMENTI_RINNOVI_1335.md",
+    "localTests": {
+      "passed": 301,
+      "skippedLinuxPermissions": 1,
+      "ciCoverageChecksPassed": 2
+    },
+    "udpInMemory": {
+      "order": [
+        "A1B1",
+        "A2B1",
+        "A1B2",
+        "A2B2"
+      ],
+      "matches": [
+        22,
+        21,
+        21,
+        22
+      ],
+      "multipleGroupsEach": 1,
+      "candidatesPerGroup": 2
+    },
+    "authorizedDecision": "IN_ATTESA_PERMESSO_GRUPPO_1336",
+    "liveVerified": false,
+    "githubLinuxVerified": false
+  },
+  "installerReaders1326": {
+    "dateLocal": "2026-12-31",
+    "document": "docs/OUF_LETTURE_BANCHE_1326.md",
+    "scope": "OFFLINE",
+    "modules": 6,
+    "relations": 122,
+    "combined": {
+      "passed": 639,
+      "skipped": 17
+    },
+    "recoveryRerun": {
+      "passed": 126,
+      "skipped": 1
+    },
+    "postgresVerified": false,
+    "siteChanged": false
+  },
+  "releaseKit1315": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "passed": 60,
+    "workflowVerified": false
+  },
+  "a5Rehearsal1314": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_PROVA_GENERALE_1314.md",
+    "passed": 418,
+    "skipped": 4,
+    "plannedInterruptions": 6,
+    "workflowVerified": false,
+    "applicationPathVerified": false
+  },
+  "a5Machine1307": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_PROVA_MACCHINA_1307.md",
+    "passed": 258,
+    "skipped": 1,
+    "machineVerified": false,
+    "applicationPathVerified": false
+  },
+  "a5ModuleResume1306": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "report": "docs/OUF_RIPRESA_MODULI_1306.md",
+    "tests": ["tests/test_module_resume.py", "tests/test_first_install_checks.py", "tests/test_module_release_generation_install.py"],
+    "siteChanged": false
+  },
+  "a5GatewayOpening1305": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "tests": ["tests/test_gateway_opening.py", "tests/test_first_install_checks.py"],
+    "report": "docs/OUF_GATEWAY_RIPRESA_1305.md",
+    "siteChanged": false
+  },
+  "a5GatewayRefusal1281": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "gatewaySource": "885f96c7bd96b269c92ea0e08bf1027d39badeda",
+    "gatewayRun": 52678179908,
+    "firstReleaseWithSimulatedAdmin": "APPLIED",
+    "injectedHttp400": "HELD_CONTEXT_REPLAYED_TWICE",
+    "machineCause": "UNPROVEN",
+    "tests": ["tests/test_a5_consegna.py", "tests/test_gateway_release.py"],
+    "siteChanged": false
+  },
+  "a5ModuleResume1281": {
+    "dateLocal": "2026-12-30",
+    "status": "OFFLINE_ONLY",
+    "tests": ["tests/test_a5_consegna.py", "tests/test_module_release_generation_install.py"],
+    "siteChanged": false
+  },
+  "d213PermissionProposal1282": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_ONLY",
+    "onboarding": "0600944a768790055315df6fe99232ea2b8d9011",
+    "originalRejection": "AUTH_POLICY_SERVICE_CONFLICT",
+    "proposalEntries": 12,
+    "finalGrants": 148,
+    "siteChanged": false
+  },
+  "references1275": {
+    "dateLocal": "2026-12-31",
+    "status": "OFFLINE_PARTIAL",
+    "document": "docs/OUF_3F_1275.md",
+    "fixtures": "tests/fixtures/reference-discovery/hashes.json",
+    "runtimeVerified": false,
+    "followUp": 1297,
+    "onboardingFixturesMatched": 22,
+    "offline": {"pythonPassed": 232, "pythonSkipped": 2, "browserPassed": 15, "saturationJava": "COMPILED_ONLY"},
+    "open": ["scopedOverride", "mcpQuestionFixture", "releasePins", "governedPublicationOnMachine", "saturationOnMachine", "rehearsal"]
+  },
+  "installerD245": {
+    "dateLocal": "2026-12-30",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/INSTALLARE_OUF.md#copia",
+    "backupNightlyDefault": false,
+    "healthMailDefault": false,
+    "siteChanged": false
+  },
+  "ontopiaWeekly": {
+    "dateLocal": "2026-12-29",
+    "status": "SEMANTIC_RELOAD_PENDING",
+    "document": "docs/OUF_A5_SERVIZI.md#aggiornamento-settimanale-di-ontopia"
+  },
+  "moduleReleaseGeneration": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_MODULE_RELEASE.md#generazione-nuova",
+    "task682": {
+      "supersedes": "review674",
+      "testedWith": "localDoubles",
+      "requires": ["distinctPostgresSystems", "instanceReceipt", "moduleBootstrapReceipt", "separateWritablePaths", "verifiedMigrationHistory"],
+      "integration": "tests/integration/test_postgres_generation.py",
+      "dockerQualification": "PENDING",
+      "siteChanged": false
+    },
+    "review674": {
+      "historical": true,
+      "testedWith": "localDoubles",
+      "requires": ["moduleBootstrapReceipt", "sourceConnectIsolation", "reservedPostgresLogin", "separateWritablePaths", "readOnlyConnectionProbe"],
+      "siteChanged": false
+    },
+    "pending": ["postgresqlQualification", "isolatedContainerQualification", "siteQualification"]
+  },
+  "moduleReleaseDossier": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_MODULE_RELEASE_DOSSIER.md",
+    "checks": ["approvedStep", "receiptPin", "expiry", "sensitiveValues", "mountedProperties", "return", "switchOff"],
+    "pending": ["a2Reinstallation", "siteQualification"]
+  },
+  "openDataPreparation": {
+    "dateLocal": "2026-12-26",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_ROW_MODEL_PROFILES.md#open-data",
+    "enabledByDefault": false,
+    "checks": ["contractPins", "startupParameters", "gatewayPublicPrefix", "sharedPublicBase", "siteProjection", "stableRowIds", "activationOrder", "anonymousLocalFixture"]
+  },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",

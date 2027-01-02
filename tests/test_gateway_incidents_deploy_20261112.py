@@ -30,7 +30,9 @@ OLD, NEW = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
 
 
 def source(commit):
-    repo = Path(os.environ.get('OUF_GATEWAY_TEST_SOURCE', str(ROOT.parent / 'ouf-api-gateway'))).resolve()
+    if not os.environ.get('OUF_GATEWAY_TEST_SOURCE'):
+        raise unittest.SkipTest('Set OUF_GATEWAY_TEST_SOURCE to the Gateway checkout with both commits')
+    repo = Path(os.environ['OUF_GATEWAY_TEST_SOURCE']).resolve()
     return subprocess.check_output(['git', '-c', 'safe.directory=' + repo.as_posix(), '-C', str(repo),
                                     'show', commit + ':tools/operational_incidents.py'])
 

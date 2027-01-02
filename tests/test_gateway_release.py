@@ -1,11 +1,14 @@
 """Offline publisher, journal and mandate fixtures for the Gateway workflow."""
 from contextlib import nullcontext
 from copy import deepcopy
+from functools import cache
+import itertools
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
 import tempfile
@@ -14,11 +17,12 @@ from unittest.mock import Mock, call, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools"), str(ROOT)]
 import gateway_admin
 import gateway_bundle as bundle
 from gateway_admin import Admin, AdminRequestError
 import gateway_operation as operation
+from gateway_policy import CSV_GRANTS, OPEN, REFERENCE_ROUTES, REFUSAL
 import mandate
 import store
 
@@ -99,17 +103,25 @@ def verify(pair):
     return bundle.verify(raw, ci, {"binding": SECRET})
 
 
-def invoke_client(planned, summary, output):
+def invoke_client(planned, summary, output, action="release", *, executor=None, **extra):
     inputs = {key: REQ[key] for key in ("sourceRun", "sourcePr", "sourceCommit", "artifact")}
     env = dict(GITHUB_RUN_ID=REQ["run"], GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=REQ["commit"],
-               DISPATCH_INPUTS=json.dumps(dict(inputs, action="release")), REVIEW_TOKEN=SECRET,
+               DISPATCH_INPUTS=json.dumps(dict(inputs, action=action, **extra)), REVIEW_TOKEN=SECRET,
                GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
     with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["client", "invoke"]), \
-            patch("subprocess.run", return_value=Mock(stdout=encoded(planned))):
+            patch("subprocess.run", side_effect=executor, return_value=Mock(returncode=0, stdout=encoded(planned))):
         runpy.run_path(str(ROOT/".github/scripts/gateway-release.py"), run_name="__main__")
 
 
 class Contract(unittest.TestCase):
+    def test_opening_waits_before_review_within_deadline(self):
+        pending = dict(status="RETRY", digest=mandate.intent(dict(REQ, opening="chatbot")))
+        with tempfile.TemporaryDirectory() as tmp, patch("time.sleep") as sleep, patch(
+                "time.monotonic", side_effect=[0, 0, 5, 10, 2100]), self.assertRaises(SystemExit) as end:
+            invoke_client(pending, Path(tmp)/"summary", Path(tmp)/"output", "open-chatbot")
+        self.assertEqual(end.exception.code, 75)
+        self.assertEqual(sleep.call_count, 3)
+
     def test_only_declared_encrypted_path_accepts_opaque_readback(self):
         desired = {"plugins": {"openid-connect": {"client_secret": SECRET, "client_id": "id"},
                                "other": {"client_secret": SECRET}}}
@@ -156,6 +168,7 @@ class Contract(unittest.TestCase):
                 response.read.return_value = encoded({"key": "/apisix/" + kind + "/item", "value":
                     {"id": "item", "create_time": 1, "update_time": 2, **target["body"]}})
                 self.assertEqual(admin.get(target), target["body"])
+                self.assertEqual(admin.get_raw(target), dict(target["body"], id="item", create_time=1, update_time=2))
                 args = conn.request.call_args.args
                 self.assertEqual(args[:3], ("GET", "/fixture/" + kind + "/item", None))
                 self.assertEqual(args[3]["X-API-KEY"], SECRET)
@@ -243,7 +256,7 @@ class Contract(unittest.TestCase):
             self.assertNotIn("Approvare", summary.read_text())
             self.assertIn(REQ["digest"], summary.read_text())
             self.assertIn("digest=" + REQ["digest"], output.read_text())
-            planned = {"status": "PLANNED", "digest": "c"*64, "recoveringRun": "69",
+            planned = {"status": "PLANNED", "digest": "c"*64, "recoveringRun": "69", "returnChanges": [],
                        "counts": {"create": 0, "update": 6, "unchanged": 1}}
             invoke_client(planned, summary, output)
             self.assertIn("pending run 69", summary.read_text())
@@ -274,6 +287,14 @@ class Contract(unittest.TestCase):
                         phase="return", digest="c" * 64, releaseRun=REQ["run"])
         with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
             authorize(rollback, dict(run, id=71))
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_RETURN_RECEIPT"):
+            authorize(rollback, dict(run, id=71), [review])
+        preview = dict(rollback, phase="plan", receipt=rollback["digest"])
+        preview["digest"] = mandate.intent(preview)
+        proof = authorize(preview, dict(run, id=71))
+        store.save(state/"71/gateway.plan.review", dict(request=preview, review=proof))
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_RETURN_RECEIPT"):
+            authorize(dict(rollback, digest="d"*64), dict(run, id=71), [review])
         self.assertTrue(mandate.hex64(authorize(rollback, dict(run, id=71), [review])))
 
     def test_legacy_plan_summary_has_only_counts_before_approval(self):
@@ -463,6 +484,15 @@ class Contract(unittest.TestCase):
                 reader.assert_called_once_with(CI["repository"], SECRET)
 
 
+EPOCH = itertools.count(1)
+
+
+def restarted(cid):
+    """The same container after an ordinary restart or a power cut: every step sees a new process."""
+    epoch = next(EPOCH)
+    return dict(cid=cid, pid=1000+epoch, started=f"boot-{epoch}", netns=[4, epoch])
+
+
 class MemoryAdmin:
     def __init__(self):
         self.data = {("routes", "one"): {"uri": "/old"}, ("plugin_configs", "cfg"): {"plugins": {}},
@@ -475,10 +505,18 @@ class MemoryAdmin:
         self.reads.append(key)
         return deepcopy(self.data.get(key))
 
+    def list_resources(self, kind):
+        return {i: deepcopy(body) for (k, i), body in self.data.items() if k == kind}
+
+    def get_raw(self, resource):
+        return self.list_resources(resource["kind"]).get(resource["id"])
+
     def list_routes(self):
         return {ident: deepcopy(body) for (kind, ident), body in self.data.items() if kind == "routes"}
 
     def write(self, resource, value):
+        if getattr(self, "before_write", None):
+            self.before_write()
         key = resource["kind"], resource["id"]
         self.writes.append(key)
         if value is None:
@@ -489,6 +527,408 @@ class MemoryAdmin:
         return deepcopy(value)
 
 
+def gateway_source():
+    source = os.environ.get("OUF_GATEWAY_SOURCE")
+    if not source:
+        raise unittest.SkipTest("Set OUF_GATEWAY_SOURCE to the Gateway checkout")
+    return Path(source)
+
+
+@cache
+def publisher_zip(live=False):
+    """Run the Gateway publisher in its own checkout. Only synthetic bindings enter the test."""
+    import subprocess
+    gateway = gateway_source()
+    if not (gateway / "tools/gateway_release_bundle.py").is_file():
+        raise unittest.SkipTest("Set OUF_GATEWAY_SOURCE to the Gateway checkout")
+    with tempfile.TemporaryDirectory() as directory:
+        from tools.site_profile import first_features
+        options = json.loads((ROOT/"tests/integration/prova-generale.json").read_bytes())["gatewayOptions"]
+        subprocess.run([sys.executable, "-B", "-c", """
+from unittest.mock import patch
+from tools.gateway_release_bundle import main
+with patch("subprocess.check_output", return_value="a"*40):
+    main()
+""", "--output", directory, "--workflow-path", ".github/workflows/ci.yml", "--run-id", "11",
+                        *first_features.gateway_options(options, live=live)], cwd=gateway, check=True)
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
+            for file in Path(directory).iterdir():
+                archive.write(file, file.name)
+        doc = json.loads((Path(directory) / "bundle.json").read_bytes())
+    return doc, raw.getvalue()
+
+
+@cache
+def publisher():
+    doc, raw = publisher_zip()
+    values = {p["name"]: {"integer": 8080, "url": "https://issuer.test"}.get(p["type"], p["name"].split(".")[-1])
+              for p in doc["placeholders"]}
+    from tools.site_profile import access, evidence
+    from tools.site_profile.first_site import gateway_defaults
+    values.update(gateway_defaults(values))
+    values.pop(access.META)
+    values.pop(access.CHALLENGE)
+    values["gateway.issuerUrl"] = "https://issuer.test/realms/test"
+    values.update({"gateway.publicApiHost": "gateway.test", "services.bindings.ouf-source-api-adapter":
+                   "non-configurato.invalid", "services.ports.ouf-source-api-adapter": 8443})
+    for service, role in access.SERVICES.items():
+        # The control service and the readers carry the name of the installation.
+        values["services.bindings." + service] = "ouf-" + role if role in (*evidence.PROFILES, "control") else role
+    ci = dict(CI, repository=doc["sourceRepository"], workflow="ci.yml", zipSha256=sha(raw))
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        (folder/(ci["zipSha256"]+".zip")).write_bytes(raw)
+        computed = values | {"gateway.publicApiBaseUrl":"https://gateway.test"}
+        verified = access.verified(folder, dict(ci=ci, values={}), computed)
+    scopes = access.published(verified["resources"], source=True)
+    values.update(access.oauth(values["gateway.issuerUrl"], "https://gateway.test", scopes))
+    endpoint, = [r["body"] for r in verified["resources"] if r["id"] == "public-mcp-endpoint"]
+    endpoint["plugins"]["openid-connect"]["scope"] = " ".join(scopes)
+    for resource in verified["resources"]:
+        if resource["kind"] == "routes" and resource["id"] not in access.NATIVE and "upstream" in resource["body"]:
+            access.module_upstream(resource["body"]["upstream"])
+    return ci, verified, values
+
+
+def first_install(test):
+    ci, _, _ = publisher()
+    from test_a5_human import FirstSite
+    from tools.site_profile import access, first_site
+    doc, raw = publisher_zip()
+    fixture = FirstSite()
+    test.addCleanup(fixture.doCleanups)
+    fixture.setUp()
+    site = fixture.render()
+    a = site["access"]
+    values = first_site.gateway_defaults({p["name"] for p in doc["placeholders"]})
+    a["gateway"] = dict(ci=ci, values=values)
+    (fixture.folder/"inbox"/(ci["zipSha256"]+".zip")).write_bytes(raw)
+    original = fixture.published(site)
+    a["humanScopes"] = access.published(original["resources"], source=True)
+    return fixture, site, original
+
+
+class PublishedGateway(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ci, cls.resources, cls.values = publisher()
+
+    def test_published_scopes_and_real_keycloak_fixture(self):
+        from tools.site_profile import access, authorization
+        from integration.prova_keycloak_chatbot import Chatbot
+        root = gateway_source()
+        rows = json.loads((root/"contracts/mcp-capabilities.json").read_bytes())["capabilities"]
+        tools = [r for r in rows if r["publicationState"] == "ACTIVE" and r["toolEligible"]
+                 and r["mcpClass"] in ("MCP_TOOL", "MCP_PROPOSAL_ONLY")]
+        tools.append(dict(toolName="source.values.doubts.read", requiredAuthorizationCapability="codelist.doubt.count"))
+        scopes = access.published(self.resources["resources"])
+        self.assertEqual(len(scopes), 31)
+        self.assertFalse(authorization.THS_ONLY.intersection(scopes))
+        descriptors = {r["requiredAuthorizationCapability"]: dict(allowedActors=["HUMAN"],
+                       requiredScope=r.get("requiredScope") or r["requiredAuthorizationCapability"]) for r in tools}
+        for caps in authorization.ACQUISITION.values():
+            for cap in caps:
+                descriptors[cap] = dict(allowedActors=["HUMAN"], requiredScope=cap)
+        self.assertEqual(sorted(scopes), authorization.tool_scopes(tools, descriptors))
+        for name in ("status", "candidates"):
+            descriptors["ouf.semantic.discovery."+name]["requiredScope"] = "ouf.semantic.discovery"
+        self.assertEqual(sorted(scopes), authorization.tool_scopes(tools, descriptors))
+        self.assertEqual(sorted(set(scopes)-{"codelist.doubt.count"}),
+                         authorization.tool_scopes(tools[:-1], descriptors))
+        probe = Chatbot(self.resources)
+        compile(probe.program(), "chatbot", "exec")
+        with tempfile.TemporaryDirectory() as folder:
+            realm = probe.realm(Path(folder))
+        chat, = [c for c in realm["clients"] if c["clientId"] == "chat"]
+        self.assertEqual(chat["optionalClientScopes"], sorted(scopes))
+        self.assertFalse(chat["consentRequired"])
+
+    def test_installer_inventory(self):
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in self.resources["resources"]}
+        self.assertEqual(len(routes), len(self.resources["resources"]))
+        self.assertEqual(routes.keys(), operation.ROUTES.keys())
+        for rid, scope in surfaces.NEW_SCOPES.items():
+            body = routes[rid]
+            self.assertEqual(body["labels"]["ouf-exposure"], "internal")
+            self.assertEqual(body["plugins"]["openid-connect"]["required_scopes"], [scope])
+            if rid in human.PROPOSAL_ROUTES:
+                self.assertEqual(body["labels"]["ouf-ths-client-id"], self.values["iam.thsClientId"])
+        surfaces.check_review_routes(routes, self.values["iam.thsClientId"])
+        page = routes[human.REVIEW]
+        for verb, suffix in (("GET", "api/x/term-plan"), ("POST", "api/x/term-plan/advance"),
+                             ("POST", "api/x/term-plan/decision"), ("GET", "recoveries/api/mandates"),
+                             ("GET", "recoveries/api/reminders"),
+                             ("POST", "recoveries/api/quarantine/00000000-0000-4000-8000-000000000001")):
+            self.assertTrue(surfaces.covers(page, verb, "/trusted-human/onboarding/"+suffix), suffix)
+        for suffix in ("api/x/term-plan/adopt", "recoveries/api/other/x"):
+            self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/onboarding/"+suffix))
+
+    def test_real_bundle_through_first_install(self):
+        from tools.site_profile import access, human, surfaces
+        from scripts.a5 import artifacts
+        artifacts.gateway_inventory(publisher_zip()[0])
+        fixture, site, original = first_install(self)
+        a = site["access"]
+        _, raw = publisher_zip()
+        bindings = access.executor_values(site)
+        self.assertEqual(original, bundle.verify(raw, self.ci, bindings))
+        after = access.transport(site, original)
+        self.assertEqual(access.published(after["resources"]), a["humanScopes"])
+        self.assertFalse(human.THS_ONLY.intersection(a["humanScopes"]))
+        routes = {r["id"]:r["body"] for r in after["resources"]}
+        self.assertEqual(len(routes), len(after["resources"]))
+        self.assertEqual(routes.keys(), operation.ROUTES.keys())
+        surfaces.check_review_routes(routes, a["clients"]["ths"])
+        for stage in ("AVVIO", "APERTO"):
+            projected = deepcopy(after)
+            operation.chatbot_routes(projected, bindings, stage)
+            status = {r["id"]:r["body"]["status"] for r in projected["resources"]}
+            for rid in surfaces.NEW_SCOPES:
+                self.assertEqual(status[rid], int(stage == "APERTO"))
+
+    def test_the_public_name_travels_over_the_private_one(self):
+        from tools.collaudo.prove_network import reach
+        from tools.collaudo.wire import Endpoint
+        src = Mock(site=dict(access=dict(privateHost="private.test", exchangeHost="exchange.test")))
+        with patch.object(Endpoint, "call", autospec=True) as call:
+            for host, tls, sent in ((None, "private.test", None), ("exchange.test", "exchange.test", None),
+                                    ("api.test", "private.test", "api.test")):
+                reach(src, Endpoint("192.0.2.1", 8443, "private.test", None), host)("GET", "/")
+                self.assertEqual((call.call_args.args[0].host, call.call_args.kwargs.get("host")), (tls, sent))
+
+    def test_internal_review_denials(self):
+        from tools.collaudo import gateway, prove_network
+        from tools.collaudo.report import Report, BAD
+        site = dict(access=dict(privateHost="private.test", exchangeHost="exchange.test"))
+        rows = gateway.declared(self.resources, site)
+        for status in (401, 200):
+            inside = Mock()
+            inside.named.return_value = inside
+            inside.call.return_value.status = status
+            report = Report("prova")
+            prove_network.review_denials(rows, Mock(site=site), inside, report, lambda f,*a:f(*a))
+            from tools.site_profile import surfaces
+            count = len(surfaces.NEW_SCOPES) + 2
+            calls = {(c.args[0], c.args[1]) for c in inside.call.call_args_list}
+            self.assertIn(("POST", "/api/internal/v1/ingestion/operations/quarantines"), calls)
+            self.assertIn(("POST", "/api/internal/v1/udp/lot-quarantine/ONBOARDING"), calls)
+            self.assertEqual(inside.call.call_count, count)
+            self.assertEqual(sum(r["esito"] == BAD for r in report.rows), count if status == 200 else 0)
+
+    def test_table_review_paths(self):
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in self.resources["resources"]}
+        page = routes[human.REVIEW]
+        from tools.site_profile import first_features
+        enabled = first_features.enabled("tableReview")
+        self.assertEqual(page.get("uris", [page.get("uri")]), first_features.review_paths())
+        self.assertEqual({rid for rid in routes if rid.startswith("ths-table-review-")}, human.TABLE_ROUTES.keys())
+        self.assertEqual(len(human.TABLE_ROUTES), 4 if enabled else 0)
+        self.assertEqual(surfaces.covers(page, "GET", "/trusted-human/table-review/"), enabled)
+        for name in ("managed-files", "onboarding/certificate-settings", *(["table-review"] if enabled else [])):
+            browser = routes[human.PICKER] if name == "managed-files" else page
+            for verb, actions in zip(("GET","POST"), surfaces.ACTIONS[name]):
+                for action in ([""] if verb == "GET" else [])+actions.split():
+                    self.assertTrue(surfaces.covers(browser, verb, "/trusted-human/"+name+"/"+action), action)
+        self.assertFalse(surfaces.covers(page, "POST", "/trusted-human/table-review/api/x/delete"))
+        public = {row["id"] for row in operation.public_routes(self.resources["resources"],
+                  self.values[operation.PUBLIC], self.values[operation.INTERNAL], 8443)}
+        self.assertIn(human.REVIEW, public)
+        base = "/api/internal/v1/mcp/table-review/00000000-0000-4000-8000-000000000001"
+        for action in ("read", "patch", "submit", "confirm"):
+            rid = "ths-table-review-"+action
+            if not enabled:
+                self.assertNotIn(rid, routes)
+                continue
+            self.assertNotIn(rid, public)
+            method = "GET" if action == "read" else "POST"
+            path = base if action == "read" else base+"/"+action
+            self.assertEqual([k for k in human.TABLE_ROUTES if surfaces.covers(routes[k], method, path)], [rid])
+            self.assertFalse(surfaces.covers(routes[rid], method, path.replace(base, base[:-1])))
+            projected = deepcopy(self.resources)
+            body = next(r["body"] for r in projected["resources"] if r["id"] == rid)
+            body["vars"] = []
+            with self.assertRaises(mandate.Held):
+                operation.chatbot_routes(projected, self.values, "APERTO")
+
+    def test_mcp_reject_cleartext(self):
+        for row in self.resources["resources"]:
+            if operation.ROUTES[row["id"]].service in ("ouf-mcp-server", "mcp-operational-aggregate"):
+                with self.subTest(route=row["id"]), patch.dict(row["body"]["upstream"], scheme="http"):
+                    with self.assertRaises(mandate.Held):
+                        operation.chatbot_routes(deepcopy(self.resources), self.values, "APERTO")
+
+    def test_published_reference_script(self):
+        from tools.site_profile import human, surfaces
+        doc, _ = publisher_zip(True)
+        route, = [r["body"] for r in doc["resources"] if r["id"] == human.REVIEW]
+        script = "/trusted-human/onboarding/references/review.js"
+        self.assertTrue(surfaces.covers(route, "GET", script), script)
+
+    def test_reference_delivery(self):
+        from tools.privileged_executor import gateway_policy as policy
+        from tools.site_profile import first_features
+        from unittest.mock import patch
+        from scripts.a5 import artifacts
+        schema = "row-control-routes.schema.json"
+        self.assertEqual(json.loads((gateway_source()/"contracts"/schema).read_bytes()),
+                         json.loads((ROOT/"profiles/row-model"/schema).read_bytes()))
+        # References also have to work on a V1 delivery. The separate ExternalDiscovery
+        # suite checks the complete V2 bundle including the three review routes.
+        with patch.dict(first_features.FEATURES, discoveryV2=(False,*first_features.FEATURES["discoveryV2"][1:])):
+            for live in (False, True):
+                doc, _ = publisher_zip.__wrapped__(live)
+                artifacts.gateway_inventory(doc, live=live)
+                with self.assertRaisesRegex(ValueError, "liveCatalog"):
+                    artifacts.gateway_inventory(doc, live=not live)
+        with patch.dict(first_features.FEATURES, references=(False, *first_features.FEATURES["references"][1:])):
+            off, _ = publisher_zip.__wrapped__()
+            self.assertTrue(policy.reference_routes_valid(off["resources"], None, None, False))
+            self.assertFalse(any(p["name"].endswith("referenceReceiptKeyEnv") for p in off["placeholders"]))
+        rows = doc["resources"]
+        from tools.site_profile import human, surfaces
+        routes = {r["id"]:r["body"] for r in rows if r["kind"] == "routes"}
+        page = routes[human.REVIEW]
+        self.assertTrue(surfaces.covers(page, "GET", "/trusted-human/onboarding/references/"))
+        for verb, suffix in (("GET", ""), ("POST", "/prepare"), ("POST", "/preview"), ("POST", "/decide")):
+            base = "/trusted-human/onboarding/api/{}/references"+suffix
+            self.assertTrue(surfaces.covers(page, verb, base.format("00000000-0000-4000-8000-000000000002")))
+            self.assertFalse(surfaces.covers(page, verb, base.format("x")))
+        private = {"$installation": policy.INTERNAL}
+        ths = {"$installation": "iam.thsClientId"}
+        self.assertTrue(policy.reference_routes_valid(rows, private, ths, True))
+        self.assertFalse(policy.reference_routes_valid(rows, private, ths, False))
+        for name in (policy.REFERENCE_READ,policy.REFERENCE_ROUTE+"-preview"):
+            plugins = routes[name]["plugins"]
+            variants = plugins["request-validation"]["body_schema"]["oneOf"]
+            with patch.dict(variants[1]["properties"], samples={"maxItems":1}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+            with patch.dict(plugins["serverless-post-function"], functions=["guard"]):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+        with patch.dict(page["plugins"]["client-control"]["_meta"], pre_function=""):
+            self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+        for name in (policy.REFERENCE_ROUTE, policy.REFERENCE_ROUTE+"-preview"):
+            with patch.dict(routes[name]["labels"], {"ouf-owner-key-env":{"$installation":"gateway.semanticReadOwnerKeyEnv"}}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+        for rid in policy.REFERENCE_ROUTES:
+            self.assertFalse(policy.reference_routes_valid([r for r in rows if r["id"] != rid], private, ths, True))
+        for name in policy.REFERENCE_SCOPES:
+            body = next(r["body"] for r in rows if r["id"] == name)
+            with patch.dict(body["labels"], {"ouf-caller":"mcp"}):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+            with patch.dict(body["plugins"]["openid-connect"], required_scopes=["lineage.raw.read"]):
+                self.assertFalse(policy.reference_routes_valid(rows, private, ths, True))
+
+    def test_selectors(self):
+        for state in ("AVVIO", "APERTO"):
+            projected = deepcopy(self.resources)
+            operation.chatbot_routes(projected, self.values, state)
+            live = {r["id"] for r in projected["resources"] if r["body"].get("status", 1)}
+            for ident in ("authorization-ths-login", "authorization-ths-page", "authorization-ths-api",
+                          "trusted-human-authorization-post", "mcp-authorization-policy-bundle-read",
+                          "row-model-catalog-changed"):
+                self.assertIn(ident, live)
+            for ident in ("public-mcp-endpoint", "public-mcp-oauth-protected-resource", "mcp-permissions-propose",
+                          "trusted-human-onboarding-review", "mcp-semantic-discovery-request"):
+                self.assertEqual(ident in live, state != "AVVIO", ident)
+            self.assertEqual("public-open-data" in live, state == "APERTO")
+            self.assertEqual("public-open-data-object-refusal" in live, state == "APERTO")
+            self.assertEqual("mcp-managed-file-upload" in live, state == "APERTO")
+            if state != "AVVIO":
+                for item in projected["resources"]:
+                    surface = item["body"].get("labels", {}).get("ouf-surface", "")
+                    if surface.startswith("TRUSTED_HUMAN"):
+                        self.assertIn(item["id"], live)
+
+    def test_open_data_and_private_versions_fail_closed(self):
+        for name, changes in (
+                ("public-open-data", [dict(status=0), dict(host=self.values[operation.INTERNAL]),
+                                      dict(methods=["GET","POST"]), dict(uri="/*"), dict(labels={})]),
+                *((name, [dict(status=0), dict(host=self.values[operation.PUBLIC])]) for name in
+                  ("row-model-destinations", "row-model-destination-selection")),
+                ("row-model-csv-version-lists", [dict(plugins={}), dict(methods=["GET"])])):
+            for change in changes:
+                with self.subTest(name=name, key=next(iter(change))), self.assertRaises(mandate.Held):
+                    projection = deepcopy(self.resources)
+                    next(r["body"] for r in projection["resources"] if r["id"] == name).update(change)
+                    operation.chatbot_routes(projection, self.values, "APERTO")
+
+    def test_version_cannot_change_existing_grants(self):
+        for name in ("row-model-create", "row-model-udp-mapping-compatibility",
+                     "row-model-ingestion-mapping-compatibility", "row-model-udp-onboarding-install"):
+            with self.subTest(name=name), self.assertRaises(mandate.Held):
+                projected = deepcopy(self.resources)
+                body = next(r["body"] for r in projected["resources"] if r["id"] == name)
+                body["plugins"]["openid-connect"]["required_scopes"] = ["udp.candidate.write"]
+                operation.chatbot_routes(projected, self.values, "APERTO")
+
+    def test_unknown(self):
+        for change in ({"id": "unknown"}, {"body": {"uris": ["/unknown"]}},
+                       {"body": {"host": "foreign"}}, {"body": {"uri": "/another"}}):
+            projected = deepcopy(self.resources)
+            first = projected["resources"][0]
+            if "body" in change:
+                first["body"].update(change["body"])
+            else:
+                first.update(change)
+            with self.assertRaises(mandate.Held):
+                operation.chatbot_routes(projected, self.values, "APERTO")
+
+    def test_shared_upstream(self):
+        rows = [row("routes", "off", dict(status=0, service_id="service")),
+                row("services", "service", dict(upstream_id="shared")),
+                row("upstreams", "shared", dict(nodes={"peer:8080": 1}))]
+        deferred = []
+        def check():
+            gateway_admin.check_upstreams({"values": {}}, {}, {"cid": "gw"}, rows, deferred=deferred)
+        with patch.object(gateway_admin, "Docker") as engine, patch.object(gateway_admin, "shared_endpoints", return_value={}) as endpoints:
+            engine.return_value.inspect.return_value = None
+            check()
+            self.assertEqual(deferred, ["peer"])
+            endpoints.return_value = {"peer": {"wrong": {}}}
+            with self.assertRaisesRegex(mandate.Held, "MISMATCH"):
+                check()
+            endpoints.return_value = {"peer": {"a": {}, "b": {}}}
+            with self.assertRaisesRegex(mandate.Held, "AMBIGUOUS"):
+                check()
+            endpoints.return_value = {}
+            rows.append(row("routes", "on", dict(service_id="service")))
+            with self.assertRaisesRegex(mandate.Held, "UNRESOLVED"):
+                check()
+
+    def test_disabled(self):
+        resources = deepcopy(self.resources["resources"])
+        for item in resources:
+            item["body"]["status"] = 0
+        with patch.object(gateway_admin, "Docker") as engine, patch.object(gateway_admin, "shared_endpoints", return_value={}):
+            engine.return_value.inspect.return_value = None
+            gateway_admin.check_upstreams({"values": self.values}, {}, {"cid": "gw"}, resources, deferred=[])
+            resources[-1]["body"]["status"] = 1
+            with self.assertRaisesRegex(mandate.Held, "UNRESOLVED"):
+                gateway_admin.check_upstreams({"values": self.values}, {}, {"cid": "gw"}, resources, deferred=[])
+
+    def test_active_route_waits_only_for_a_peer_not_yet_installed(self):
+        rows = [dict(kind="routes", id="r", body=dict(status=1, upstream=dict(nodes={"peer:8080": 1})))]
+        def check(**options):
+            found = []
+            values = {"services.bindings.later":"Peer.", "services.bindings.another":"other"}
+            gateway_admin.check_upstreams({"values": values}, {}, {"cid": "gw"}, rows, deferred=found, **options)
+            return found
+        with patch.object(gateway_admin, "Docker") as engine, patch.object(gateway_admin, "shared_endpoints", return_value={}):
+            engine.return_value.inspect.return_value = None
+            self.assertEqual(check(absent={"later"}), ["peer"])
+            for other in ((), {"another"}):
+                with self.assertRaisesRegex(mandate.Held, "UNRESOLVED"):
+                    check(absent=other)
+            # Present on the wrong network, or stopped: not an absent peer.
+            for running, code in ((True, "MISMATCH"), (False, "UNRESOLVED")):
+                engine.return_value.inspect.return_value = dict(State=dict(Running=running))
+                with self.assertRaisesRegex(mandate.Held, code):
+                    check(absent={"later"})
+
+
 class Phases(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -497,7 +937,7 @@ class Phases(unittest.TestCase):
         self.before = deepcopy(self.admin.data)
         ci, raw = artifact(ROWS)
         self.package = self.enterContext(patch.object(operation, "package", return_value=(ci, verify((ci, raw)))))
-        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, "generation"))))
+        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, restarted("generation")))))
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: path))
         self.enterContext(patch.object(store, "sync_dir"))  # non-POSIX temporary directory
 
@@ -541,10 +981,868 @@ class Phases(unittest.TestCase):
         directory = self.root / req["run"]
         self.assertEqual(store.read(directory / f"gateway.{req['phase']}.held"),
                          {"status": "HELD", "reason": "GATEWAY_ROUTE_CONFLICT", "owner": "gateway",
-                          "residual": "no-head"})
+                          "residual": "no-head", "public_context": denied.exception.public_context})
         self.assertFalse((directory / "gateway.snapshot").exists())
         self.assertFalse((self.root / "gateway-head").exists())
         self.assertEqual(self.admin.writes, [])
+
+    def test_d213_open_and_close(self):
+        with self.assertRaises(mandate.Held):
+            operation.opening_proof(self.root, self.cfg, None)
+        with self.assertRaises(mandate.Held):
+            req = dict(REQ, opening="chatbot")
+            self.phase(dict(req, digest=mandate.intent(req)))
+        self.assertFalse(self.admin.writes)
+
+    def test_d213_open_requires_current_proofs(self):
+        digest = mandate.digest
+        parent = dict(stage="AVVIO", projectionSha256="a" * 64)
+        self.cfg["d213Gateway"] = dict(sha256=parent["projectionSha256"])
+        head = dict(status="APPLIED", run="80", digest=operation.GatewayRelease.return_stamp(parent))
+        (self.root / "80").mkdir()
+        for stage_name in ("APERTO", "COLLAUDO", "unknown"):
+            other = dict(parent, stage=stage_name)
+            invalid = dict(head, digest=operation.GatewayRelease.return_stamp(other))
+            store.save(self.root / "80" / "gateway.snapshot", other, replace=True)
+            store.save(self.root / "80" / "gateway.apply.result", invalid, replace=True)
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_AVVIO_REQUIRED"):
+                operation.opening_proof(self.root, self.cfg, invalid)
+        store.save(self.root / "80" / "gateway.snapshot", parent, replace=True)
+        store.save(self.root / "80" / "gateway.apply.result", head, replace=True)
+        store.save(self.root / "gateway-head", head)
+        stage = self.root / "81"
+        stage.mkdir()
+        result = dict(status="READY", readyHttp=200, cid="b"*64)
+        self.cfg.update(modules={"semantic": {"generation": {}, "install": {}}}, socket="fixture")
+        mcp = dict(install=dict(env=[dict(name="OUF_ANALYSIS_TABLE_CATALOG_HASH", value="base")]))
+        self.cfg["d213Gateway"]["catalogue"] = dict(frame="a"*64, template=digest(mcp), base="base", mirror="b"*64, tenant="city",
+            search=dict(kind="CLASS", intent="Indirizzo", iri="https://w3id.org/italia/onto/CLV/Address"))
+        plan = dict(generation=dict(destination=dict(databaseOid="42", database="fresh",
+                    role="semantic", postgresCid="a"*64)))
+        tip = dict(run="81", phase="apply", planSha256=digest(plan))
+        store.save(self.root / "module-semantic.installed", tip)
+        self.enterContext(patch.object(operation, "installed_semantic", return_value=plan))
+        with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+            operation.opening_proof(self.root, self.cfg, head)
+        from test_privileged_executor import queue
+        mcp["install"]["env"][0]["value"] = "sha256:" + digest(dict(publicationSetId="new", version="1", turtle="", valueMaps=[]))
+        self.cfg["modules"]["mcp"] = mcp
+        self.enterContext(patch("module_operation.installed_worker", return_value="b"*64))
+        reader = queue.Queue({}, "fixture")
+        self.enterContext(patch("queue_inventory.Queue", return_value=reader))
+        # Semantic LiveCatalog.java:201-226, RowModelOutbox.java:134-139,210-212,259-263.
+        manifest = mandate.canonical(dict(publicationSetId="new", version="1", turtle="", valueMaps=[])).decode()
+        live = ["42", mcp["install"]["env"][0]["value"], "new", "ACKED", None, manifest]
+        frame = dict(oid="42", generation=0, digest="a"*64)
+        rows = []
+        def query(sql, **kwargs):
+            if "discovery_request" in sql:
+                return rows
+            if "discovery_frame" in sql:
+                return [dict(frame, state="ACTIVE", quiet=True)]
+            return [live]
+        reader.query = query
+        def observe():
+            return operation.opening_proof(self.root, self.cfg, head)
+        with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+            observe()
+        rows.append(["SUCCEEDED", "new", 1, 1, True, "f"*64, True])
+        for state in ("READY", "CLAIMED", "BLOCKED", "EXHAUSTED"):
+            live[3:5] = [state, "REJECTED_BY_RECIPIENT"]
+            with self.assertRaisesRegex(mandate.Held, "MCP_WORKER_PROOF_PENDING"):
+                observe()
+        for state in ("BLOCKED", "UNKNOWN", "BASELINE"):
+            live[3:5] = [state, "HELD_VETO"]
+            with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+                observe()
+        live[3:5] = ["ACKED", None]
+        proof = observe()
+        self.assertEqual(proof["maintenance"], "b"*64)
+        with patch.dict(frame, generation=1):
+            self.assertNotEqual(proof, observe())
+        with patch.dict(frame, digest="e"*64), self.assertRaisesRegex(mandate.Held, "FRAME_DRIFT"):
+            observe()
+        for index, value, cause in ((2, 0, "WORKER"), (3, 0, "REQUEST"), (4, False, "REQUEST"),
+                                    (5, None, "RDF"), (6, False, "AUDIT")):
+            saved, rows[0][index] = rows[0][index], value
+            with self.assertRaisesRegex(mandate.Held, "SELFCHECK_" + cause):
+                observe()
+            rows[0][index] = saved
+        for obj, key, value, reason in ((self.cfg["d213Gateway"]["catalogue"], "frame", "changed", "FRAME_DRIFT"),
+                                        (mcp, "image", "changed", "MCP_PROFILE_DRIFT"),
+                                        (mcp["install"]["env"][0], "value", "wrong", "MCP_CATALOGUE_DRIFT")):
+            with patch.dict(obj, {key: value}), self.assertRaisesRegex(mandate.Held, reason):
+                operation.opening_proof(self.root, self.cfg, head)
+        live[2] = "previous"
+        with self.assertRaisesRegex(mandate.Held, "MCP_CATALOGUE_DRIFT"):
+            operation.opening_proof(self.root, self.cfg, head)
+        self.enterContext(patch.object(operation, "installed_semantic", side_effect=mandate.Held("WORKER_PROOF_DRIFT")))
+        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_DRIFT"):
+            operation.opening_proof(self.root, self.cfg, head)
+        self.assertFalse(self.admin.writes)
+
+    @staticmethod
+    def clients(verified, evidence):
+        read, = (r for r in verified["resources"] if r["id"] == "mcp-authorization-policy-bundle-read")
+        labels = read["body"]["labels"]
+        return ({k: labels["ouf-"+k+"-workload"] for k in ("mcp", "ingestion", "udp", "semantic")}
+                | {k: "client-"+k for k in ("control", *evidence.PROFILES)})
+
+    def projection(self):
+        ci, verified, values = publisher()
+        self.package.return_value = ci, verified
+        self.cfg["gateway"]["values"] = values
+        self.admin.data.clear()
+        self.enterContext(patch.object(operation, "connect", side_effect=lambda _: nullcontext((self.admin, restarted("gw")))))
+        self.engine = self.enterContext(patch.object(gateway_admin, "Docker")).return_value
+        self.engine.inspect.side_effect = lambda name, **_: dict(Name="/"+name, Id=name) if name in self.owners else None
+        self.owners = {"onboarding": {"onboarding": {}}}
+        self.enterContext(patch.object(gateway_admin, "shared_endpoints", return_value=self.owners))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
+        path = self.root / "gateway.json"
+        from tools.site_profile import access, evidence
+        site = dict(domain="gateway.test", gatewayPort=443, iamHost="issuer.test", iamPort=443, realm="test",
+                    postgres=dict(subnet="192.0.2.0/24"),
+                    access=dict(exchangeHost=values["gateway.rowModel.exchangeHost"], installationId="ouf", m8Ip="192.0.2.41",
+                                control=dict(container="ouf-control", port=8080, image="sha256:"+"c"*64, ip="192.0.2.42",
+                                             uid=11235, sources={}, nativeMode="disabled"), pins=dict(control={}),
+                                clients=self.clients(verified, evidence) | {"ths": values["iam.thsClientId"]},
+                                certificateSettings=dict(enabled=True),
+                                privateHost="private", privatePort=443, m8Host="batch", m8Port=443),
+                    modules={k: dict(container=k, port=8080, ip=f"192.0.2.{n}", ci=dict(imageId="sha256:"+"d"*64))
+                             for n, k in enumerate(("onboarding", "udp", "ingestion", "semantic", "mcp"), 10)})
+        # These are the publisher bindings already used by the executor in this fixture.
+        with patch.object(access, "executor_values", return_value=values):
+            projected = access.transport(site, verified)
+        path.write_bytes(mandate.canonical(projected))
+        self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(projected),
+                                       sourceSha256=mandate.digest(verified), zipSha256=ci["zipSha256"])
+        return path
+
+    def test_d213_projection_bound_before_write(self):
+        path = self.projection()
+        plan = self.phase(REQ)
+        path.write_bytes(b"{}")
+        with self.assertRaises(mandate.Held):
+            self.phase(dict(REQ, phase="apply", digest=plan["digest"]))
+        self.assertFalse(self.admin.writes)
+
+    def test_window_interruptions(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                case = Phases()
+                self.addCleanup(case.doCleanups)
+                case.setUp()
+                path = case.projection()
+                projected = json.loads(path.read_bytes())
+                ci, verified = deepcopy(case.package.return_value)
+                for data in (projected, verified):
+                    data["resources"] = [r for r in data["resources"] if r["id"] in {*CSV_GRANTS, *REFERENCE_ROUTES, OPEN, REFUSAL} or r["id"].startswith(
+                        ("authorization-ths-", "trusted-human-authorization-", "mcp-authorization-policy-bundle-read"))]
+                    data.pop("retired", None)
+                case.package.return_value = ci, verified
+                path.write_bytes(mandate.canonical(projected))
+                case.cfg["d213Gateway"].update(sha256=mandate.digest(projected), sourceSha256=mandate.digest(verified))
+                req = dict(REQ, windowRun="123")
+                req["digest"] = mandate.intent(req)
+                case.window_photo()
+                apply = dict(req, phase="apply", digest=case.phase(req)["digest"])
+                original = case.admin.write
+                interrupted = set()
+                def write(row, body):
+                    key = row["kind"], row["id"]
+                    if key not in interrupted:
+                        interrupted.add(key)
+                        if after:
+                            original(row, body)
+                        raise InterruptedError()
+                    return original(row, body)
+                case.admin.write = write
+                for _ in range(len(store.read(case.root / "70/gateway.plan")["rows"]) + 1):
+                    result = case.phase(apply)
+                    if result["status"] != "RETRY":
+                        break
+                self.assertEqual(result["status"], "APPLIED")
+                self.assertTrue(interrupted)
+                self.assertEqual(len(case.admin.writes), len(interrupted))
+                self.assertEqual(case.phase(apply), result)
+
+    def window_photo(self, resources=()):
+        prior = dict(resources=list(resources))
+        (self.root / "gateway-return.json").write_bytes(mandate.canonical(prior))
+        files = {"gateway-return.json": mandate.digest(prior), "gateway.json": self.cfg["d213Gateway"]["sha256"]}
+        self.cfg["d213"] = dict(path=str(self.root / "d213.json"))
+        photo = operation.window_snapshot(self.cfg, self.root, files)
+        store.Journal(self.root / "123")
+        proposal = dict(gateway=photo, request=dict(run="123",until="2099-01-01T00:00:00Z"))
+        store.save(self.root / "123/plan", proposal)
+        store.save(self.root / "d213-active", dict(run="123", digest=mandate.digest(proposal)))
+        self.enterContext(patch("d213.gateway_onboarding", return_value="onboarding"))
+        return files
+
+    def test_window_exact(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, windowRun="123"))
+        item = dict(kind="routes", id="one", body=dict(uri="/old"))
+        self.admin.data["routes", "one"]["vars"] = [["x", "==", "y"]]
+        rows = gateway.plan_rows(self.admin, [item], [], None)
+        self.assertEqual(rows[0]["action"], "update")
+
+    def test_window_readback_extra_selector(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        rows = gateway.plan_rows(self.admin, [dict(kind="routes", id="one", body=dict(uri="/new"))], [], None)
+        gateway.check_window = Mock()
+        self.admin.on_write = lambda key, body: self.admin.data[key].update(vars=[["x", "==", "y"]])
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {})
+        self.assertFalse((gateway.path / "gateway.apply.0.receipt").exists())
+
+    def test_compensation_expiry(self):
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        rows = gateway.plan_rows(self.admin, [dict(kind="routes", id="one", body=dict(uri="/new"))], [], None)
+        gateway.check_window = Mock(side_effect=[{}, mandate.Held("WINDOW_EXPIRED")])
+        self.admin.on_write = Mock(side_effect=mandate.Held("failed"))
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {})
+        self.assertEqual(len(self.admin.writes), 1)
+        # The compensation was denied before dispatch. An external rollback
+        # must not subsequently be mistaken for our write.
+        self.admin.data["routes", "one"] = rows[0]["before"]
+        gateway.check_window = Mock()
+        self.admin.on_write = Mock()
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {}, resuming=True)
+        self.assertEqual(len(self.admin.writes), 1)
+
+    def test_window_survives_a_restart_but_not_another_container(self):
+        item, _ = self.planned_window()
+        photo = store.read(self.root / "123/plan")["gateway"]
+        self.assertEqual(photo["generation"], dict(cid="generation"))
+        for saved, ok in ((dict(cid="gw", pid=7, started="x"), True), (dict(cid="gw"), True),
+                          (dict(cid="other"), False), ({}, False), ("gw", False), (None, False)):
+            self.assertEqual(operation.same_gateway(saved, restarted("gw")), ok)
+        req = dict(REQ, windowRun="123", run="79")
+        req["digest"] = mandate.intent(req)
+        with patch.object(operation, "connect", return_value=nullcontext((self.admin, restarted("other")))), \
+                self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(req)
+
+    def test_recovery_after_partial_compensation(self):
+        self.admin.data.clear()
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply", windowRun="123"))
+        resources = [dict(kind="services", id=name, body=dict(name=name)) for name in ("first", "second")]
+        rows = gateway.plan_rows(self.admin, resources, [], None)
+        plan = dict(rows=rows, beforeRaw=[mandate.digest(None)] * 2)
+        gateway.check_window = Mock(side_effect=[{}, {}, {}, mandate.Held("WINDOW_EXPIRED")])
+        gateway.check_state = Mock(side_effect=mandate.Held("failure"))
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, plan, "review", None, {})
+        self.assertEqual(len(self.admin.writes), 3)
+        with self.assertRaises(mandate.Held):
+            gateway.check_window_state(self.admin, plan)
+        gateway.check_window_state(self.admin, plan, recovering=True)
+        self.admin.data["services", "first"]["name"] = "foreign"
+        with self.assertRaises(mandate.Held):
+            gateway.check_window_state(self.admin, plan, recovering=True)
+
+    def test_window_expires_during_last_generation_check(self):
+        for compensation in (False, True):
+            with self.subTest(compensation=compensation):
+                req = dict(REQ, windowRun="123", phase="apply", run=str(80 + compensation))
+                gateway = operation.GatewayRelease(self.cfg, self.root, req)
+                state = {"expired": False}
+                def check():
+                    mandate.need(not state["expired"], "WINDOW_EXPIRED")
+                gateway.check_window = check
+                def guard():
+                    state["expired"] = True
+                admin = Admin("127.0.0.1", 9180, "/fixture", SECRET, guard)
+                target = dict(kind="services", id="one", before=None, after=dict(name="new"), action="create")
+                admin.get = Mock(side_effect=[None, target["after"]])
+                with patch("gateway_admin.http.client.HTTPConnection") as factory:
+                    if compensation:
+                        write = admin.write
+                        def failed(row, body):
+                            admin.write = write
+                            raise mandate.Held("lost")
+                        admin.write = failed
+                    with self.assertRaises(mandate.Held):
+                        gateway.transition(admin, dict(rows=[target]), "review", None, {})
+                    factory.return_value.request.assert_not_called()
+
+    def test_ordinary_projection_exact_at_plan_and_readback(self):
+        self.cfg["d213Gateway"] = {"sha256": "a"*64}
+        gateway = operation.GatewayRelease(self.cfg, self.root, dict(REQ, phase="apply"))
+        item = row("routes", "one", dict(uri="/old"))
+        live = self.admin.data["routes", "one"]
+        live.update(priority=0, status=1)
+        self.assertEqual(gateway.plan_rows(self.admin, [item], [], None)[0]["action"], "unchanged")
+        live.update(plugins=dict(foreign=True))
+        rows = gateway.plan_rows(self.admin, [item], [], None)
+        self.assertEqual(rows[0]["action"], "update")
+        self.admin.on_write = lambda key, body: self.admin.data[key].update(vars=[["x", "==", "y"]])
+        with self.assertRaises(mandate.Held):
+            gateway.transition(self.admin, dict(rows=rows), "review", None, {})
+        self.assertFalse((gateway.path / "gateway.apply.0.receipt").exists())
+        self.assertEqual(len(self.admin.writes), 1)
+
+    def planned_window(self):
+        self.admin.data.clear()
+        item = dict(kind="routes", id="public-mcp-endpoint", body=dict(uri="/old", status=1))
+        projected = dict(resources=[dict(kind="services", id="first", body=dict(name="first")),
+                                    dict(item, body=dict(uri="/old", status=0))])
+        path = self.root / "gateway.json"
+        path.write_bytes(mandate.canonical(projected))
+        ci = self.package.return_value[0]
+        self.package.return_value = ci, projected
+        self.cfg["d213Gateway"] = dict(path=str(path), sha256=mandate.digest(projected),
+                                      sourceSha256=mandate.digest(projected), zipSha256=ci["zipSha256"])
+        self.enterContext(patch.object(operation, "chatbot_routes"))
+        self.enterContext(patch.object(operation, "check_upstreams", return_value=set()))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
+        self.admin.data["routes", item["id"]] = deepcopy(item["body"])
+        self.window_photo([item])
+        req = dict(REQ, windowRun="123")
+        req["digest"] = mandate.intent(req)
+        apply = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        return item, apply
+
+    def test_deadline_preserves_gateway_retry(self):
+        import d213
+        _, apply = self.planned_window()
+        with patch.object(d213,"STATE",self.root), patch.object(d213.time,"time",return_value=4200000000):
+            self.assertEqual(self.phase(apply)["status"],"RETRY")
+        self.assertFalse((self.root/apply["run"]/"gateway.apply.held").exists())
+        self.assertEqual(self.phase(apply)["status"],"APPLIED")
+
+    def interrupted_window(self):
+        item, apply = self.planned_window()
+        self.admin.on_write = Mock(side_effect=InterruptedError)
+        self.assertEqual(self.phase(apply)["status"], "RETRY")
+        self.admin.on_write.side_effect = None
+        return item, apply
+
+    def failed_recovery(self, failure, run="72"):
+        req = self.new_plan_request(run)
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root / run / "approvals", ["apply"])
+        self.admin.on_write = Mock(side_effect=[mandate.Held("lost"), failure])
+        if isinstance(failure, TimeoutError):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        else:
+            with self.assertRaisesRegex(mandate.Held, "RECONCILIATION_REQUIRED"):
+                self.phase(recovery)
+            self.assertTrue((self.root / run / "gateway.apply.held").exists())
+        self.admin.on_write.side_effect = None
+        return recovery
+
+    def test_pending_held_resumes_only_with_same_review(self):
+        self.interrupted_window()
+        recovery = self.failed_recovery(mandate.Held("lost again"))
+        with self.assertRaises(mandate.Held):
+            mandate.gateway_retry(self.root/"72", recovery, "other", 1)
+        self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+
+    def test_recovery_review_saved_before_pending(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root/"72/approvals", ["apply"])
+        def lose_pointer(path, value, **kw):
+            if path.name == "gateway-head":
+                raise KeyboardInterrupt
+            store.save(path, value, **kw)
+        with patch.object(operation, "save", side_effect=lose_pointer), self.assertRaises(KeyboardInterrupt):
+            self.phase(recovery)
+        self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+        self.assertEqual(len(self.admin.writes), 2)
+
+    def test_lost_reply_after_held_resume_only_reads_receipt(self):
+        self.interrupted_window()
+        recovery = self.failed_recovery(mandate.Held("lost again"))
+        result = self.phase(recovery)
+        self.admin.writes.clear()
+        self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+        self.assertEqual(self.phase(recovery), result)
+        self.assertFalse(self.admin.writes)
+
+    def test_transient_compensation_resumes(self):
+        self.interrupted_window()
+        recovery = self.failed_recovery(TimeoutError())
+        self.assertFalse((self.root/"72/gateway.apply.held").exists())
+        self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+
+    def test_pending_held_replaced_twice_then_return_to_first_snapshot(self):
+        item, _ = self.interrupted_window()
+        self.failed_recovery(mandate.Held("lost again"))
+        self.failed_recovery(mandate.Held("lost again"), "73")
+        req = self.new_plan_request("74")
+        plan = self.phase(req)
+        self.assertEqual(plan["recoveringRun"], "73")
+        self.assertEqual(store.read(self.root/"74/gateway.plan")["returnBaseline"],
+                         mandate.digest(store.read(self.root/"70/gateway.snapshot")))
+        store.save(self.root/"74/approvals", [])
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
+            store.consume_approval(self.root/"74", "apply", 0)
+        store.consume_approval(self.root/"74", "apply", 1)
+        receipt = self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        self.phase(dict(self.return_req(receipt), releaseRun="74"))
+        self.assertEqual(self.admin.data, {("routes", item["id"]): item["body"]})
+
+    def test_return_preview_exactly_matches_recovery_writes(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        plan = self.phase(req)
+        invoke_client(plan, self.root/"apply-summary", self.root/"apply-output")
+        self.assertIn("services/first da rimuovere", (self.root/"apply-summary").read_text(encoding="utf-8"))
+        receipt = self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        returning = dict(self.return_req(receipt), releaseRun="72")
+        preview = dict(returning, phase="plan", receipt=receipt["digest"])
+        preview["digest"] = mandate.intent(preview)
+        self.admin.writes.clear()
+        shown = self.phase(preview)
+        self.assertFalse(self.admin.writes)
+        self.assertEqual(shown["digest"], receipt["digest"])
+        self.assertEqual(plan["returnChanges"], shown["returnChanges"])
+        invoke_client(shown, self.root/"summary", self.root/"output", "return",
+                      releaseRun="72", receipt=receipt["digest"])
+        summary = (self.root/"summary").read_text(encoding="utf-8")
+        self.assertIn("Cosa approvi con il job return", summary)
+        self.assertIn("services/first da rimuovere", summary)
+        self.assertIn("routes/public-mcp-endpoint da ripristinare", summary)
+        self.assertNotIn(SECRET, summary)
+        self.assertEqual(self.phase(returning)["status"], "RETURNED")
+        self.assertEqual([(r["kind"], r["id"]) for r in shown["returnChanges"]], self.admin.writes)
+        self.assertEqual([r["action"] for r in shown["returnChanges"]], ["update", "delete"])
+
+    def test_return_preview_skips_absent_and_unchanged_and_recreates_retired(self):
+        self.admin.data["routes", "legacy"] = self.select_retirements("absent", "legacy")
+        result = self.phase(dict(REQ, phase="apply", digest=self.phase(REQ)["digest"]))
+        returning = self.return_req(result)
+        preview = dict(returning, phase="plan", receipt=result["digest"])
+        preview["digest"] = mandate.intent(preview)
+        self.admin.writes.clear()
+        shown = self.phase(preview)["returnChanges"]
+        self.assertEqual(shown[0], dict(kind="routes", id="legacy", action="create"))
+        self.assertFalse(self.admin.writes)
+        self.phase(returning)
+        self.assertEqual([(r["kind"], r["id"]) for r in shown], self.admin.writes)
+        self.assertNotIn(("routes", "absent"), self.admin.writes)
+        self.assertNotIn(("plugin_configs", "cfg"), self.admin.writes)
+
+    def test_receipted_compensation_then_same_recovery(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root/"72/approvals", ["apply"])
+        self.admin.on_write = Mock(side_effect=[None, TimeoutError()])
+        with patch.object(operation.GatewayRelease, "check_state", side_effect=mandate.Held("failed")):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        self.assertTrue((self.root/"72/gateway.apply.1.receipt").exists())
+        self.admin.on_write.side_effect = None
+        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+
+    def test_reapplied_receipt_rejects_external_restore(self):
+        item, _ = self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root/"72/approvals", ["apply"])
+        self.admin.on_write = Mock(side_effect=[None, TimeoutError()])
+        with patch.object(operation.GatewayRelease, "check_state", side_effect=mandate.Held("failed")):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        self.admin.on_write.side_effect = None
+        with patch.object(operation.GatewayRelease, "check_state", side_effect=TimeoutError()):
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+        self.assertEqual(len(self.admin.writes), 4)
+        self.admin.data["routes", item["id"]] = item["body"]
+        self.admin.writes.clear()
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(recovery)
+        self.assertFalse(self.admin.writes)
+
+    def timestamp_routes(self, item):
+        listing = self.admin.list_resources
+
+        def timestamped(kind):
+            entries = listing(kind)
+            if kind == "routes" and len(self.admin.writes) > 1:
+                entries[item["id"]]["update_time"] = len(self.admin.writes)
+            return entries
+        self.admin.list_resources = timestamped
+
+    def test_restored_parent_binds_new_update_time(self):
+        item, _ = self.interrupted_window()
+        self.timestamp_routes(item)
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        self.admin.on_write = Mock(side_effect=[mandate.Held("lost"), None])
+        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+            self.phase(recovery)
+        with patch.object(self.admin, "writes", self.admin.writes + [None]), self.assertRaisesRegex(
+                mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+            self.phase(self.new_plan_request("74"))
+        self.assertEqual(self.phase(self.new_plan_request("73"))["recoveringRun"], "70")
+
+    def test_attempt_state_table(self):
+        # Columns: initial, desired, foreign, initial with new time, desired with new time.
+        # B/A = observed before/after, '-' = refuse. Only a live write may produce a new time.
+        table = {
+            "initial":      "B----",
+            "applying":     "BA--A",
+            "applied":      "-A---",
+            "compensating": "BA-B-",
+            "restored":     "B----",
+            "reapplying":   "BA--A",
+            "reapplied":    "-A---",
+        }
+        before, after = dict(name="old"), dict(name="new")
+        row = dict(kind="services", id="one", before=before, after=after, action="update")
+        events = [before, after, dict(name="other"), dict(before, update_time=2), dict(after, update_time=2)]
+        for state, expected in table.items():
+            attempt = operation.RowAttempt(self.root, "apply", mandate.digest(row), 0, row, mandate.digest(before))
+            if state in ("applying", "reapplying"):
+                attempt.start("after", mandate.digest(before))
+            elif state == "compensating":
+                attempt.start("before", mandate.digest(after))
+            elif state != "initial":
+                side = "before" if state == "restored" else "after"
+                attempt.close(side, mandate.digest(row[side]))
+            for event, result in zip(events, expected, strict=True):
+                with self.subTest(state=state, event=event):
+                    args = operation.body_of(event), mandate.digest(event)
+                    if result == "-":
+                        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                            attempt.resolve(*args)
+                    else:
+                        self.assertEqual(attempt.resolve(*args), {"B": "before", "A": "after"}[result])
+
+    def test_window_and_recovery_cut_after_every_write(self):
+        # Replay each prefix with a real process-loss boundary (outside Exception).
+        for scenario in ("window", "restore", "reapply"):
+            cut = 0
+            complete = False
+            while not complete:
+                cut += 1
+                case = Phases()
+                try:
+                    case.setUp()
+                    complete = True
+                    with self.subTest(scenario=scenario, cut=cut):
+                        complete = case.recovery_cut(scenario, cut)
+                finally:
+                    case.doCleanups()
+
+    def recovery_cut(self, scenario, cut):
+        window, retry = scenario == "window", scenario == "reapply"
+        if window:
+            item, recovery = self.planned_window()
+        else:
+            item, _ = self.interrupted_window()
+            req = self.new_plan_request("72")
+            recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+            directory = self.root / "72"
+            store.save(directory / "approvals", ["apply"])
+        self.timestamp_routes(item)
+        trace, tokens = [], []
+        write = self.admin.write
+
+        def boundary(name):
+            trace.append(name)
+            if len(trace) == cut:
+                raise KeyboardInterrupt
+
+        def publish(path, value, **kw):
+            store.save(path, value, **kw)
+            boundary(path.name)
+
+        def checked_write(row, value):
+            head = store.read(self.root / "gateway-head")
+            run = self.root / head["run"]
+            snapshot = store.read(run / "gateway.snapshot")
+            index = snapshot["rows"].index(row)
+            claim = run / f"gateway.apply.{index}.intent"
+            receipt = claim.with_suffix(".receipt")
+            record = store.read(receipt if receipt.exists() else claim)
+            self.assertEqual(head, dict(status="PENDING", phase="apply", run=run.name))
+            self.assertEqual(record["snapshot"], mandate.digest(snapshot))
+            self.assertEqual((record["run"], record["index"], record["phase"]), (run.name, index, "apply"))
+            self.assertEqual(record["source"], mandate.digest(self.admin.get_raw(row)))
+            self.assertEqual(value, row[record["target"]])
+            self.assertNotIn(record["attempt"], tokens)
+            tokens.append(record["attempt"])
+            result = write(row, value)
+            boundary("admin")
+            if retry and len(tokens) == 2:
+                raise TimeoutError
+            return result
+
+        check_state = operation.GatewayRelease.check_state
+
+        def fail_final_check(gateway, admin, rows, side, *args):
+            if not window and side == "after" and len(tokens) == 1:
+                raise mandate.Held("failed")
+            return check_state(gateway, admin, rows, side, *args)
+
+        with patch.object(self.admin, "write", checked_write):
+            try:
+                with patch.object(operation, "save", publish), patch.object(
+                        operation.GatewayRelease, "check_state", fail_final_check):
+                    if retry or window:
+                        if retry:
+                            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+                        self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                    else:
+                        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+                            self.phase(recovery)
+            except KeyboardInterrupt:
+                pass
+            else:
+                self.assertEqual(len(tokens), 3 if retry else 2)
+                self.assertEqual(cut, len(trace) + 1)
+                return True
+
+            parent = not window and store.read(self.root / "gateway-head")["run"] == "70"
+            before = list(self.admin.writes)
+            with patch.dict(self.admin.data["routes", item["id"]], foreign=True):
+                with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                    self.phase(self.new_plan_request("75") if parent else recovery)
+            self.assertEqual(self.admin.writes, before)
+
+            if window:
+                self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                self.assertEqual(len(self.admin.writes), 2)
+                return False
+
+            failed = (directory / "gateway.apply.failure").exists()
+            if not parent or (directory / "gateway.apply.review").exists() and not failed:
+                self.assertTrue(mandate.gateway_retry(directory, recovery, "fixture-review", 1))
+                if not failed:
+                    self.assertEqual(self.phase(recovery)["status"], "APPLIED")
+                    self.assertEqual(len(self.admin.writes), 2 if len(before) <= 2 else 4)
+                    return False
+                with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+                    self.phase(recovery)
+                self.assertEqual(self.admin.writes, before)
+            req = self.new_plan_request("73")
+            plan = self.phase(req)
+            self.assertEqual(plan["recoveringRun"], "70")
+            store.save(self.root/"73/approvals", ["apply"])
+            self.assertEqual(self.phase(dict(req, phase="apply", digest=plan["digest"]))["status"], "APPLIED")
+            return False
+
+    def test_held_replacement_rejects_drift_then_replans(self):
+        self.interrupted_window()
+        recovery = self.failed_recovery(mandate.Held("lost again"))
+        with patch.dict(self.admin.data["services", "first"], foreign=True):
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                self.phase(self.new_plan_request("73"))
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_DRIFT"):
+                self.phase(recovery)
+        self.assertEqual(self.phase(self.new_plan_request("74"))["recoveringRun"], "72")
+
+    def test_held_resume_checks_original_before_any_write(self):
+        self.interrupted_window()
+        recovery = self.failed_recovery(mandate.Held("lost again"))
+        path = self.root/"70/gateway.snapshot"
+        store.save(path, dict(store.read(path), nonce="different"), replace=True)
+        self.admin.writes.clear()
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_PENDING_JOURNAL"):
+            self.phase(recovery)
+        self.assertFalse(self.admin.writes)
+
+    def test_recovery_restored_parent_allows_separate_plan(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        self.admin.on_write = Mock(side_effect=[mandate.Held("lost"), None])
+        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+            self.phase(recovery)
+        self.assertEqual(self.phase(self.new_plan_request("73"))["recoveringRun"], "70")
+
+    def test_pending_restored_receipt_closes_without_reapplying(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        recovery = dict(req, phase="apply", digest=self.phase(req)["digest"])
+        store.save(self.root/"72/approvals", ["apply"])
+        self.admin.on_write = Mock(side_effect=[mandate.Held("lost"), None])
+        def lose_pointer(path, value, **kw):
+            if path.name == "gateway-head" and value["run"] == "70":
+                raise KeyboardInterrupt
+            store.save(path, value, **kw)
+        with patch.object(operation, "save", side_effect=lose_pointer), self.assertRaises(KeyboardInterrupt):
+            self.phase(recovery)
+        self.admin.writes.clear()
+        self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+        with self.assertRaisesRegex(mandate.Held, "WRITE_FAILED_RESTORED"):
+            self.phase(recovery)
+        self.assertEqual(store.read(self.root/"gateway-head")["run"], "70")
+        self.assertFalse(self.admin.writes)
+
+    def test_return_pending_held_rechecks_and_resumes(self):
+        self.interrupted_window()
+        req = self.new_plan_request("72")
+        result = self.phase(dict(req, phase="apply", digest=self.phase(req)["digest"]))
+        returning = dict(self.return_req(result), releaseRun="72")
+        self.admin.on_write = Mock(side_effect=mandate.Held("lost"))
+        with self.assertRaisesRegex(mandate.Held, "RECONCILIATION_REQUIRED"):
+            self.phase(returning)
+        store.save(self.root/"71/approvals", ["return"])
+        self.assertTrue(mandate.gateway_retry(self.root/"71", returning, "fixture-review", 1))
+        self.admin.on_write.side_effect = None
+        self.assertEqual(self.phase(returning)["status"], "RETURNED")
+
+    def test_pending_window_recovery(self):
+        item, apply = self.interrupted_window()
+        with self.subTest("timestamps"), patch.dict(self.admin.data["routes", item["id"]], update_time=7):
+            gateway = operation.GatewayRelease(self.cfg, self.root, apply)
+            with self.assertRaises(mandate.Held):
+                gateway.check_window_state(self.admin, store.read(self.root/"70/gateway.snapshot"))
+        with patch("time.time", return_value=5000000000):
+            req = self.new_plan_request("72")
+            plan = self.phase(req)
+            self.assertEqual(plan["recoveringRun"], "70")
+            recovery = dict(req, phase="apply", digest=plan["digest"])
+            store.save(self.root/"72/approvals", ["apply"])
+            self.admin.on_write.side_effect = TimeoutError
+            self.assertEqual(self.phase(recovery)["status"], "RETRY")
+            self.admin.on_write.side_effect = None
+            result = self.phase(recovery)
+            self.assertEqual(result["status"], "APPLIED")
+            with self.subTest("lost recovery response"):
+                self.assertTrue(mandate.gateway_retry(self.root/"72", recovery, "fixture-review", 1))
+                self.assertEqual(self.phase(recovery), result)
+            self.assertEqual(self.phase(dict(self.return_req(result), releaseRun="72"))["status"], "RETURNED")
+        self.assertEqual(self.admin.data, {("routes", item["id"]): item["body"]})
+
+    def test_window_gateway(self):
+        path = self.projection()
+        item = next(r for r in json.loads(path.read_bytes())["resources"] if r["id"] == "public-mcp-endpoint")
+        item["body"]["status"] = 1
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW_OPENING"):
+            operation.private_projection([item])
+        self.admin.data["routes", item["id"]] = deepcopy(item["body"])
+        files = self.window_photo([item])
+        with patch.dict(self.admin.data["routes", item["id"]], filter_func="foreign"):
+            with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+                operation.window_snapshot(self.cfg, self.root, files)
+        self.admin.data["routes", "outside"] = dict(uri="/foreign")
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+            operation.window_snapshot(self.cfg, self.root, files)
+        del self.admin.data["routes", "outside"]
+        req = dict(REQ, windowRun="123")
+        req["digest"] = mandate.intent(req)
+        with self.assertRaises(mandate.Held):
+            mandate.validate(dict(req, opening="chatbot"), self.cfg)
+        with self.assertRaises(mandate.Held):
+            mandate.validate(dict(self.return_req(dict(digest="a"*64)), windowRun="123"), self.cfg)
+        plan = self.phase(req)
+        private = store.read(self.root / "70/gateway.plan")
+        self.assertFalse(any(row["after"]["status"] for row in private["rows"]
+                             if row["id"] == "public-mcp-endpoint"))
+        self.admin.data["routes", item["id"]]["status"] = 0
+        with self.assertRaisesRegex(mandate.Held, "GATEWAY_WINDOW"):
+            self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        self.assertFalse(self.admin.writes)
+
+    def test_d213_bootstrap(self):
+        self.projection()
+        plan = self.phase(REQ)
+        self.assertEqual(plan["stage"], "AVVIO")
+        journal = store.read(self.root / "70" / "gateway.plan")
+        self.assertIn("mcp", journal["deferredUpstreams"])
+        self.assertNotIn("onboarding", journal["deferredUpstreams"])
+        # Semantic is installed after AVVIO and APERTO waits for its catalog. Onboarding confirms
+        # that catalog only by reading it back here, so these two routes can never start closed.
+        status = {r["id"]:r["after"]["status"] for r in journal["rows"] if r["kind"] == "routes" and r["after"]}
+        for name in ("row-model-catalog", "row-model-catalog-changed"):
+            self.assertEqual(status[name], 1, name)
+        invoke_client(plan, self.root / "summary", self.root / "output")
+        summary = (self.root / "summary").read_text(encoding="utf-8")
+        logout = any(r["id"] == "authorization-ths-logout" and r["after"]["status"] for r in journal["rows"])
+        for text in ("accesso personale", "AVVIO", "Logout THS disponibile" if logout else "Logout THS assente", "Restano chiusi chatbot", "dati e Internet"):
+            self.assertIn(text, summary)
+        apply = dict(REQ, phase="apply", digest=plan["digest"])
+        self.owners.clear()
+        self.assertEqual(self.phase(apply)["status"], "RETRY")
+        self.owners["onboarding"] = {"onboarding": {}}
+        import errno
+        self.admin.on_write = Mock(side_effect=OSError(errno.ENETUNREACH, "fixture"))
+        self.assertEqual(self.phase(apply)["status"], "RETRY")
+        self.admin.on_write.side_effect = None
+        store.save(self.root / "70" / "approvals", ["apply"])
+        self.assertTrue(mandate.gateway_retry(self.root / "70", apply, "fixture-review", 1))
+        with self.assertRaises(mandate.Held):
+            mandate.gateway_retry(self.root / "70", apply, "different-review", 1)
+        receipt = self.phase(apply)
+        self.assertEqual(self.admin.writes.count(self.admin.writes[0]), 1)
+        self.assertEqual(self.admin.data["routes", "authorization-ths-page"]["status"], 1)
+        self.assertEqual(self.admin.data["routes", "public-mcp-endpoint"]["status"], 0)
+        self.assertEqual(self.admin.data["routes", "row-model-catalog"]["status"], 1)
+        before = deepcopy(self.admin.data)
+        req = dict(self.new_plan_request("72"), opening="chatbot")
+        req["digest"] = mandate.intent(req)
+        with (patch.object(operation, "opening_proof", return_value={"discoverySha256": "a"*64}) as proof,
+              patch.object(operation, "installed_semantic") as semantic):
+            self.assertEqual(self.phase(req)["status"], "RETRY")
+            proof.assert_not_called()
+            self.cfg["originalProfile"] = {"containerName": "semantic"}
+            from tools.site_profile.evidence import PROFILES
+            for name in ("semantic", "mcp", "ingestion", "udp", "ouf-control", *("ouf-"+r for r in PROFILES)):
+                self.owners[name] = {name: {}}
+            with patch.object(gateway_admin, "check_semantic_owner"):
+                for error in (TimeoutError(), mandate.Held("MCP_WORKER_PROOF_PENDING")):
+                    proof.side_effect = error
+                    self.assertEqual(self.phase(req)["status"], "RETRY")
+                    self.assertFalse((self.root/"72"/"gateway.plan").exists())
+                    self.assertEqual(before, self.admin.data)
+                proof.side_effect = mandate.Held("SELFCHECK_AUDIT_MISSING")
+                denied = dict(req, run="74")
+                with self.assertRaisesRegex(mandate.Held, "AUDIT_MISSING"):
+                    self.phase(dict(denied, digest=mandate.intent(denied)))
+                self.assertFalse((self.root/"74"/"gateway.plan").exists())
+                proof.side_effect = None
+                for run in ("75", "76", "77"):
+                    other = dict(req, run=run)
+                    candidate = self.phase(dict(other, digest=mandate.intent(other)))
+                    with self.assertRaisesRegex(mandate.Held, "PLAN_DRIFT" if run == "75" else "WRITE_FAILED_RESTORED"):
+                        if run == "75":
+                            proof.return_value = {"discoverySha256": "b"*64}
+                        elif run == "76":
+                            self.admin.on_write = Mock(side_effect=[ValueError(), None])
+                        else:
+                            semantic.side_effect = mandate.Held("WORKER_PROOF_DRIFT")
+                        self.phase(dict(other, phase="apply", digest=candidate["digest"]))
+                    semantic.side_effect = None
+                    self.admin.on_write = Mock()
+                    proof.return_value = {"discoverySha256": "a"*64}
+                    self.assertEqual(before, self.admin.data)
+                    self.assertEqual(store.read(self.root/"gateway-head")["run"], "70")
+                opened = self.phase(req)
+                invoke_client(opened, self.root/"card", self.root/"out", "open-chatbot")
+                self.assertIn("Prova interna Semantic riuscita", (self.root/"card").read_text(encoding="utf-8"))
+                self.assertEqual(opened["stage"], "APERTO")
+                opening = dict(req, phase="apply", digest=opened["digest"])
+                del self.owners["mcp"]
+                self.assertEqual(self.phase(opening)["status"], "RETRY")
+                self.assertEqual(before, self.admin.data)
+                self.owners["mcp"] = {"mcp": {}}
+                semantic.reset_mock()
+                applied = self.phase(opening)
+                semantic.assert_called_with(self.root, self.cfg, dict(receipt, run="70"))
+                self.assertEqual(self.admin.data["routes", "public-mcp-endpoint"]["status"], 1)
+                self.assertEqual(self.admin.data["routes", "public-open-data"]["status"], 1)
+                returning = dict(self.return_req(applied), run="73", releaseRun="72")
+                self.admin.on_write = Mock(side_effect=KeyboardInterrupt())
+                with self.assertRaises(KeyboardInterrupt):
+                    self.phase(returning)
+                self.admin.on_write.side_effect = None
+                self.phase(returning)
+                self.assertEqual(before, self.admin.data)
+                self.assertEqual(store.read(self.root / "gateway-head"), dict(receipt, run="70"))
+        self.phase(self.return_req(receipt))
+        self.assertEqual(self.admin.data, {})
 
     def test_plan_blocks_route_conflict_on_create(self):
         self.select([row("routes", "new", {"uri": "/same", "methods": ["GET"]})], declarations=[])
@@ -814,7 +2112,7 @@ class Phases(unittest.TestCase):
                      after=r["body"], action=action)
                 for r, action in zip(verified["resources"], ("create", "unchanged", "update"))]
         rows.append(dict(kind="routes", id="legacy", before=legacy, after=None, action="delete"))
-        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation="generation",
+        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation=dict(cid="generation"),
                         ci=ci, rows=rows, parent=None, nonce="f" * 64)
         with patch.object(operation.secrets, "token_hex", return_value=original["nonce"]):
             self.assertEqual(self.phase(REQ)["digest"], sha(encoded(original)))
@@ -986,7 +2284,7 @@ class Phases(unittest.TestCase):
         with patch.object(operation, "package", return_value=(dict(ci, artifactId=99), verified)), \
                 self.assertRaisesRegex(mandate.Held, "^GATEWAY_PENDING_PACKAGE_DRIFT$"):
             self.phase(req)
-        with patch.object(operation, "connect", return_value=nullcontext((self.admin, "changed"))), \
+        with patch.object(operation, "connect", return_value=nullcontext((self.admin, dict(cid="changed", pid=1)))), \
                 self.assertRaisesRegex(mandate.Held, "^GATEWAY_PENDING_TARGET_DRIFT$"):
             self.phase(req)
         resumed = self.phase(req)
@@ -1034,7 +2332,8 @@ class Phases(unittest.TestCase):
                 self.phase(REQ)
             self.assertEqual(error.exception.public_context, f"owner=gateway residual=no-head resource={kind}/endpoint")
             self.assertEqual(store.read(self.root / REQ["run"] / "gateway.plan.held"),
-                             dict(status="HELD", owner="gateway", residual="no-head", reason=code))
+                             dict(status="HELD", owner="gateway", residual="no-head", reason=code,
+                                  public_context=error.exception.public_context))
 
         with patch.object(gateway_admin, "Docker") as engine:
             for kind in ("routes", "services", "upstreams"):
@@ -1157,7 +2456,7 @@ class Phases(unittest.TestCase):
         rows = [dict(kind=r["kind"], id=r["id"], before=self.before.get((r["kind"], r["id"])),
                      after=r["body"], action=action)
                 for r, action in zip(verified["resources"], ("create", "unchanged", "update"))]
-        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation="generation",
+        original = dict(scope=REQ["digest"], profile=sha(encoded(self.cfg["gateway"])), generation=dict(cid="generation"),
                         ci=ci, rows=rows, parent=None, nonce=nonce)
         self.assertEqual(store.read(self.root/"70/gateway.plan"), original)
         self.assertEqual(planned["digest"], sha(encoded(original)))
@@ -1353,6 +2652,9 @@ class Phases(unittest.TestCase):
         report = store.read(self.root / REQ["run"] / "gateway.plan.held")
         self.assertEqual((report["owner"], report["residual"]), ("gateway", "no-head"))
         self.assertRegex(report["diagnostic"], r"/OSError@gateway_operation\.py:[0-9]+$")
+        from scripts.a5.local_a2 import CONTEXT
+        self.assertIsNotNone(re.fullmatch(CONTEXT, report["public_context"]))
+        self.assertIn(report["diagnostic"]+" stage=plan-get resource=upstreams/one", report["public_context"])
         self.assertNotIn(SECRET, str(report))
         self.assertEqual(store.read(self.root / REQ["run"] / "gateway.plan.diagnostics"), [
             dict(stage="plan-get", kind="upstreams", id="one", paths=["$: unavailable"])])
@@ -1392,6 +2694,32 @@ class Phases(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(token.encode(), path.read_bytes())
 
+    def test_ingress_follows_reviewed_selectors_and_return(self):
+        binding = dict(port=8443)
+        values = {operation.PUBLIC: "site.invalid", operation.INTERNAL: "private.invalid"}
+        def body(uri, exposure):
+            return dict(uri=uri, methods=["GET"], labels={"ouf-exposure": exposure})
+
+        plan = dict(ingress=binding, rows=[
+            dict(kind="routes", id="added", before=None, after=body("/new", "public")),
+            dict(kind="routes", id="removed", before=body("/old", "public"), after=None),
+            dict(kind="routes", id="private", before=None, after=body("/private", "internal"))])
+        for phase, path in (("apply", "/new"), ("return", "/old")):
+            release = operation.GatewayRelease.__new__(operation.GatewayRelease)
+            release.req = dict(phase=phase, run="10", releaseRun="9")
+            release.root, release.path, release.head = self.root, self.root, self.root/"head"
+            release.profile, release.projection = dict(values=values), dict(ingress=binding)
+            events = []
+            release.writes = Mock(return_value=[])
+            release.check_state = lambda *a: events.append("verified")
+            def publish(pin, routes, domain):
+                self.assertEqual((pin, domain), (binding, "site.invalid"))
+                events.append([r["uri"] for r in routes])
+            with patch.object(operation, "publish_ingress", publish), patch.object(operation, "save"), \
+                    patch("module_release.operation.confirm"):
+                release.transition(Mock(), plan, {}, {}, {})
+            self.assertEqual(events, [[], "verified", [path]])
+
     def test_apply_then_separately_reviewed_return(self):
         req = self.plan()
         def check_snapshot(*_):
@@ -1421,14 +2749,98 @@ class Phases(unittest.TestCase):
         self.assertFalse(self.admin.writes)
         self.assertFalse((self.root / "70/gateway.snapshot").exists())
 
+    def test_local_refusal_reaches_machine_after_retry(self):
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+
+        host = SimpleNamespace(plan="lab", c=dict(custodian="laboratorio"))
+        batch = dict(access=dict(gatewayCI=CI))
+        flow = dict(next=dict(workflow="gateway-release.yml", step="Gateway AVVIO"),
+                    steps=[dict(done=False)]*5)
+        run = local_a2.number(host.plan, "gateway")
+        req = dict(REQ, run=run)
+        req["digest"] = mandate.intent(req)
+        plan = self.phase(req)
+        with patch.object(self.admin, "write", side_effect=AdminRequestError(400)), self.assertRaises(mandate.Held) as denial:
+            self.phase(dict(req, phase="apply", digest=plan["digest"]))
+        error = denial.exception
+        row = store.read(self.root/run/"gateway.apply.held")
+        self.assertEqual(row["public_context"], error.public_context)
+        self.assertRegex(error.public_context, r"^owner=gateway residual=no-head "
+                         r"stage=write resource=upstreams/one http=400 fields=[$]$")
+        first = io.StringIO()
+        with redirect_stdout(first):
+            local_a2.refused(self.root, error, error.public_context)
+        for _ in range(2):
+            out = io.StringIO()
+            with redirect_stdout(out), self.assertRaises(local_a2.m.Stop):
+                local_a2.execute(host, self.cfg, batch, flow, self.root)
+            self.assertEqual(out.getvalue(), first.getvalue())
+            lines = out.getvalue().splitlines()
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(lines)))
+            self.assertEqual(report["motivo"], "GATEWAY_WRITE_FAILED_RESTORED")
+            self.assertEqual(report["giornale"], ["Codice "+row["reason"], "Contesto "+row["public_context"]])
+
+        del row["public_context"]
+        store.save(self.root/run/"gateway.apply.held", row, replace=True)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(local_a2.m.Stop):
+            local_a2.execute(host, self.cfg, batch, flow, self.root)
+        self.assertEqual(out.getvalue().splitlines(), ["Codice "+row["reason"], "Contesto owner=gateway residual=no-head"])
+
+    def test_gateway_public_constant_and_unknown_exception(self):
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+        from contextlib import redirect_stdout
+
+        def invalid_route(*args):
+            route = dict(kind="routes", id="bad", body=dict(labels={"ouf-exposure":"public"}))
+            operation.public_routes([route], "site.test", "private.test", 443)
+
+        for failure in (invalid_route, mandate.Held("PRIVATE_VALUE"), ValueError(SECRET)):
+            with patch.object(operation, "package", side_effect=failure), self.assertRaises(mandate.Held) as denial:
+                self.phase(REQ)
+            row = store.read(self.root/REQ["run"]/"gateway.plan.held")
+            self.assertEqual(row["reason"], str(denial.exception))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                local_a2.refused(self.root, row["reason"], row["public_context"])
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(out.getvalue().splitlines())))
+            if failure is invalid_route:
+                self.assertEqual(report["motivo"], "Gateway route selector")
+            else:
+                self.assertRegex(report["motivo"], rf"^GATEWAY_EVIDENCE_UNPROVEN/{type(failure).__name__}"
+                                 r"@gateway_operation[.]py:[0-9]+$")
+                self.assertNotIn(str(failure), str(row)+out.getvalue()+str(report))
+
+    def test_local_public_reason(self):
+        from contextlib import redirect_stdout
+        from scripts.a5 import local_a2
+        from integration import prova_macchina as bench
+        for reason in ("Gateway route selector", "Gateway route selector "+SECRET, "PRIVATE_VALUE", "HELD "+SECRET):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                error = local_a2.refused(self.root, reason, "owner=gateway residual=no-head value="+SECRET)
+            report = bench.diagnosis(json.dumps(bench.guest.diagnostics(out.getvalue().splitlines())))
+            if reason == "Gateway route selector":
+                self.assertEqual(report["motivo"], reason)
+            else:
+                self.assertRegex(report["motivo"], r"^A2_REFUSED/Held@local_a2[.]py:[0-9]+$")
+                self.assertNotIn(reason, out.getvalue())
+            self.assertNotIn(SECRET, str(error)+out.getvalue()+str(report))
+
     def test_failed_write_after_commit_restores_every_attempt_in_reverse(self):
         req = self.plan()
         def lose_ack(*_):
             if len(self.admin.writes) == 2:
                 raise RuntimeError(SECRET)
         self.admin.on_write = lose_ack
-        with self.assertRaisesRegex(mandate.Held, "^GATEWAY_WRITE_FAILED_RESTORED$"):
+        with self.assertRaisesRegex(mandate.Held, "^GATEWAY_WRITE_FAILED_RESTORED$") as stopped:
             self.phase(req)
+        self.assertIn("stage=write resource=routes/one", stopped.exception.public_context)
+        self.assertNotIn(SECRET, stopped.exception.public_context)
         self.assertEqual(self.admin.data, self.before)
         self.assertEqual(self.admin.writes, [("upstreams", "one"), ("routes", "one"),
                                             ("routes", "one"), ("upstreams", "one")])

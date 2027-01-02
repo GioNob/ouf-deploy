@@ -1,13 +1,14 @@
 """Real current dual-role signatures and Journal; synthetic phase effects only."""
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
 from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1]
-TOKEN=ROOT if (ROOT/'tools/semantic_policy_token_owner/owner_installation.py').exists() else ROOT.parent/'token-owner-installer-work'
-COHORT=ROOT if (ROOT/'tools/chatbot_file_cohort/authorization.py').exists() else ROOT.parent/'cohort-delivery-work'
+TOKEN=ROOT
+COHORT=ROOT
 sys.path[:0]=[str(COHORT),str(TOKEN),str(ROOT),str(ROOT/'tests'),str(TOKEN/'tools/semantic_policy_token_owner'),
     str(ROOT/'tools/semantic_application_cutover'),str(ROOT/'tools/semantic_database_cutover'),
     str(ROOT/'tools/semantic_frame_compiler'),str(ROOT/'tools/semantic_cohort_admission/cohort-draft')]
@@ -27,6 +28,8 @@ SCOPES=('policyTokenOwnerInstallation','policyTokenOutputCustody','policyTokenLe
 
 class Aggregate(unittest.TestCase):
     def fixture(self):
+        if sys.platform != "linux" or os.geteuid() != 0:
+            self.skipTest("Servono file di prova sotto la custodia di root su Linux")
         helper=fixture.FileOnlyCutover();f,p,e,calls=helper.fixture();self.addCleanup(helper.doCleanups)
         scope={'schema':'ouf.semantic-file-only-installation-scope.v1','preparedHash':'1'*64,
             'creationRequestHash':digest(p.request),'executionProfileHash':p.sha256,

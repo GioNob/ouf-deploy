@@ -49,6 +49,25 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual((caught.exception.code, caught.exception.field), (code, "$." + field))
         self.assertNotIn(MARKER, str(caught.exception))
 
+    def test_mcp_listener_requires_https_even_on_same_host(self):
+        profile = next(p for p in v3() if len(p["hosts"]) == 1)
+        endpoint = profile["endpoints"]["mcp"]
+        endpoint["internalOrigin"] = endpoint["internalOrigin"].replace("https://", "http://")
+        self.reject(self.inputs(profile), "TLS_REQUIRED", "endpoints.*.internalOrigin")
+
+    def test_mcp_private_probe_port(self):
+        profile = next(p for p in v3() if len(p["hosts"]) == 1)
+        endpoint = profile["endpoints"]["mcp"]
+        ready = profile["modules"]["mcp"]["readiness"]
+        ready.update(port=8081, path="/health/ready")
+        host = urlsplit(endpoint["internalOrigin"]).hostname
+        endpoint.update(listenPort=8081, internalOrigin=f"https://{host}:8081")
+        self.reject(self.inputs(profile), "INVALID_LISTENER", "modules.*.endpointIds.listen")
+        endpoint.update(listenPort=8080, internalOrigin=f"https://{host}:8080")
+        generate.build(*self.inputs(profile))
+        ready["port"] = 8080
+        self.reject(self.inputs(profile), "READINESS_PORT", "modules.*.readiness.port")
+
     def test_v1_v2_v3_order_checks_and_deferred_phases(self):
         for p in v3():
             with self.subTest(count=len(p["hosts"]), kind=p["iam"]["kind"]):

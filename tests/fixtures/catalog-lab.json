@@ -1,0 +1,7 @@
+{
+  "citation": "indirizzo_completo",
+  "headings": ["address_selenografia_zenitale", "indirizzo_albedo_lunare", "email_privata", "misura_riservata"],
+  "generic": ["numero", "valore", "quantità", "quantita", "number", "value"],
+  "probe": "lunometro",
+  "emailSuffix": "@posta.example"
+}

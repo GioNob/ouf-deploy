@@ -8,7 +8,7 @@ import re
 import stat
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 class Held(Exception):
@@ -37,6 +37,30 @@ def require(condition, code):
 def digest(value):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def install_networks(batch, profile, receipt):
+    primary = batch["instance"]["network"]
+    expected = {primary: {"NetworkID": receipt["networkId"]}}
+    storage = batch.get("recovery", {}).get("services", {}).get("storage", {})
+    if "networkId" in storage and profile["module"] in ("onboarding", "udp"):
+        require(storage["network"] != primary and matches(SHA, storage["networkId"])
+                and storage["networkId"] != receipt["networkId"], "NETWORK_CHANGED")
+        expected[storage["network"]] = {"NetworkID": storage["networkId"]}
+    require(expected.keys() == profile["networks"].keys(), "NETWORK_SET_CHANGED")
+    return expected
+
+
+def ordinary_batch(batch):
+    """The first-install contract never accepts a cutover profile or its materials."""
+    try:
+        profile = batch["modules"]["semantic"]
+        artifact = batch["inventories"]["semantic"]["artifact"]
+        return "install" in profile and all(
+            isinstance(row, dict) and {"r3", "semanticR3"}.isdisjoint(row)
+            for row in (batch, profile, artifact))
+    except (KeyError, TypeError):
+        return False
 
 
 def checksum(stream, copy_to=None):
@@ -99,7 +123,10 @@ def validate(p):
                 and all(isinstance(path, str) and Path(path).is_absolute() and ".." not in Path(path).parts
                         for path in (signer["publicKey"]["path"], signer["privateKey"])), "MODULE_RECEIPT_SIGNER_PROFILE")
     for key in ("inbox", "journal", "dockerSocket", "nsenter"):
-        require(Path(p[key]).is_absolute() and ".." not in Path(p[key]).parts, "ABSOLUTE_PATH_REQUIRED")
+        # Offline admission on Windows must also understand the Linux target.
+        path = Path(p[key])
+        require((path.is_absolute() or PurePosixPath(p[key]).is_absolute())
+                and ".." not in path.parts, "ABSOLUTE_PATH_REQUIRED")
     require(p["networks"] and all(matches(NAME, n) for n in p["networks"]), "NETWORKS_REQUIRED")
     for binding in p["networks"].values():
         ipaddress.IPv4Address(binding["ipv4"])
@@ -122,7 +149,8 @@ def validate(p):
         require(isinstance(tls["address"], str)
                 and any(tls["address"] == net["ipv4"] for net in p["networks"].values())
                 and matches(rf"{label}(?:\.{label})*", tls["serverName"]) and len(tls["serverName"]) <= 253
-                and all(isinstance(tls[k], str) and "\0" not in tls[k] and Path(tls[k]).is_absolute()
+                and all(isinstance(tls[k], str) and "\0" not in tls[k]
+                        and (Path(tls[k]).is_absolute() or PurePosixPath(tls[k]).is_absolute())
                         and ".." not in Path(tls[k]).parts for k in tls.keys() & ({"caFile"} | client)),
                 "INVALID_READINESS_TLS")
     migration = p["migration"]
@@ -180,14 +208,14 @@ def validate(p):
         db = migration["database"]
         require(matches(SHA, db["postgresCid"]) and matches(r"/[a-zA-Z0-9_./-]+", db["socket"])
                 and ".." not in db["socket"].split("/") and matches(r"[A-Z_][A-Z_0-9]*", db["urlEnv"])
-                and type(db["version"]) is int and db["version"] > 0, "INVALID_DATABASE_PROFILE")
+                and valid_source_version(p, db["version"]), "INVALID_DATABASE_PROFILE")
         items = migration["migrations"]
         require(isinstance(items, list) and all(set(item) == {"version", "checksum"}
                 and type(item["version"]) is int and item["version"] == i and matches(SHA, item["checksum"])
-                for i, item in enumerate(items, db["version"] + 1)), "INVALID_MIGRATION_LIST")
+                for i, item in enumerate(items, 1 if "generation" in p else db["version"] + 1)), "INVALID_MIGRATION_LIST")
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
-        if p["module"] == "mcp" and mcp_retention_required(ci, db["version"], items):
+        if "generation" not in p and p["module"] == "mcp" and mcp_retention_required(ci, db["version"], items):
             require("retentionAdmin032" in migration, "RETENTION_PROFILE_REQUIRED")
     if "retentionAdmin032" in migration:
         spec = migration["retentionAdmin032"]
@@ -305,9 +333,13 @@ def image_ids(archive, tag, repository, tested, *, publisher_config=None, image_
     return ids
 
 
+def github_repository(repository):
+    return "https://github.com/" + repository
+
+
 def verify_labels(labels, repository, tested, *, optional):
     expected = {"org.opencontainers.image.revision": tested,
-                "org.opencontainers.image.source": "https://github.com/" + repository}
+                "org.opencontainers.image.source": github_repository(repository)}
     require(all(labels.get(k) == v for k, v in expected.items() if not optional or k in labels),
             "IMAGE_LABELS_CHANGED")
 
@@ -635,3 +667,123 @@ def mcp_retention_required(ci, base_version, items):
     crossing = [row for row in inventory if row[0] <= MCP_T2_RETENTION_MIN_SCHEMA]
     return not (ci.get("publisherFormat") == "acquisition-mcp"
                 and crossing == [row for row in MCP_D129_MIGRATIONS if row[0] > base_version])
+
+
+def is_java(command):
+    return command[0].rsplit("/", 1)[-1] == "java"
+
+
+def validate_resilience(p):
+    """Closed grammar of the opt-in restart and memory section. See resilience.py."""
+    if "resilience" not in p:
+        return
+    spec = p["resilience"]
+    seconds = ("delaySeconds", "maxDelaySeconds", "stableSeconds")
+    require(isinstance(spec, dict) and {"restart", "memory"} <= set(spec) <= {"restart", "memory", *seconds}
+            and type(spec["restart"]) is bool, "INVALID_RESILIENCE")
+    require(all(type(spec[k]) is int and 1 <= spec[k] <= 86400 for k in seconds if k in spec)
+            and spec.get("delaySeconds", 1) <= spec.get("maxDelaySeconds", 60)
+            and (spec["restart"] or not set(seconds) & set(spec)), "INVALID_RESILIENCE")
+    memory = spec["memory"]
+    if memory is None:
+        return
+    java = is_java(p["gate"]["command"])
+    require(isinstance(memory, dict) and set(memory) == {"limitBytes"} | ({"maxRamPercentage"} if java else set())
+            and type(memory["limitBytes"]) is int and 32 << 20 <= memory["limitBytes"] <= 1 << 50, "INVALID_RESILIENCE")
+    require(not java or type(memory["maxRamPercentage"]) is int and 1 <= memory["maxRamPercentage"] <= 90,
+            "INVALID_RESILIENCE")
+
+
+_validate_common = validate
+
+
+def validate(p):
+    _validate_common(p)
+    validate_resilience(p)
+    if "generation" in p:
+        validate_generation(p)
+
+
+def ordinary_release(policy, module):
+    """Same database, launch and probes as the sealed D-213 installation."""
+    installed = policy["modules"][module]
+    spec = policy.get("moduleReleases", {}).get(module)
+    if spec is None:
+        return installed
+    mcp = module == "mcp"
+    publisher = "publisherFormat" if mcp else "manifestSchema"
+    require("d213Gateway" in policy and module in ("udp", "ingestion", "onboarding", "semantic", "mcp")
+            and installed["module"] == module
+            and installed["schema"] == "ouf.module-install.v1" and "generation" in installed
+            and set(spec) == {"retainedName", "failedName", "ci", "receiptSigning", "rollbackCompatible"}
+            and spec["rollbackCompatible"] is True and ("database" if mcp else "flyway") in installed["migration"]
+            and all(spec["ci"][key] == installed["ci"][key] for key in
+                    ("repository", "workflow", publisher, "artifactPrefix")),
+            "MODULE_PROFILE_DRIFT")
+    profile = {k: v for k, v in installed.items() if k not in ("generation", "install")}
+    profile.update({k: v for k, v in spec.items() if k != "rollbackCompatible"},
+                   schema="ouf.module-release.v1", oldImage=installed["ci"]["imageId"],
+                   migration=dict(installed["migration"], rollbackCompatible=True),
+                   sameSchema=True)
+    if mcp:
+        original = installed["migration"]
+        inventory = original["migrations"]
+        require(original["mode"] == "dedicated" and original["database"]["version"] == 0
+                and inventory and installed["install"]["user"] == "10005:10005"
+                and installed["ci"][publisher] == "acquisition-mcp", "INVALID_GENERATION_MIGRATION")
+        # The installation DDL is already committed. No migration or retention
+        # grant may be replayed by an ordinary delivery.
+        profile["migration"] = dict(mode="none", rollbackCompatible=True, migrations=[],
+                                    database=dict(original["database"], version=len(inventory),
+                                                  role=installed["generation"]["role"]),
+                                    installedHistory=inventory, installedSchema=original["targetSchemaSha256"])
+    validate(profile)
+    return profile
+
+
+def valid_source_version(p, value):
+    return type(value) is int and (value > 0 or value == 0 and "generation" in p and "install" in p)
+
+
+def validate_generation(p):
+    g = p["generation"]
+    m = p["migration"]
+    optional = {"previousWritablePaths"}
+    if p.get("module") == "mcp" and "install" in p and isinstance(g, dict) and "reprocessing" in g:
+        option = g["reprocessing"]
+        require(isinstance(option, dict) and set(option) == {"installation", "tenant", "option"}
+                and all(matches(NAME, option[k]) for k in ("installation", "tenant"))
+                and isinstance(option["option"], dict) and option["option"].get("enabled") is True,
+                "REPROCESSING_APPROVAL")
+        optional.add("reprocessing")
+    require(isinstance(g, dict) and set(g) - optional == {
+                "mode", "database", "role", "observer", "environment", "bootstrapSha256"}
+            and matches(SHA, g["bootstrapSha256"])
+            and g["mode"] == "new" and all(matches(r"[a-z_][a-z0-9_]{0,62}", g[k])
+                                           for k in ("database", "role", "observer"))
+            and g["observer"] != g["role"], "INVALID_GENERATION")
+    if "previousWritablePaths" in g:
+        require("install" in p and isinstance(g["previousWritablePaths"], list), "WRITABLE_INVENTORY_REQUIRED")
+    java = "flyway" in m
+    require((java and m["mode"] == "spring-flyway" and "database" not in m)
+            or (not java and p["module"] == "mcp" and m["mode"] == "dedicated"
+                and p["ci"].get("publisherFormat") == "acquisition-mcp" and "database" in m),
+            "INVALID_GENERATION_MIGRATION")
+    db = m["flyway" if java else "database"]
+    if not java:
+        require("retentionAdmin032" not in m, "GENERATION_ADMIN_STEP_SEPARATE")
+    names = {db["urlEnv"]}
+    if not java:
+        require(db["urlEnv"] == "MCP_DATABASE_URL", "ARTIFACT_DATABASE_ENV_REQUIRED")
+    if java:
+        prefix = {"udp": "OUF_UDP_DB_", "ingestion": "OUF_ING_DB_", "semantic": "OUF_SEM_DB_",
+                  "onboarding": "OUF_ONB_DB_"}.get(p["module"])
+        require(prefix and db["urlEnv"] == prefix + "URL" and db["userEnv"] == prefix + "USER"
+                and db.get("passwordEnv") == prefix + "PASSWORD",
+                "ARTIFACT_DATABASE_ENV_REQUIRED")
+        names.add(db["userEnv"])
+    env = g["environment"]
+    require(isinstance(env, dict) and set(env) == names and all(
+        isinstance(v, str) and v and "\0" not in v for v in env.values())
+        and not any(row["name"] in names | {db.get("passwordEnv")} for row in p.get("configDelta", {}).get("env", [])),
+        "INVALID_GENERATION_ENV")

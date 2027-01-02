@@ -1,0 +1,26 @@
+{
+  "runs": {
+    "gateway": ["ouf-api-gateway", "f0bba71ae1374b661c7a893e35f75ddcd1ba8a35", 53286950474, "gateway-authority-image"],
+    "udp": ["ouf-udp-object-resolution", "ca3cccfe05feda0890a71c042826a57e6a1e0b49", 53064567061, "udp-governed-image"],
+    "ingestion": ["ouf-ingestion-runtime", "7afff4b9c59d6af18bc2d49a042646b206972af5", 52760718079, "ingestion-governed-image"],
+    "mcp": ["ouf-mcp-server", "305c5c06322d1f30f27976c44b9d2f5bd5fdb3d4", 53286941296, "acquisition-mcp-image", "mcp-release-evidence"],
+    "onboarding": ["ouf-source-onboarding", "d6c21b8830c6831d8688601d19f67fc7f4b2e4f6", 53228955021, "source-onboarding-governed-image"],
+    "semantic": ["ouf-semantic-registry", "0892ea7db4bc8e7878a26d87aa9cce67ce0169ec", 53282568275, "semantic-registry-governed-image"]
+  },
+  "sha256": {
+    "gateway": null, "m8": "c46e169d35a6618efe4b6cbf39346125e090b92758f46a43d5803809b5629271", "udp": "781851785fbe0eefe8caf3c253098deaa8ba0ceb7ed0331ba0bba007f4605264", "ingestion": "6d0c411e0a26857d35152f66fbb2e552d5bed13417050ab694e7f2659af485eb", "mcp": "bd819d40c4d6871737c3705928f7a03ae03451efff97d352f939b9abba66d945",
+    "evidence": "138110111703d84cab99a2ea5998dca3abe50a9d8fd22863037f2cecba1115a6", "onboarding": "3db1e34a1bee738a9f549cec22dcccbecb3a66d1f53fc72e5f23cc3afd9b2dfa", "semantic": "c627603a0125146dbfc25a865a368de113bdac0b78d5b79221b705f8aa81fac4", "snapshot": null, "postgres": "01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6"
+  },
+  "images": {
+    "apisix": "apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281",
+    "keycloak": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c"
+  },
+  "seaweed": "releases/seaweedfs-452-generation33-candidate-lock-20261104.json",
+  "ontopia": ["italia/daf-ontologie-vocabolari-controllati", "696a5b505bb03ae7518e5586350ba0f5713359a8"],
+  "gatewayOptions": [
+    "--certificate-settings", "--csv-version", "--open-data-object-url", "--references", "--verified-meaning-terms", "--include-analysis-batch-start", "--analysis-batch-contract", "ouf.analysis.batch.installation.v3",
+    "--include-row-model", "--include-row-model-v2", "--open-data", "--publishedData",
+    "--codelist-doubts", "--csv-local-key", "--include-row-model-exchange", "--lot-bulk",
+    "--codelist-v2", "--column-meaning", "--csv-meaning-review", "--csv-reader-proofs", "--codelist-v3"
+  ]
+}

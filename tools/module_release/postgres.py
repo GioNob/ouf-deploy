@@ -1,9 +1,25 @@
 """R-033 read-only PostgreSQL checks for release and batch return."""
+from contextlib import contextmanager
 import json
+import re
+import select
 import subprocess
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .contract import SHA, digest, matches, require
+
+
+def reading_denied(result):
+    return re.search(rb"(?i)password authentication failed|no password supplied|certificate verify failed|"
+                     rb"definition of service|service file|no pg_hba|does not match host", result.stderr or b"")
+
+
+def reading_wait(result):
+    """psql con VERBOSITY=verbose. Non riportare mai il testo diagnostico."""
+    error = result.stderr or b""
+    if reading_denied(result):
+        return False
+    return result.returncode == 2 or bool(re.search(rb"\b(08...|40...|53...|55P03|57014|57P0[123])\b", error))
 
 
 SQL = """SET LOCAL statement_timeout='5s';
@@ -110,18 +126,87 @@ def database_target(binding, old, pg, *, batch_return=False):
     return url, role, name
 
 
-def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None):
+# A read alone races with a new admission. SHARE conflicts with writers, not
+# with the read-only history checks. No privilege change survives the session.
+ADMISSION = """BEGIN;
+SET LOCAL statement_timeout='5s';
+SET LOCAL idle_in_transaction_session_timeout='90s';
+SET LOCAL row_security=off;
+LOCK TABLE ouf_mcp.tool_attempt, ouf_mcp.budget_reservation,
+ ouf_mcp.analysis_batch_column, ouf_mcp.analysis_batch_choice,
+ ouf_mcp.analysis_batch_mandate, ouf_mcp.analysis_batch_receipt IN SHARE MODE NOWAIT;
+SELECT CASE
+ WHEN EXISTS (SELECT FROM ouf_mcp.budget_reservation WHERE state='RESERVED') THEN 'MCP_RESERVATIONS_PENDING'
+ WHEN EXISTS (SELECT FROM ouf_mcp.tool_attempt WHERE completed_at IS NULL OR state='UNKNOWN')
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_column WHERE state IN ('PENDING','RUNNING'))
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_choice WHERE effect_state='PENDING')
+   OR EXISTS (SELECT FROM ouf_mcp.analysis_batch_mandate
+              WHERE state='PENDING' OR control_fence IS NOT NULL OR control_due IS NOT NULL)
+ THEN 'MCP_WORK_PENDING' ELSE 'DRAINED' END;
+"""
+
+
+@contextmanager
+def admission(rt, old):
+    """WAITING -> DRAINED -> STOPPED. EOF rolls the transaction back on interruption."""
+    from .generation import Retry
+    db = rt.p["migration"]["database"]
+    pg = rt.inspect(db["postgresCid"])
+    url, role, name = database_target(db, old, pg, batch_return=True)
+    require(name == db["database"] and role == db["role"] and url.query == "sslmode=verify-full",
+            "DATABASE_BINDING_CHANGED")
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", "-u", "postgres",
+            pg["Id"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+            "-h", db["socket"], "-p", str(url.port or 5432), "-d", name]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as pgsql:
+        def query(sql):
+            try:
+                pgsql.stdin.write(sql.encode())
+                pgsql.stdin.flush()
+                if select.select([pgsql.stdout], [], [], 12)[0]:
+                    line = pgsql.stdout.readline(128)
+                    if line:
+                        return line.decode("ascii").strip()
+            except OSError:
+                pass
+            raise Retry("MCP_ADMISSION_UNAVAILABLE")
+
+        def confirm():
+            # The same transaction must still own the locks just before STOP.
+            if query("""SELECT count(DISTINCT relation)=6 FROM pg_locks
+ WHERE pid=pg_backend_pid() AND mode='ShareLock' AND granted
+ AND relation IN ('ouf_mcp.tool_attempt'::regclass, 'ouf_mcp.budget_reservation'::regclass,
+                  'ouf_mcp.analysis_batch_column'::regclass, 'ouf_mcp.analysis_batch_choice'::regclass,
+                  'ouf_mcp.analysis_batch_mandate'::regclass, 'ouf_mcp.analysis_batch_receipt'::regclass);
+""") != "t":
+                raise Retry("MCP_ADMISSION_UNAVAILABLE")
+
+        try:
+            state = query(ADMISSION)
+            if state in ("MCP_WORK_PENDING", "MCP_RESERVATIONS_PENDING"):
+                raise Retry(state)
+            require(state == "DRAINED", "MCP_ADMISSION_UNPROVEN")
+            yield confirm
+        finally:
+            try:
+                pgsql.stdin.close()
+                pgsql.wait(timeout=12)
+            except (OSError, subprocess.TimeoutExpired):
+                pgsql.kill()
+
+
+def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None, observer=None):
     url, role, name = database_target(binding, old, pg, batch_return=batch_return)
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
-            "-U", role, "-d", name]
+            "-U", observer or role, "-d", name]
     if sql is None:
         sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
         if batch_return:
             # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
             sql += "SET LOCAL row_security=off;\n"
         sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
-    result = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
+    result = subprocess.run(socket_user(args, observer), input=sql.encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and len(result.stdout) <= 4 << 20, "DATABASE_READ_FAILED")
     return json.loads(result.stdout)
@@ -161,3 +246,108 @@ def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
     require(now["databaseOid"] == baseline["databaseOid"] and now["history"][:len(before)] == before
             and added == items and set(baseline["schema"]) <= set(now["schema"])
             and digest(now["schema"]) == migration["targetSchemaSha256"], "DATABASE_CHANGED")
+
+
+# Pin the set of object identities immediately after approved administrative
+# preparation. PostGIS and 032 are part of that baseline, never blanket exemptions.
+INVENTORY = """
+SELECT encode(sha256(convert_to(coalesce(string_agg(item, ',' ORDER BY item COLLATE "C"), ''), 'UTF8')), 'hex')
+FROM (
+ SELECT DISTINCT classid::text || '/' || objid::text AS item FROM pg_depend WHERE objid>=16384
+ UNION SELECT 'lo/' || oid::text FROM pg_largeobject_metadata
+) objects
+"""
+
+GENERATION_SQL = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object(
+ 'system',(SELECT system_identifier::text FROM pg_control_system()),
+ 'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+ 'marker',shobj_description(r.oid,'pg_authid'),
+ 'extensions',(SELECT coalesce(json_object_agg(e.extname,n.nspname),'{}'::json)
+                FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                WHERE e.extname<>'plpgsql' OR n.nspname<>'pg_catalog'),
+ 'exclusive', d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreatedb
+     AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+     AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+     AND NOT EXISTS (SELECT FROM aclexplode(coalesce(d.datacl,acldefault('d',d.datdba)))
+                     WHERE privilege_type='CONNECT' AND grantee<>r.oid),
+ 'empty', shobj_description(d.oid,'pg_database')=('inventory/' || (""" + INVENTORY + """)))
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+ORIGIN_SQL = """
+BEGIN READ ONLY;
+SET LOCAL statement_timeout='5s';
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('system',(SELECT system_identifier::text FROM pg_control_system()),
+                         'databaseOid',d.oid::text, 'roleOid',r.oid::text)
+FROM pg_database d JOIN pg_roles r ON r.rolname=:'role'
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def generation_facts(rt, binding, target, port, *, source=False):
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i",
+            binding["postgresCid"], "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1",
+            "-h", binding["socket"], "-p", str(port), "-v", "role=" + target["role"],
+            "-U", target["observer"], "-d", target["database"]]
+    if not source:
+        args = socket_user(args, target["observer"])
+    result = subprocess.run(args, input=(ORIGIN_SQL if source else GENERATION_SQL).encode(), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "DATABASE_READ_FAILED")
+    return json.loads(result.stdout)
+
+
+APPLICATION_SQL = """
+BEGIN READ ONLY;
+SET LOCAL search_path=pg_catalog;
+SELECT json_build_object('database',current_database(), 'role',current_user,
+       'databaseOid',d.oid::text, 'roleOid',r.oid::text,
+       'marker',shobj_description(r.oid,'pg_authid'), 'ip',host(inet_client_addr()))
+FROM pg_database d JOIN pg_roles r ON r.rolname=current_user
+WHERE d.datname=current_database() AND NOT pg_is_in_recovery();
+ROLLBACK;
+"""
+
+
+def application_identity(p, candidate, url, address):
+    """Use the gated netns, the approved peer IP and the application's credentials."""
+    g = p["generation"]
+    db = p["migration"].get("flyway")
+    from .generation import bootstrap_password
+    password = (bootstrap_password(p) if db
+                else unquote(url.password or ""))
+    # Use the same pinned CA the installed application receives, including
+    # inside nsenter. The Debian trust store need not include this site's CA.
+    roots = [b["source"] for b in p.get("install", {}).get("binds", [])
+             if b.get("target") in ("/trust/ca.pem", "/home/onboarding/.postgresql/root.crt",
+                                    "/home/ouf/.postgresql/root.crt") and b.get("sha256")]
+    require(len(roots) <= 1, "APPLICATION_CA_AMBIGUOUS")
+    env = {"PGHOSTADDR": address, "PGSSLMODE": "verify-full", "PGSSLROOTCERT": roots[0] if roots else "system",
+           "PGCONNECT_TIMEOUT": "5", "PGPASSFILE": "/dev/null"}
+    if password:
+        env["PGPASSWORD"] = password
+    args = [p["nsenter"], "--target", str(candidate["State"]["Pid"]), "--net", "/usr/bin/psql",
+            "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", url.hostname, "-p", str(url.port or 5432),
+            "-U", g["role"], "-d", g["database"]]
+    result = subprocess.run(args, input=APPLICATION_SQL.encode(), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode == 2:
+        raise ConnectionError
+    require(result.returncode == 0 and 0 < len(result.stdout) < 4096, "APPLICATION_CONNECTION_UNPROVEN")
+    return json.loads(result.stdout)
+
+
+def socket_user(args, observer):
+    # The new instance only admits administrative peer authentication locally.
+    return args[:5] + ["-u", "postgres"] + args[5:] if observer == "postgres" else args

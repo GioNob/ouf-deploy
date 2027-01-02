@@ -13,7 +13,7 @@
     ["udp", "java", 8080, "/actuator/health/readiness"],
     ["ingestion", "java", 8080, "/actuator/health/readiness"],
     ["semantic(?:-cutover-[a-zA-Z0-9_.-]+)?", "java", 8080, "/actuator/health/readiness"],
-    ["mcp", "mcp", 8080, "/health/ready"],
+    ["mcp", "mcp", 8081, "/health/ready"],
     ["chatbot", "tcp", 8080]
   ],
   "dependencies": {

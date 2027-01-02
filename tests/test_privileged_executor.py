@@ -40,6 +40,197 @@ DRAIN_B = dict(DRAIN, sourceMaterialsSha256=DRAIN["targetMaterialsSha256"],
 V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
 
+class SeparateSemantic(unittest.TestCase):
+    def test_tls_exit(self):
+        for action in ("stage", "activate", "verify", "carry"):
+            for code in (0, 75, -9, 2, 1):
+                with self.subTest(action=action, code=code), patch.object(pipeline, "trusted"), patch.object(
+                        pipeline.subprocess, "run", return_value=SimpleNamespace(returncode=code)):
+                    if not code:
+                        pipeline.generation_tls(action, 7)
+                        continue
+                    with self.assertRaises(mandate.Held) as caught:
+                        pipeline.generation_tls(action, 7)
+                    self.assertEqual(pipeline.transient_generation(caught.exception), code in (75, -9))
+
+    def test_wait_causes(self):
+        for reason in ("READINESS_HELD/READINESS_HELD", "GATE_HELD/PROCESS_KIND_UNPROVEN",
+                       "FINAL_READBACK_HELD/LEASE_EXPIRED", "MCP_WORKER_PROOF_PENDING"):
+            self.assertTrue(pipeline.transient_generation(mandate.Held(reason)))
+        for reason in ("GATE_HELD/SEMANTIC_FRAME_DRIFT", "READINESS_HELD/READINESS_EPOCH_DRIFT",
+                       "GATE_RELEASE_HELD/NFT_BINDING", "QUEUE_NOT_EMPTY", "FLYWAY_HISTORY_UNPROVEN"):
+            self.assertFalse(pipeline.transient_generation(mandate.Held(reason)))
+        self.assertFalse(pipeline.transient_generation(subprocess.CalledProcessError(2, ["other"])))
+        self.assertTrue(pipeline.transient_generation(subprocess.CalledProcessError(2, ["psql"])))
+
+    def test_actions_retry(self):
+        call = runpy.run_path(str(ROOT / ".github/scripts/release_review.py"))["module_call"]
+        req = dict(phase="sign", digest="a"*64)
+        wait = subprocess.CompletedProcess([], 0, json.dumps(dict(status="RETRY", digest=req["digest"])).encode())
+        ready = subprocess.CompletedProcess([], 0, json.dumps(dict(digest="b"*64)).encode())
+        for final in (wait, ready):
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, REVIEW_TOKEN="fixture",
+                    GITHUB_STEP_SUMMARY=str(Path(tmp, "summary")), GITHUB_OUTPUT=str(Path(tmp, "out"))), \
+                    patch("time.sleep") as delay, patch("subprocess.run", side_effect=[wait, wait, final]) as invoke:
+                if final is wait:
+                    with self.assertRaises(SystemExit) as exc:
+                        call(req, semantic=True)
+                    self.assertEqual(exc.exception.code, 75)
+                    self.assertIn("da riprendere", Path(tmp, "summary").read_text())
+                else:
+                    self.assertEqual(call(req, semantic=True), {"digest": "b"*64})
+                self.assertFalse(Path(tmp, "out").exists())
+                self.assertEqual(invoke.call_count, 3)
+                self.assertEqual(len({c.kwargs["input"] for c in invoke.call_args_list}), 1)
+                self.assertEqual([c.args[0] for c in delay.call_args_list], [5, 10])
+
+    def test_gate_requires_complete_candidate_inventory(self):
+        image = {"migrations": [{"name": f"V{i}__test.sql", "sha256": "a"*64} for i in range(1, 56)]}
+        plan = {"semanticGeneration": {}, "successorImage": image}
+        cutover = SimpleNamespace(forward=True, engine=Mock())
+        with patch.object(pipeline.database, "reviewed", side_effect=mandate.Held("INVENTORY_DRIFT")):
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                pipeline.gated_drain_proof(cutover, plan, "candidate")
+
+    def test_separate_receipt_and_source_binding(self):
+        gen = pipeline.db_generation
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, new = "1"*64, "2"*64
+        instance = dict(operation="postgres-instance", sourceSystem="11", sourceCid=old,
+                        dockerSocket="/local", networkId="3"*64)
+        def record(kind, body, **extra):
+            stamp = mandate.digest(body)
+            path = root / (kind + "-" + stamp)
+            path.mkdir()
+            (path / "plan.json").write_bytes(mandate.canonical(body))
+            (path / "receipt.json").write_bytes(mandate.canonical(dict(body, planSha256=stamp, **extra)))
+            return stamp, path
+        peer, _ = record("instance", instance, status="READY", postgresCid=new, system="22")
+        body = dict(operation="module-database-bootstrap", module="semantic", database="registry",
+                    role="new_role", source="registry", system="22", sourceSystem="11", ip="192.0.2.3",
+                    postgresCid=new, instanceSha256=peer, networkId="3"*64)
+        stamp, directory = record("bootstrap", body, status="CREATED", roleOid="15", databaseOid="16")
+        p = dict(journal=str(root), module="semantic", dockerSocket="/local", networks={"net": {"ipv4": body["ip"]}},
+                 generation=dict(database="registry", role="new_role", bootstrapSha256=stamp))
+        p["readiness"] = dict(path="/actuator/health/readiness", functionsPath=None, acceptStatus=[200], jsonStatus="UP")
+        source = dict(database="registry", postgresCid=old, system="11")
+        self.assertEqual(gen.approved_target(p, source)["postgresCid"], new)
+        with self.assertRaisesRegex(gen.op.Held, "SAME_POSTGRES_INSTANCE"):
+            gen.approved_target(p, dict(source, system="22"))
+        path = directory / "receipt.json"
+        path.write_bytes(mandate.canonical(dict(json.loads(path.read_bytes()), postgresCid=old)))
+        with self.assertRaisesRegex(gen.op.Held, "BOOTSTRAP_RECEIPT_MISMATCH"):
+            gen.approved_target(p, source)
+        with self.assertRaisesRegex(mandate.Held, "SEMANTIC_R3_REQUIRED"):
+            mandate.validate(dict(operation="module-release", module="semantic"), {"modules": {"semantic": p}})
+        with self.assertRaisesRegex(mandate.Held, "SEMANTIC_R3_REQUIRED"):
+            mandate.validate(dict(operation="semantic-database-migration"), {"modules": {"semantic": p}})
+
+    def test_real_inventory_reader(self):
+        import io
+        import zipfile
+        manifest = []
+        jar = io.BytesIO()
+        with zipfile.ZipFile(jar, "w") as archive:
+            for i in range(1, 56):
+                name = f"V{i}__test.sql"
+                raw = f"SELECT {i};".encode()
+                archive.writestr("BOOT-INF/classes/db/migration/" + name, raw)
+                manifest.append(dict(name=name, sha256=hashlib.sha256(raw).hexdigest()))
+        db = pipeline.database
+        with patch.object(db.flyway, "inventory", side_effect=lambda doc, scripts:
+                          db.flyway.java_migrations(jar, scripts=scripts)):
+            rows, _ = db.reviewed({}, manifest)
+            self.assertEqual(db.full_inventory(rows)["count"], 55)
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                db.reviewed({}, manifest[:-1])
+            with self.assertRaisesRegex(mandate.Held, "INVENTORY_DRIFT"):
+                db.full_inventory(rows[:32] + rows[33:])
+
+    def test_history_after_gate_is_exact_not_just_latest(self):
+        gen = pipeline.db_generation
+        target = dict(postgresCid="2"*64, database="fresh", databaseOid="32")
+        rows = [dict(version=str(i), script=f"V{i}__test.sql", type="SQL", success=True, checksum=i)
+                for i in range(1, 56)]
+        proof = pipeline.database.full_inventory(rows)
+        p = dict(module="semantic", migration={"flyway": {"schema": "ouf_sem"}}, readiness={"attempts": 2})
+        plan = {"generation": {"origin": None, "destination": target}}
+        facts = dict(target, extensions={"pg_trgm": "public", "pgcrypto": "public"})
+        with (patch.object(gen, "destination", side_effect=lambda *a, **k: dict(facts)),
+              patch.object(gen.flyway, "reviewed_inventory", return_value=rows),
+              patch.object(gen.flyway, "observe") as observed):
+            current = dict(peer=target["postgresCid"], db="32", history=rows)
+            observed.side_effect = [ConnectionError(), current]
+            rt = Mock()
+            gen.verify_ready(p, rt, None, {}, plan, proof)
+            rt.pause.assert_called_once()
+            observed.side_effect = None
+            for bad in (rows[:33], rows[1:], rows[:5] + rows[6:], [dict(rows[0], checksum=0), *rows[1:]],
+                        rows + [rows[-1]]):
+                observed.return_value = dict(current, history=bad)
+                with self.assertRaisesRegex(gen.op.Held, "FLYWAY_HISTORY_UNPROVEN"):
+                    gen.verify_ready(p, rt, None, {}, plan, proof)
+
+    def test_empty_gate_then_verified_frame_and_read_only_return(self):
+        db, gen = pipeline.database, pipeline.db_generation
+        frame = dict(oid="1", generation=3, digest="1"*64)
+        pair = dict(origin={"databaseOid": "1"}, sourceFrame=frame,
+                    destination={"databaseOid": "1"}, targetFrame="2"*64)
+        plan = dict(semanticGeneration=pair, template={"Id": "old"})
+        source, target = Mock(), Mock()
+        source.query.return_value = [dict(frame, state="ACTIVE", quiet=True)]
+        target.query.return_value = [dict(oid="1", generation=0, digest="2"*64, state="ACTIVE", quiet=True)]
+        target.snapshot.return_value = []
+        with (patch.object(db, "generation_profile", return_value={"semanticFrameSha256": "2"*64}),
+              patch.object(db, "generation_queue", return_value=target),
+              patch.object(gen, "verify_origin") as origin, patch.object(gen, "verify_empty") as empty,
+              patch.object(gen, "verify_ready") as final, patch.object(db, "apply") as write):
+            db.verify_generation({}, source, plan, candidate={})
+            self.assertTrue(empty.call_args.kwargs["probe"])
+            target.query.assert_not_called()
+            for _ in range(2):
+                db.verify_generation({}, source, plan, candidate={}, proof={"count": 55})
+            self.assertEqual(final.call_count, 2)
+            target.query.return_value[0]["generation"] = 1
+            with self.assertRaisesRegex(mandate.Held, "FRAME_DRIFT"):
+                db.verify_generation({}, source, plan, candidate={}, proof={"count": 55})
+            target.query.side_effect = AssertionError("return must not depend on target")
+            db.verify_generation({}, source, plan)
+            write.assert_not_called()
+            self.assertEqual(origin.call_count, 5)
+            frame_copy = dict(frame, digest="3"*64)
+            source.query.return_value = [dict(frame_copy, state="ACTIVE", quiet=True)]
+            with self.assertRaisesRegex(mandate.Held, "ORIGIN_CHANGED"):
+                db.verify_generation({}, source, plan)
+
+    def test_transient_observation_waits(self):
+        cutover = object.__new__(pipeline.Cutover)
+        cutover.cfg = {"modules": {"semantic": {"generation": {}}}}
+        cutover.req = {"digest": "1"*64, "phase": "plan"}
+        cutover.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: path))
+        self.enterContext(patch.object(store, "sync_dir"))
+        cutover.execute_phase = Mock(side_effect=[pipeline.db_generation.Retry("DATABASE_CONNECTION_UNAVAILABLE"),
+                                                 {"status": "READY"}])
+        self.assertEqual(cutover.execute(None)["status"], "RETRY")
+        self.assertEqual(cutover.execute(None)["status"], "READY")
+
+    def test_ready_incomplete_is_final(self):
+        op = object.__new__(pipeline.Cutover)
+        op.cfg = {"modules": {"semantic": {"generation": {}}}}
+        op.req = {"digest": "1"*64, "phase": "sign", "direction": "forward", "release": "next"}
+        op.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        op.execute_phase = Mock(side_effect=pipeline.db_generation.Retry("MIGRATION_HISTORY_PENDING"))
+        with self.assertRaisesRegex(mandate.Held, "FLYWAY_HISTORY_UNPROVEN"):
+            op.execute("review")
+
+    def test_separate_review_includes_every_script(self):
+        image = dict(migrations=[V33_PIN], newMigrations=[])
+        plan = dict(semanticGeneration={}, successorImage=image)
+        self.assertTrue(pipeline.migration_review(plan, {"generationReview": {"count": 1}}))
+        self.assertIsNone(pipeline.migration_review(dict(successorImage=image), {}))
+
+
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
 
@@ -169,10 +360,41 @@ class Review(unittest.TestCase):
         review = mandate.authorize(req, self.cfg, get, self.state)
         if req["phase"] == "plan":
             self.assertEqual([call.args[0] for call in get.call_args_list], [
-                "/actions/runs/" + req["run"], "/actions/runs/" + req["run"] + "/attempts/1/jobs?per_page=100",
+                "/actions/runs/" + req["run"], "/actions/runs/" + req["run"] + f"/attempts/{self.run['run_attempt']}/jobs?per_page=100",
                 "/branches/protected", "/environments/private"])
         self.effects(review)
         return review
+
+    def test_semantic_wait_review(self):
+        self.cfg["modules"] = {"semantic": {"generation": {}}}
+        req = dict(self.req, release="next")
+        req["digest"] = mandate.intent(req)
+        with self.assertRaises(mandate.Held):
+            self.invoke(dict(req, phase="proof"))
+        for phase in ("plan", "apply", "migrate", "sign"):
+            if phase != "plan":
+                req = dict(req, phase=phase, digest="1"*64)
+            review = self.invoke(req)
+            op = object.__new__(pipeline.Cutover)
+            op.cfg, op.req, op.root, op.path = self.cfg, req, self.state, self.state / req["run"]
+            op.execute_phase = Mock(side_effect=[TimeoutError(), {"digest": "2"*64}])
+            self.assertEqual(op.execute(review)["status"], "RETRY")
+            self.run["run_attempt"] += 1
+            self.assertEqual(self.invoke(req), review)
+            if phase != "plan":
+                with self.assertRaises(mandate.Held):
+                    self.invoke(dict(req, digest="f"*64))
+                self.reviews.append(self.reviews[0])
+                with self.assertRaises(mandate.Held):
+                    self.invoke(req)
+                self.reviews.pop()
+            with self.assertRaises(mandate.Held):
+                op.execute("wrong")
+            self.assertEqual(op.execute(review)["digest"], "2"*64)
+            with self.assertRaises(mandate.Held):
+                self.invoke(req)
+            if phase != "plan":
+                self.reviews.append(self.reviews[0])
 
     def install_request(self, run="123", phase="plan", **extra):
         self.cfg["modules"] = {"mcp": {"install": {}}}
@@ -229,6 +451,33 @@ class Review(unittest.TestCase):
         with patch.dict(self.env, id=5), self.assertRaisesRegex(mandate.Held, "ENVIRONMENT_UNPROTECTED"):
             self.install_call(req)
         self.assertFalse(any(self.state.iterdir()))
+
+    def test_install_wait_after_job(self):
+        req = self.install_request()
+        self.cfg["modules"]["mcp"].update(module="mcp", generation={}, readiness=dict(
+            functionsPath=None, path="/health/ready", acceptStatus=[204]))
+        review = self.install_call(req)
+        path = self.state / req["run"]
+        store.save(path / "plan.review", dict(request=req, review=review))
+        store.save(path / "plan.retry", dict(status="RETRY"))
+        self.run["run_attempt"] = 2
+        self.assertEqual(self.install_call(req, id=9000), review)
+        plan = dict(module="mcp")
+        stamp = mandate.digest(plan)
+        store.save(path / "plan", dict(status="PLANNED", plan=plan, planSha256=stamp))
+        apply = dict(req, phase="apply", digest=stamp)
+        review = self.install_call(apply, id=9001)
+        store.save(path / "apply.review", dict(request=apply, review=review))
+        store.save(path / "apply.retry", dict(status="RETRY", planSha256=stamp))
+        self.run["run_attempt"] = 3
+        self.assertEqual(self.install_call(apply, id=9002), review)
+        self.assert_install_execution(apply, review, 9001)
+        for changed in (dict(apply, digest="f"*64), dict(apply, commit="c"*40)):
+            with self.assertRaises(mandate.Held):
+                self.install_call(changed)
+        store.save(path / "apply.result", dict(status="READY"))
+        with self.assertRaises(mandate.Held):
+            self.install_call(apply, id=9002)
 
     def test_install_host_survives_review_resume_and_return(self):
         req = self.install_request()
@@ -1366,19 +1615,28 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(mandate.Held, "PROJECTION"):
                 reader.snapshot()
 
+    def test_worker_query_timeout_is_retryable(self):
+        reader = queue.Queue(dict(container="pg", socket="/pg", role="reader", database="semantic"), "", peer=True)
+        for code, expected in ((b"57014", TimeoutError), (b"42501", subprocess.CalledProcessError)):
+            failure = subprocess.CalledProcessError(3, ["psql"], stderr=b"ERROR: "+code+b": fixture")
+            with patch.object(queue.subprocess, "run", side_effect=failure), self.assertRaises(expected):
+                reader.query("SELECT 1")
+            self.assertIsNone(failure.stderr)
+
     def test_worker_proof_is_private_and_only_reads(self):
         cfg = dict(container="pg", socket="/pg", role="reader", database="semantic",
-                   proof=dict(subject="private-'subject", provider="provider", uri="private-uri",
-                              keyHash="a"*64, fingerprint="b"*64), proofWaitSeconds=2)
+                   subjectTenants={})
         reader = queue.Queue(cfg, "/run/docker.sock")
         with patch.object(queue.subprocess, "run") as run:
-            run.return_value.stdout = b'"request-1"'
-            self.assertEqual(reader.worker(123), {"requestId":"request-1", "state":"SUCCEEDED"})
+            run.return_value.stdout = json.dumps(["SUCCEEDED", "request-1", 1, 1, True, "a"*64, True]).encode()
+            pin = dict(tenant="private-tenant", mirror="b"*64,
+                       search=dict(kind="CLASS", intent="private-intent", iri="private-uri"))
+            self.assertEqual(len(reader.worker(pin, dict(generation=0, digest="c"*64, oid="42"))), 64)
             self.assertNotIn("private-", str(run.call_args.args))
             sql = run.call_args.kwargs["input"]
             self.assertIn(b"READ ONLY", sql)
             self.assertNotIn(b"private-", sql)
-            self.assertIn(b"SELECT to_json(r.request_id)", sql)
+            self.assertIn(b"DISCOVERY_COMPLETED", sql)
 
     def test_release_rejects_image_pid_and_handler_before_signal(self):
         old = frame()
@@ -1500,23 +1758,27 @@ class Protocol(unittest.TestCase):
         import yaml
         wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text(encoding="utf-8"))
         jobs = wf["jobs"]
-        self.assertIs(wf[True]["workflow_dispatch"]["inputs"]["worker_proof"]["default"], False)
-        self.assertEqual(jobs["proof"]["needs"], "sign")
-        self.assertEqual(jobs["proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
-                         "inputs.worker_proof && inputs.direction == 'forward' }}")
-        self.assertEqual(jobs["migrate"]["needs"], "apply")
+        self.assertNotIn("worker_proof", wf[True]["workflow_dispatch"]["inputs"])
+        self.assertNotIn("proof", jobs)
+        self.assertNotIn("review_proof", jobs)
+        self.assertEqual(jobs["migrate"]["needs"], ["apply", "review_migrate"])
         full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
-        self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
-        self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate"])
+        self.assertEqual(" ".join(jobs["migrate"]["if"].split()),
+            "${{ !cancelled() && needs.apply.result == 'success' && needs.apply.outputs.migration == 'true' && "
+            "needs.review_migrate.result == 'success' && " + full_cutover + " }}")
+        self.assertNotIn("window_run", str(wf))
+        self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate", "review_sign"])
         self.assertIn(full_cutover, jobs["sign"]["if"])
         for phase in mandate.PHASES:
             job = jobs[phase]
             if phase == "plan":
                 self.assertNotIn("environment", job)
             else:
-                self.assertEqual(job["environment"], "ouf-vps-privileged")
+                self.assertNotIn("environment", job)
+                self.assertEqual(jobs["review_" + phase]["environment"], "ouf-vps-privileged")
+                self.assertIn("review_" + phase, job["needs"])
             script = next(step["run"] for step in job["steps"] if step.get("id") == "call")
-            self.assertEqual(script.count("/usr/bin/sudo"), 1)
+            self.assertIn('["module_call"](req, semantic=True)', script)
             self.assertNotIn("checkout", script)
             self.assertNotIn("docker", script)
         env = dict(GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="c"*40,
@@ -1535,9 +1797,9 @@ class Protocol(unittest.TestCase):
                 exec(compile(code, "intent", "exec"), {})
             req["release"] = "next"
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
-            self.assertEqual(jobs["apply"]["needs"], "plan")
+            self.assertEqual(jobs["apply"]["needs"], ["plan", "review_apply"])
             comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
-                    "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}
+                    "FAILURE_CLAIM_SHA256": "a" * 64}
             for run in ("78000001234", "78000001235", "78000001236"):
                 with patch.dict(os.environ, {**comp, "FAILURE_RUN": run}):
                     exec(compile(code, "intent", "exec"), {})
@@ -1676,7 +1938,8 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(first.record("load-image.claim"), admitted)
                 admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
                 self.assertEqual(first.record("load-image.receipt"), admission_receipt)
-                self.assertEqual(image.engine.call_count, 2)
+                self.assertEqual([c.args[0] for c in image.engine.call_args_list],
+                                 ["GET", "POST", "GET"])
 
                 if outcome == "unattempted":
                     with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \
@@ -1727,9 +1990,6 @@ class RoundTrip(unittest.TestCase):
 
     def test_return_on_27_without_signature(self):
         self.round_trip(signed=False)
-
-    def test_optional_proof_after_forward_completion(self):
-        self.round_trip(signed=True, prove=True)
 
     def test_image_and_flyway_review_on_resumed_generation(self):
         self.round_trip(signed=True, migrations=["V13__adoption.sql"])
@@ -2932,6 +3192,25 @@ class RoundTrip(unittest.TestCase):
             pipeline.signal_once.assert_not_called()
         self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
+    def test_same_journal(self):
+        for mode in ("wait-gate", "wait-signal", "lost-signal", "lost-start", "lost-create",
+                     "wait-create", "wait-return-gate", "lost-probe", "tls-stage", "tls-activate", "tls-verify",
+                     "wait-stage", "wait-activate", "wait-verify", "wait-carry", "tls-return-wait"):
+            with self.subTest(mode=mode):
+                self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
+                                separate=True, next_mode=mode)
+
+    def test_separate_return_after_create_claim(self):
+        self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
+                        separate=True, next_mode="claim-return")
+
+    def test_separate_semantic_round_trip(self):
+        for mode in (None, "created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal",
+                     "return-signed", "return-signal", "stopped-return", "gated-return", "created-return"):
+            with self.subTest(mode=mode):
+                self.round_trip(signed=True, migrations=["V2__test.sql"], source_sequence=44,
+                                separate=True, next_mode=mode)
+
     def test_semantic_return_on_46_after_retiring_the_previous_return_45(self):
         self.round_trip(signed=True, migrations=["V30__a.sql", "V31__b.sql", "V32__c.sql"], source_sequence=44)
 
@@ -3110,8 +3389,8 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
-    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
-                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27):
+    def round_trip(self, signed, migrations=None, interrupted=False, restart=False, next_mode=None,
+                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27, separate=False):
         from contextlib import ExitStack
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
             root = Path(d)
@@ -3156,8 +3435,6 @@ class RoundTrip(unittest.TestCase):
                 patches.enter_context(patch.object(semantic, "connect", return_value=nullcontext((admin, {}))))
             else:
                 clock = None
-            if prove:
-                cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
                 new_image = original["image"] if source_sequence == 46 else "sha256:" + "f"*64
@@ -3187,6 +3464,8 @@ class RoundTrip(unittest.TestCase):
             def signal_gate(engine, log, cid, profile, generation, deadline, *, before_send):
                 self.assertFalse(head.waiting)
                 before_send()
+                if separate and next_mode in ("wait-verify", "tls-verify"):
+                    store.save(log.path / "signal.claim", generation)
                 process_kinds[cid] = "APPLICATION_RUNNING"
                 counts.append(("signal",cid))
             patches.enter_context(patch.object(pipeline, "signal_once", side_effect=signal_gate))
@@ -3211,6 +3490,12 @@ class RoundTrip(unittest.TestCase):
                 dns_engine.api.side_effect = lambda *_: list(containers.values())
             engine.call.return_value = {"Id": new_image, "Config": {
                 "Labels": {"org.opencontainers.image.source": "fixture"}, "Env": ["ADDED=yes"]}}
+            def engine_read(method, resource, **kwargs):
+                if resource.startswith("containers/json?all=1&filters="):
+                    self.assertIn("ouf.semantic.bootstrap", resource)
+                    return []
+                return engine.call.return_value
+            engine.call.side_effect = engine_read
             def create(name, request, image):
                 config = copy.deepcopy(semantic.configuration(request))
                 config["Hostname"] = new_id[:12]
@@ -3294,7 +3579,6 @@ class RoundTrip(unittest.TestCase):
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
-                c.queue.worker.return_value = {"state":"SUCCEEDED"}
                 stored = {}
                 def call(op, version, approved=None):
                     if approved:
@@ -3344,6 +3628,9 @@ class RoundTrip(unittest.TestCase):
                     def legacy_prepare(row, profile, image):
                         return semantic.prepare(row, profile, image["ci"]["imageId"], {})
                     c.prepare_image = legacy_prepare
+                if separate and (run, next_mode) in (("105", "signed"), ("106", "return-signed")):
+                    stored["issue"] = store.read(root / ("104" if run == "105" else "109") / "stage")["issue"]
+                    patches.enter_context(patch.object(pipeline, "Books", return_value=c.books))
                 if (run, next_mode) in (("203", "signed"), ("211", "return-signed"), ("210", "before-upgrade")):
                     prior = store.read(root / ("210" if run == "211" else "202") / "stage")["issue"]
                     stored["issue"] = prior
@@ -3395,7 +3682,12 @@ class RoundTrip(unittest.TestCase):
                             self.assertRaisesRegex(mandate.Held, "SUCCESSOR_PLAN_DRIFT"):
                         c.prepare_stage(c.record("plan"))
                     self.assertFalse((root / "forward").exists())
-                if run == "201" and next_mode in ("detached", "stopped-return"):
+                if separate and run == "104" and next_mode == "claim-return":
+                    with patch.object(engine, "create", side_effect=TimeoutError()):
+                        self.assertEqual(c.execute("review-apply")["status"], "RETRY")
+                    self.assertTrue((c.path / "create.claim").is_file())
+                    return
+                if (run == "201" or separate and run == "104") and next_mode in ("detached", "stopped-return"):
                     effect = c.log.effect
                     def interrupt(name, claim, action):
                         if name == ("create" if next_mode == "detached" else "detach"):
@@ -3405,7 +3697,15 @@ class RoundTrip(unittest.TestCase):
                     with self.assertRaises(InterruptedError):
                         c.execute("review-apply")
                     return
-                if run == "201" and next_mode == "created":
+                if separate and run == "104" and next_mode in ("create.receipt", "start-gate.receipt"):
+                    def lost_receipt(path, data, **kw):
+                        if path.name == next_mode:
+                            raise InterruptedError
+                        return pipeline.save(path, data, **kw)
+                    with patch.object(store, "save", side_effect=lost_receipt), self.assertRaises(InterruptedError):
+                        c.execute("review-apply")
+                    return
+                if (run == "201" or separate and run == "104") and next_mode in ("created", "created-return"):
                     with patch.object(engine, "start_gate", side_effect=mandate.Held("fixture interruption")), self.assertRaises(mandate.Held):
                         c.execute("review-apply")
                     return
@@ -3447,13 +3747,61 @@ class RoundTrip(unittest.TestCase):
                     with patch.object(engine, "reconnect", side_effect=disconnected), self.assertRaises(InterruptedError):
                         c.execute("review-apply")
                     return
+                if separate and run == "105" and next_mode == "wait-create":
+                    def lose_create(name, request, image):
+                        create(name, request, image)
+                        raise TimeoutError()
+                    with patch.object(engine, "create", side_effect=lose_create):
+                        self.assertEqual(c.execute("review-apply")["status"], "RETRY")
+                if separate and run == "106" and next_mode == "wait-return-gate":
+                    with patch.object(c, "issuance_stage", side_effect=TimeoutError()):
+                        self.assertEqual(c.execute("review-apply")["status"], "RETRY")
+                if separate and run == "105" and next_mode in ("wait-gate", "lost-start", "lost-create"):
+                    target = (c, "issuance_stage") if next_mode == "wait-gate" else (engine, "start_gate")
+                    if next_mode == "lost-create":
+                        target = (engine, "create")
+                    with patch.object(*target, side_effect=TimeoutError()):
+                        self.assertEqual(c.execute("review-apply")["status"], "RETRY")
+                    if next_mode in ("lost-start", "lost-create"):
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned):
+                            self.assertEqual(c.execute("review-apply")["status"], "RETURNED")
+                        return
+                def tls_step(phase, action):
+                    if separate and next_mode == "tls-return-wait" and action == "activate":
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned), patch.object(
+                                pipeline, "generation_tls", side_effect=[mandate.Held("R3_RENEWAL_REFUSED"),
+                                mandate.Held("R3_RENEWAL_RETRY"), None, None]) as steps:
+                            self.assertEqual(c.execute(phase)["status"], "RETRY")
+                            self.assertEqual(c.execute(phase)["status"], "RETURNED")
+                            self.assertEqual([x.args[0] for x in steps.call_args_list],
+                                             ["activate", "carry", "carry", "verify"])
+                        return True
+                    if not separate or next_mode not in ("tls-" + action, "wait-" + action):
+                        return False
+                    def interrupt(step, version, *, guard=None):
+                        if step == action and version == seq:
+                            raise mandate.Held("R3_RENEWAL_RETRY" if next_mode.startswith("wait-")
+                                               else "R3_RENEWAL_REFUSED")
+                    with patch.object(pipeline, "generation_tls", side_effect=interrupt):
+                        if next_mode.startswith("wait-"):
+                            self.assertEqual(c.execute(phase)["status"], "RETRY")
+                            return False
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned):
+                            self.assertEqual(c.execute(phase)["status"], "RETURNED")
+                        return True
+                if run == "105" and tls_step("review-apply", "stage"):
+                    return
                 second = c.execute("review-apply")
                 if backend_dns and run == "101":
                     proof = c.record("semantic-dns-before-create")
                     self.assertEqual(proof["parent"], mandate.digest(c.record("plan")))
                     self.assertFalse(any(proof["owners"].values()))
-                if migrations and direction == "forward":
-                    self.assertEqual(second["migrationsSha256"], mandate.digest(migrations))
+                if migrations and direction == "forward" and not (separate and "committedFrom" in c.record("plan")):
+                    full = admission.return_value["migrations"] if separate else migrations
+                    self.assertEqual(second["migrationsSha256"], mandate.digest(full))
                     stage = c.record("stage")
                     signing = stage["issue"]["planSha256"] if stage["issue"] else mandate.digest(stage)
                     req.update(phase="sign", digest=signing)
@@ -3490,7 +3838,9 @@ class RoundTrip(unittest.TestCase):
                     self.assertNotIn(("start", seq), counts)
                     self.assertNotIn(("signal", cid), counts)
                     return
-                if ((run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
+                if ((separate and run == "104" and next_mode in ("signed", "signal"))
+                        or (separate and run == "109" and next_mode in ("return-signed", "return-signal"))
+                        or (run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
                         or (run == "210" and next_mode in ("return-signed", "return-signal"))
                         or (run == "106" and next_mode == "row-signed")):
                     class Interrupted(BaseException):
@@ -3526,6 +3876,39 @@ class RoundTrip(unittest.TestCase):
                     return
                 if run == "103" and next_mode == "legacy":
                     c.close_forward = Mock()  # installed 17u left these pointers live
+                if run == "105" and any(tls_step("review-sign", step) for step in ("activate", "verify")):
+                    return
+                if run == "106":
+                    tls_step("review-sign", "carry")
+                if separate and run == "105" and next_mode == "lost-probe":
+                    def missing_probe(op, version, approved=None):
+                        if op == "probe":
+                            if approved:
+                                raise TimeoutError()
+                            return dict(call(op, version), outputDirectory=str(c.path / "missing"))
+                        return call(op, version, approved)
+                    with patch.object(c.books, "call", side_effect=missing_probe):
+                        self.assertEqual(c.execute("review-sign")["status"], "RETRY")
+                    returned = make_cutover("105-return", "return", old_id, True)[0]
+                    with patch.object(pipeline, "Cutover", return_value=returned):
+                        self.assertEqual(c.execute("review-sign")["status"], "RETURNED")
+                    return
+                if separate and run == "105" and next_mode in ("wait-signal", "lost-signal"):
+                    def lost(engine, journal, container, profile, generation, deadline, *, before_send):
+                        store.save(journal.path / "signal.claim", generation)
+                        if next_mode == "wait-signal":
+                            signal_gate(engine, journal, container, profile, generation, deadline, before_send=before_send)
+                        raise TimeoutError()
+                    with patch.object(pipeline, "signal_once", side_effect=lost):
+                        self.assertEqual(c.execute("review-sign")["status"], "RETRY")
+                    if next_mode == "wait-signal":
+                        with patch.object(pipeline, "verify_started_generation", side_effect=TimeoutError()):
+                            self.assertEqual(c.execute("review-sign")["status"], "RETRY")
+                    if next_mode == "lost-signal":
+                        returned = make_cutover("105-return", "return", old_id, True)[0]
+                        with patch.object(pipeline, "Cutover", return_value=returned):
+                            self.assertEqual(c.execute("review-sign")["status"], "RETURNED")
+                        return
                 done = c.execute("review-sign")
                 self.assertEqual((done["ingress"], done["readiness"], done["worker"]),
                                  ("VERIFIED", "UP", "on" if direction == "forward" or release_next else "off"))
@@ -3536,17 +3919,9 @@ class RoundTrip(unittest.TestCase):
                     expected = {cid: {original["networkId"]: original["ipv4"]}} if has_stable else {}
                     self.assertEqual(owners[stable], expected)
                 c.queue.worker.assert_not_called()
-                with self.assertRaises(FileExistsError):
+                expected = mandate.Held if (c.path / "sign.retry").exists() else FileExistsError
+                with self.assertRaises(expected):
                     c.execute("review-sign")
-                if direction == "forward":
-                    req.update(phase="proof", digest=done["digest"])
-                    if "proof" in cfg["queue"]:
-                        self.assertEqual(c.execute("review-proof")["proof"], "SUCCEEDED")
-                        c.queue.worker.assert_called_once_with(c.record("result")["proofSince"])
-                    else:
-                        with self.assertRaisesRegex(mandate.Held, "WORKER_PROOF_PROFILE_REQUIRED"):
-                            c.execute("review-proof")
-                        c.queue.worker.assert_not_called()
                 self.assertEqual(head.version, seq)
             def configure_next():
                 nonlocal new_id, migrations, new_image
@@ -3573,7 +3948,29 @@ class RoundTrip(unittest.TestCase):
                 baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
                 if source_sequence == 44:
                     site = root / "site-44"
-                    store.save(site, {"image": new_image})
+                    document = {"image": new_image}
+                    if separate:
+                        module = dict(generation={"bootstrapSha256": "a"*64}, ci=cfg["successorImage"]["ci"])
+                        cfg["modules"] = dict(semantic=module)
+                        pins = dict(profileSha256=mandate.digest(module), receiptSha256="4"*64, targetSha256="5"*64)
+                        document.update(schema=row_rules.GENERATION_SITE, generation=pins, originalCid=old_id)
+                        renewal = patches.enter_context(patch.object(pipeline, "generation_tls"))
+                        patches.enter_context(patch.object(pipeline.database, "generation_profile", return_value=module))
+                        patches.enter_context(patch.object(pipeline.db_generation, "project", side_effect=lambda p, doc:
+                            {"Config": dict(doc["Config"], Env=doc["Config"]["Env"] + ["DB=new"])}))
+                        patches.enter_context(patch.object(pipeline.database, "generation_plan",
+                            return_value=dict(origin=dict(databaseOid="1"), sourceFrame={}, destination=dict(bootstrapReceiptSha256="4"*64))))
+                        patches.enter_context(patch.object(pipeline.database, "reviewed",
+                            return_value=([{"version": "1"}, {"version": "2"}], {})))
+                        patches.enter_context(patch.object(pipeline.database, "active_frame", return_value={}))
+                        checked = patches.enter_context(patch.object(pipeline.database, "verify_generation"))
+                        patches.enter_context(patch.object(pipeline.database, "generation_receipt"))
+                        _, projected = semantic.prepare(old, original, new_image, engine.call.return_value["Config"],
+                                                        worker_enabled=True, generation_profile=module)
+                        pins["targetSha256"] = projected["configurationSha256"]
+                        patches.enter_context(patch.object(pipeline.discovery, "Drain", side_effect=AssertionError))
+                        patches.enter_context(patch.object(pipeline.database, "apply", side_effect=AssertionError))
+                    store.save(site, document)
                     binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
                     cfg["semanticT2Base"] = {"releases": {"42": {}, "43": {}, "44": {"site": binding}},
                                              "retiredReturn44": {}, "retiredReturn45": {}}
@@ -3719,7 +4116,26 @@ class RoundTrip(unittest.TestCase):
                         return exercise(SimpleNamespace(root=root, counts=counts, head=head, db=db, admission=admission,
                             old=old_id, new=new_id, make_cutover=make_cutover, scenario=scenario,
                             cfg=cfg, model=model, metadata=metadata, book=book))
+                if separate and next_mode in ("stopped-return", "gated-return", "created-return", "claim-return"):
+                    scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=True)
+                    scenario("106", "return", source_sequence, old_id, release_next=True)
+                    self.assertEqual(containers[old_id]["Config"], old["Config"])
+                    self.assertEqual(counts, [("stop", source_sequence), ("start", source_sequence),
+                                              ("signal", old_id), ("probe", source_sequence)])
+                    return
+                if separate and next_mode in ("created", "create.receipt", "start-gate.receipt", "gated", "signed", "signal"):
+                    scenario("104", "forward", forward, new_id, release_next=True, stop_at_gate=next_mode == "gated")
                 scenario("105", "forward", forward, new_id, release_next=True)
+                if separate and next_mode in ("lost-start", "lost-signal", "lost-create", "lost-probe",
+                                              "tls-stage", "tls-activate", "tls-verify", "tls-return-wait"):
+                    self.assertEqual(store.read(root / "last-closed")["run"], "105-return")
+                    self.assertEqual(containers[old_id]["Config"], old["Config"])
+                    self.assertTrue(containers[old_id]["State"]["Running"])
+                    signals = [("signal", new_id)] if next_mode in ("lost-probe", "tls-verify") else []
+                    self.assertEqual([x for x in counts if x[0] == "signal"], signals + [("signal", old_id)])
+                    upgraded = next_mode in ("lost-signal", "lost-probe", "tls-activate", "tls-verify", "tls-return-wait")
+                    self.assertEqual(counts[-1], ("probe", back if upgraded else source_sequence))
+                    return
                 if source_sequence in (45, 46):
                     self.assertEqual(old["Image"] == new_image, source_sequence == 46)
                     self.assertEqual(containers[new_id]["Config"], dict(target["Config"], Hostname=new_id[:12]))
@@ -3731,15 +4147,31 @@ class RoundTrip(unittest.TestCase):
                         self.assertEqual(store.read(root / "105" / "plan")["target"]["configurationSha256"], model["targetSha256"])
                 self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
+                if separate:
+                    self.assertIn("DB=new", containers[new_id]["Config"]["Env"])
+                    self.assertEqual(checked.call_args.kwargs["proof"]["count"], 2)
+                    checked.reset_mock()
+                    if next_mode in ("return-signed", "return-signal"):
+                        scenario("109", "return", back, old_id, release_next=True)
                 scenario("106", "return", back, old_id, release_next=True)
+                if separate:
+                    self.assertTrue(checked.called)
+                    if next_mode is None:
+                        self.assertEqual([call.args for call in renewal.call_args_list], [
+                            ("stage", forward), ("activate", forward), ("verify", forward),
+                            ("carry", back), ("verify", back)])
+                    self.assertTrue(all("candidate" not in call.kwargs for call in checked.call_args_list))
+                    self.assertEqual(containers[old_id]["Config"], old["Config"])
 
                 self.assertEqual(head.profile, original)
                 self.assertEqual((containers[old_id]["Name"], containers[old_id]["Image"]), ("/app", old["Image"]))
                 self.assertTrue(containers[old_id]["State"]["Running"])
                 self.assertEqual(containers[new_id]["State"]["Status"], "exited")
+                restart = [("stop", forward), ("start", forward)] * 2 if next_mode == "wait-signal" else []
+                after_probe = [("stop", forward), ("start", forward)] if next_mode == "wait-verify" else []
                 self.assertEqual(counts, [("stop", source_sequence), ("issue", forward), ("upgrade", forward),
-                                          ("start", forward), ("signal", new_id), ("probe", forward),
-                                          ("stop", forward), ("issue", back), ("upgrade", back),
+                                          ("start", forward), ("signal", new_id), *restart, ("probe", forward),
+                                          *after_probe, ("stop", forward), ("issue", back), ("upgrade", back),
                                           ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
                 if source_sequence in (45, 46):

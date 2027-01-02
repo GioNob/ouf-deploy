@@ -1,0 +1,174 @@
+name: Suite installatore
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'ops/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONPATH: tests/integration:tests:tools:.
+
+jobs:
+  ordinario:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suites:
+          - >-
+            test_accendi_spegni
+            test_certificate_model
+            test_chatbot_semantic_policy_binding_reader
+            test_file_cohort_runc_diagnosis
+            test_module_install
+            test_release_approval
+            test_actions_dispatch
+            test_rilascio_locale
+            test_semantic_t2_activation_runbook
+            test_storage_cold_stop_proposal
+            test_supervised_gate_semantic
+          - >-
+            test_accendi_spegni_boot
+            test_certificate_quorum
+            test_check_format_e2e_receipts
+            test_first_install_checks
+            test_install_settings
+            test_module_install_frame_spec
+            test_release_frontier
+            test_semantic_t2_any_origin
+            test_storage_cold_v2_metadata
+            test_teatri_lake_block_a
+          - >-
+            test_acquisition_delivery_prerequisites
+            test_certificate_renewal
+            test_d213_pipeline
+            test_ingestion_wide_held_state_read
+            test_new_recovery_preflight
+            test_release_readiness_projection
+            test_snapshot_retention
+            test_storage_generation
+            test_tls_initial
+          - >-
+            test_authority
+            test_certificati
+            test_tls_rehearsal
+            test_detach_guard
+            test_gateway_opening
+            test_issuer_public_key
+            test_operator_messages
+            test_release_register
+            test_storage_cold_mount_identity
+            test_storage_host_containment_preparation
+            test_vertical_mock_admin
+          - >-
+            test_catalog_fence
+            test_chatbot_scopes
+            test_discovery_activation_bindings
+            test_live_egress
+            test_macchina_ricerca
+            test_module_resume
+            test_prove_in_ci
+            test_nomi_definiti
+            test_risposte_installatore
+            test_salute_soccorso
+            test_storage_cold_plan_impact
+            test_storage_network
+            test_vline_preflight
+          - >-
+            test_certificate_expiry
+            test_chatbot_semantic_denial_reader
+            test_discovery_startup
+            test_mcp_retention_trigger
+            test_r10_diagnosis_projection
+            test_r050_preflight
+            test_semantic_discovery_drain_materials
+            test_site_token_recovery
+            test_storage_cold_preparation_readback
+            test_storage_test_cold_stop
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dipendenze delle prove
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get install -y python3-yaml python3-jsonschema python3-requests
+          command -v go
+          /usr/bin/openssl version | grep '^OpenSSL 3[.]0[.]'
+      - name: PostgreSQL vuoto per le prove SQL
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres createuser --superuser "$USER"
+          psql -X -qAt -d postgres -c 'select 1'
+      - name: Un processo per suite
+        env:
+          SUITES: ${{ matrix.suites }}
+          OUF_TEST_SQL: dbname=postgres
+        run: |
+          status=0
+          for suite in $SUITES; do
+            echo "::group::$suite"
+            /usr/bin/python3 -B -m unittest -v "$suite" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+  privilegiato:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suites:
+          - >-
+            test_certificate_programs
+            test_chatbot_semantic_session_review
+            test_m2_retained_image_verification_launcher
+            test_r3_renewal
+          - >-
+            test_chatbot_semantic_policy_refresh_reader
+            test_copie_1098
+            test_operator_locks
+            test_gateway_operations_store_group_write_20261207
+            test_tls_pubblico
+          - >-
+            test_chatbot_semantic_session_candidate
+            test_ontopia_refresh
+            test_installation_active_reader
+            test_file_only_aggregate
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dipendenze delle prove
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get install -y python3-yaml python3-jsonschema python3-requests
+          command -v go
+          /usr/bin/openssl version | grep '^OpenSSL 3[.]0[.]'
+      - name: Copia con tutti gli antenati sotto il controllo di root
+        run: |
+          sudo cp -a --no-preserve=ownership . /root/installer
+          sudo chmod 0700 /root/installer
+      - name: Un processo per suite
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          status=0
+          for suite in $SUITES; do
+            echo "::group::$suite"
+            sudo env PYTHONPATH="$PYTHONPATH" PYTHONUTF8=1 bash -ec 'cd /root/installer && /usr/bin/python3 -B -m unittest -v "$1"' _ "$suite" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"

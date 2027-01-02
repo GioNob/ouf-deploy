@@ -8,7 +8,7 @@ from .contract import SHA, digest, matches, require
 from .frame import snapshot
 from .recovery import verify_stop_claim
 from .operation import (Docker, checked_generation, database_baseline, load_predecessor, read as journal_read, reason,
-                        record, restore, retained, unlock_module, verify_flyway_return, verify_never_started)
+                        record, restore, retained, stamp_event, unlock_module, verify_flyway_return, verify_never_started)
 
 # Image ID qualified in the MCP D-080 predecessor-return workflow.
 MCP_123_IMAGE = "sha256:c6ef9f9e168653d37165a1472209050733af123180315489fd7f700e08c4e2ad"
@@ -164,6 +164,7 @@ def run(profile, stamp, runtime=None, *, recover=False):
         except Exception as exc:
             result["reason"] = reason(exc)
         if not batch_guard or result["status"] == "ROLLED_BACK":
+            stamp_event(result)
             record(root, "return-receipt.json", result)
         unlock = result["status"] == "ROLLED_BACK"
     except Exception as exc:

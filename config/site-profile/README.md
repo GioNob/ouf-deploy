@@ -1,5 +1,7 @@
 # Profilo privato di installazione
 
+Per la sezione facoltativa `openData` consultare la [tabella dei campi](../../docs/OUF_ROW_MODEL_PROFILES.md#compilazione-di-opendata) e il [profilo sintetico](../../profiles/row-model/open-data-settings.example.json).
+
 [`ouf.site-profile.v1`](profile.schema.json) è la sorgente desiderata per un solo ente
 e una sola installazione. Il custode seleziona il documento nel contesto privato.
 Il profilo resta separato dalla baseline osservata, dal registro delle istanze,

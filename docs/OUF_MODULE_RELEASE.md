@@ -1,6 +1,6 @@
 # Rilascio governato di un modulo
 
-La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine su un servizio già avviato a cancello. Il profilo corrente riguarda il ramo di rilascio di Onboarding, PR 64 (PR 59, 61, 63, 65 e 66), commit `3b4f3f7fb179aa846b3a6fe51d27d825d636a9a9`, albero `894cdf31c512a0cefe0dd9f6eb3eacc91f5c21cb`. Il profilo MCP riguarda la PR 90, commit `1b086e66273ce040f4c74eaf35ede160efaf3dfe`, provata dalla CI sul commit `609051427d827b2b5d3dd6851d84f6a87c581b84`. Il CID del predecessore resta disponibile per il ritorno. [Profilo di esempio](../config/module-release/onboarding.example.json)
+Per un sito creato dalla [prima installazione](INSTALLARE_OUF.md#aggiornamento) conservare `modules` con i profili originali. Nel profilo privato dell'esecutore aggiungere `moduleReleases.<modulo>` come descritto in [ordinary_release](../tools/module_release/contract.py). Il rilascio ordinario mantiene lo schema. I profili autonomi e le revisioni citate nel seguito sono esempi storici. [Profilo di esempio](../config/module-release/onboarding.example.json)
 
 ## Artefatto e installazione
 
@@ -11,9 +11,76 @@ La pipeline di deploy approva il profilo di un modulo e sostituisce l'immagine s
 4. Completare `oldImage`, nome di servizio, nomi liberi per predecessore e candidato ritirato, tutte le reti, IPv4, alias funzionali, comando applicativo completo con gli argomenti nell'ordine effettivo e contratto HTTP. Le destinazioni di bind e le opzioni provengono dall'inspect del predecessore, vincolato al plan. I percorsi assoluti di inbox, journal, socket Docker ed eseguibile nsenter appartengono al profilo dell'ente. Usare una directory di journal privata del custode, separata dall'inbox scrivibile dal trasporto.
 5. Qualificare la compatibilità del predecessore con lo schema e gli effetti di avvio del candidato esatto. Solo dopo questa verifica il custode può impostare `migration.rollbackCompatible` a `true`. Con `false`, plan e apply restituiscono `HELD / MIGRATION_ROLLBACK_BLOCKED` prima del caricamento o del fermo. Nel profilo pubblico i pin di esercizio e la compatibilità restano da compilare.
 
+## Generazione nuova
+
+Sulla macchina vuota la consegna crea un PostgreSQL 17 senza predecessore. Con Keycloak locale ospita anche la banca IAM. La finestra approvata comprende i cinque bootstrap applicativi. I comandi separati sotto riguardano il cambio da un'istanza esistente. In quel caso si prepara un secondo PostgreSQL con la stessa immagine. Conservare utenti, privilegi, contenitori e volumi dell'origine.
+
+### Esclusività PostgreSQL
+
+Usare Linux e il lock esclusivo dell'installazione per gli apply. I profili sono JSON distinti. Il custode mantiene la stessa directory assoluta `journal` privata per l'istanza e i moduli. Il revisore confronta il piano con la distinta e consegna all'operatore il relativo `planSha256`. Dati di profilo cambiati richiedono un nuovo esame.
+
+1. Il sistemista prepara una rete bridge esistente con una sola sottorete IPv4 e DNS interno. Riserva nomi liberi per container e volume. Verifica spazio, memoria, UID postgres e disponibilità di `gosu`, `initdb`, `postgres`, `pg_isready`, `psql`, `mktemp`, `mv -T` e `sync -f` nell'immagine locale. Predispone certificato, chiave privata leggibile da postgres con i permessi accettati dal server e trust dei client per il nome del nuovo server. Il socket SQL interno è `/var/run/postgresql` sulla porta 5432.
+2. Il DBA prepara il profilo con `journal`, `dockerSocket`, `sourceCid` completo dell'origine, `container`, `volume`, `network`, `subnet` in CIDR, `memoryMiB`, `sharedBuffersMiB`, `maxConnections`, `certFile` e `keyFile`. I due file TLS sono percorsi assoluti. Il piano osserva il CID, il digest dell'immagine, la rete e il sistema sorgente. Nessuna porta pubblicata.
+3. Il revisore approva il piano d'istanza. L'operatore esegue l'apply con il digest approvato. La nuova HBA ammette l'amministratore postgres tramite peer sul socket locale. Sulla rete ammette soltanto TLS con SCRAM dalla sottorete dichiarata, escludendo postgres. Il server parte senza gli script automatici PostGIS dell'immagine. Dopo il controllo di salute si leggono i due `system_identifier`. La coincidenza produce `SAME_POSTGRES_INSTANCE`. OID uguali su istanze diverse sono leciti.
+
+```sh
+python -B -m tools.module_release.instance plan "$PROFILO_ISTANZA"
+python -B -m tools.module_release.instance apply "$PROFILO_ISTANZA" --approved "$DIGEST_ISTANZA"
+```
+
+Il piano e l'apply controllano il nome richiesto anche fra `Aliases` e `DNSNames` della rete dichiarata, senza distinzione di maiuscole e includendo i container fermi. Un conflitto produce `ALIAS_UNAVAILABLE`. Il controllo viene ripetuto prima della CREATE.
+
+### Ripresa e abbandono
+
+Sotto lo stesso lock l'operatore ripete **lo stesso apply con lo stesso piano approvato**. Ogni effetto di creazione segue la sequenza **INTENTO scritto ? effetto ? osservazione ? CONFERMATO**. Prima di inviare la richiesta si verifica se l'effetto esiste gi?. Un intento pendente con nome libero permette l'invio. Un effetto gi? presente si adotta soltanto se corrispondono nome, etichetta dell'intento e configurazione prevista. Si rilegge lo stato anche dopo una risposta persa o un conflitto sul nome. Un errore di lettura non prova l'assenza. Identit? estranea, CID diverso o scomparsa di una risorsa confermata bloccano la procedura. Nessun ripristino a mano.
+
+Per PostgreSQL si verificano l'etichetta casuale di creazione, il piano, il volume locale con il suo istante di creazione e il CID. Prima dello START si registra anche l'intento di inizializzazione. `initdb` lavora in una directory temporanea nello stesso volume. Solo dopo HBA, marcatore e sincronizzazione la directory diventa `cluster` mediante rinomina. Dopo un'interruzione, il CID attestato riparte sul cluster pubblicato oppure inizializza una nuova directory, conservando i parziali. La conferma richiede salute e identit? SQL. `POSTGRES_EXITED_REAPPLY_OR_ABANDON` consente di ripetere l'apply.
+
+Se occorre sostituire l'istanza incompleta, il revisore autorizza esplicitamente **abandon** per il digest dell'istanza. L'operatore mantiene il lock esclusivo ed esegue il comando seguente, ripetibile anche dopo un'interruzione.
+
+```sh
+python -B -m tools.module_release.instance abandon "$PROFILO_ISTANZA" --approved "$DIGEST_ISTANZA"
+```
+
+Sono ammesse solo istanze senza ricevuta READY e senza alcuna prenotazione di bootstrap. Il comando conserva il volume, il journal e le credenziali. Se il container ? presente, ne verifica la propriet?, lo ferma, lo scollega e lo rinomina `abandoned-<digest>`. Se esiste un intento di CREATE senza CID osservabile, prima si riconcilia con lo stesso apply. Una richiesta tardiva non pu? essere dichiarata annullata sulla sola assenza. Dopo `ABANDONED` il vecchio piano non pu? pi? partire. Ripetere `plan` con lo stesso profilo e approvare il nuovo digest. Docker non rinomina i volumi, perci? il piano di successione riusa il nome del server e assegna al nuovo volume fisico il nome logico seguito dal digest precedente. Nessun volume viene cancellato.
+
+### Creazione di ciascuna banca dati
+
+Il DBA prepara `instanceSha256` dal piano con ricevuta READY, `journal`, `module`, `source` (nome esatto della base precedente oppure JSON null in prima installazione), `database`, `role` e `ip` (IPv4 del candidato sulla rete PostgreSQL). Scegliere nuovi login. Una sola coppia per modulo sulla nuova istanza. Pianificare e approvare separatamente ogni coppia.
+
+```sh
+python -B -m tools.module_release.bootstrap plan "$PROFILO_DB"
+python -B -m tools.module_release.bootstrap apply "$PROFILO_DB" --approved "$DIGEST_DB"
+```
+
+La sessione amministrativa sul CID nuovo mantiene il lock consultivo, crea il ruolo NOLOGIN e la base chiusa da template0. La revoca a PUBLIC riguarda soltanto quest'ultima. Dopo una CREATE DATABASE senza ricevuta, l'apply adotta l'OID sotto lock solo se esiste l'intento dello stesso piano e il proprietario ? il ruolo NOLOGIN con marcatore e OID confermati. La banca deve essere ancora chiusa, con ACL iniziale, senza commento, fuori dai template e con limite connessioni iniziale. Si conferma l'OID prima di aprirla. Un OID gi? confermato ? immutabile. Un amministratore ostile o operazioni amministrative esterne al lock sono fuori dal modello. Una perdita di connessione può dare RETRY, da riprendere con lo stesso digest.
+
+Nella base nuova una transazione ricontrolla sistema, OID, proprietario e marcatore, prepara gli oggetti amministrativi, registra l'inventario iniziale e abilita il login. UDP riceve PostGIS nello schema public. Per il ramo MCP che richiede 032, includere nel bootstrap `admin032` con `path` assoluto e `sha256` dei byte SQL approvati. Il DBA deve fornire SQL transazionale per una base vuota, senza metacomandi psql, cambi di connessione, segreti o controllo di transazione. Deve predisporre schema, ruoli e ACL richiesti dal modulo. Si controllano i due overload SECURITY DEFINER di `purge_analysis_run_history` e il proprietario NOLOGIN. L'artefatto SQL di produzione va qualificato separatamente. La procedura T2 ordinaria per una base già migrata resta distinta.
+
+Le password vengono generate sul server nei file `password` con modalità 0600 sotto `instance-<digest>` e `bootstrap-<digest>`. La scrittura avviene accanto al file finale. Dopo flush e fsync si registra l'identit? del temporaneo, si rinomina il file e si sincronizza la directory. Un temporaneo incompleto non viene pubblicato. Il custode protegge journal, file TLS, socket Docker e accesso a inspect. Il processo di bootstrap riceve il segreto via stdin. La configurazione privata del container applicativo contiene la password necessaria al driver. Piani e ricevute usano le impronte del profilo e della richiesta. Sono vietati driver di log che esportano le variabili private e `env-regex` non vuoto.
+
+### Profilo di modulo
+
+Il responsabile del modulo mantiene il binding dell'origine in `migration.flyway` o `migration.database`. Aggiunge alla radice `generation` con `mode` uguale a `new`, `bootstrapSha256`, `database`, `role`, `observer` per l'identità dell'origine e `environment`. Il rilascio risale dalla ricevuta CREATED alla ricevuta READY dell'istanza. Usa il nuovo CID e il socket locale per osservare la destinazione. Configurare la chiave HMAC privata `fingerprintKeyFile`.
+
+- Java usa i prefissi `OUF_UDP_DB_`, `OUF_ING_DB_`, `OUF_SEM_DB_` o `OUF_ONB_DB_`. Dichiarare `urlEnv`, `userEnv` e `passwordEnv` con suffissi URL, USER, PASSWORD. In `environment` indicare solo URL JDBC e utente. È ammesso currentSchema coerente con lo schema. La storia completa attesa viene dal JAR al cancello. Prima della CREATE il candidato riceve un solo `SPRING_APPLICATION_JSON` con URL, utente e password della nuova destinazione per `spring.datasource`, Hikari e `spring.flyway`. Queste propriet? prevalgono su quelle dei file montati in sola lettura. Le voci JSON estranee compatibili sono conservate. Parametri JVM o di avvio concorrenti, duplicazioni e propriet? protette incompatibili fanno rifiutare il piano. I segreti non entrano negli argomenti. La configurazione viene ricontrollata al cancello prima di ogni migrazione.
+- MCP usa unicamente `MCP_DATABASE_URL` con utente e senza password. Conservare la versione dell'origine, indicare il comando dedicato migrate, l'inventario completo dalla versione 1 e `targetSchemaSha256` ricavati per lo ZIP esatto. La coppia D-129 qualificata conserva l'eccezione alla 032.
+- Il nuovo nome host deve identificare il peer sulla rete approvata. Il candidato usa `sslmode=verify-full`. Per il rilascio le chiavi sostituite devono essere presenti nel predecessore. Evitare duplicazioni in configDelta e install.env. Si rifiutano URL e password precedenti rimasti nei valori di ambiente o negli argomenti. La prova SQL dal namespace richiede nsenter, psql con libpq 16+ e trust di sistema. Verifica IP, ruolo, database, OID e marcatore. I driver degli artefatti reali vanno provati separatamente.
+- Per il successivo rilascio Java ordinario aggiornare il binding dello schema, del CID e della base, conservando le variabili del modulo. Sono ammessi `sslmode=verify-full` e `currentSchema=<schema>&sslmode=verify-full`. Il lettore riconosce le propriet? JSON generate solo se coincidono esattamente con le credenziali del binding. In tal caso la query di storia READ ONLY usa il peer locale postgres come richiesto dalla HBA.
+
+### Avanzamento e ritorno
+
+1. Il responsabile storage separa directory, giornali, indici e bucket. Il rilascio blocca i mount RW ereditati. In prima installazione, per i bind RW dichiarare in `generation.previousWritablePaths` l'inventario approvato dei percorsi assoluti precedenti. Sono bloccate coincidenze, directory padre e figlie. Il custode verifica anche che mount alternativi non puntino agli stessi dati fisici.
+2. L'operatore chiude gli ingressi, drena gli scrittori e mantiene la custodia esclusiva delle nuove credenziali. Il piano registra l'identità delle basi, lo stato dell'origine e il digest della ricevuta di creazione. L'apply conserva il vecchio CID applicativo e avvia il candidato al cancello. Approvare il digest di migrazione di GATED.
+3. Prima delle migrazioni si confrontano le identità e l'inventario della base preparata. MCP esegue migrate, Java avvia Flyway al segnale. Prima di READY si controllano la storia completa sulla destinazione, lo schema MCP ove previsto, la storia immutata dell'origine e la readiness. Le stesse prove valgono per la ripresa A2 di READY.
+4. Per la prima installazione usare module-install con nome libero, install, comando definitivo, senza oldImage o candidate. Origine applicativa null, Flyway con database nuovo e MCP da versione 0. Un CID uscito prima o dopo il segnale viene isolato dopo verifica. Per una CREATE interrotta prima della risposta, la ripresa rivalida l'impronta approvata e i nomi. Se il nome ? libero, pu? inviare la stessa richiesta. Se la prima richiesta arriva in ritardo, il nome univoco e l'etichetta `ouf.install.plan` permettono di riconciliare il CID dopo la verifica completa del frame. Solo READY pubblica `.installed`.
+5. Riprendere sotto lock con gli stessi digest. Gli intenti impediscono di ripetere una migrazione o un segnale incerto. Il ritorno verifica e parcheggia il candidato prima di leggere la storia dell'origine. Se la storia ? cambiata o illeggibile, il candidato resta fermo e scollegato e il predecessore non riparte. La ripetizione del ritorno ricontrolla l'origine. In prima installazione si ripristina l'assenza. La base nuova resta conservata. Verificare insieme ai responsabili di modulo il ritorno collettivo e l'assenza di doppie scritture. Le verifiche di storia non confrontano tutte le righe applicative.
+
+Per la [prova Docker isolata](../tests/integration/test_postgres_generation.py) usare Linux, Docker locale, OpenSSL, privilegi per chown e immagine PostGIS 17 già presente. Impostare `POSTGIS_IMAGE` se diversa da `postgis/postgis:17-3.5` ed eseguire `python -B tests/integration/test_postgres_generation.py`. Il test usa una rete interna, un client psql e una storia sintetica. Interrompe il processo dell'esecutore prima delle conferme di volume, container e OID, arresta il PID 1 prima e dopo initdb e riavvia l'istanza gi? inizializzata. Controlla la ripresa, la conservazione dei parziali e la storia di entrambe le basi. Solo il test elimina le proprie risorse usa e getta.
+
 ## Rilascio tramite esecutore
 
-Il bootstrap A2 installa anche `module-release` dai blob dello stesso commit. Compilare `modules.onboarding` nel profilo privato. L’esecutore risolve ogni modulo dalla mappa installata e verifica il workflow dedicato `.github/workflows/<modulo>-module-release.yml`. Predisporre una directory padre di root per il journal, l’inbox del trasporto e l’eseguibile nsenter in custodia root. L’artefatto ZIP viene verificato al plan e di nuovo all’apply. [Profilo completo](privileged-executor.example.json) · [Bootstrap comune](OUF_PRIVILEGED_PIPELINE.md)
+Il bootstrap A2 installa anche `module-release` dai blob dello stesso commit. Solo nel profilo autonomo compilare `modules.onboarding` per la sostituzione. Sul sito nuovo usare `moduleReleases.onboarding`. L’esecutore risolve ogni modulo dalla mappa installata e verifica il workflow dedicato `.github/workflows/<modulo>-module-release.yml`. Predisporre una directory padre di root per il journal, l’inbox del trasporto e l’eseguibile nsenter in custodia root. L’artefatto ZIP viene verificato al plan e di nuovo all’apply. [Profilo completo](privileged-executor.example.json) · [Bootstrap comune](OUF_PRIVILEGED_PIPELINE.md)
 
 1. Avviare il workflow manuale sul branch predefinito protetto. Il job `intent` pubblica l’impronta della prima fase. Per ogni review scegliere **Review deployments → Approve and deploy** (D-074).
 2. Il `plan` parte automaticamente. In **Annotations**, in cima alla pagina del run, leggere **Da approvare: apply**. Lo stesso riquadro mostra **Da approvare: migrate** al cancello e **Da approvare: rollback** per un ritorno. Se il testo è troncato, leggere **Cosa approvi** in testa al riepilogo del job precedente. Prima di approvare `apply`, confrontare l’impronta nel nome del job e verificare le righe **Immagine candidata** e **Immagine in esercizio da sostituire**. Il client segnala esplicitamente quando una versione precedente dell’esecutore omette entrambi gli ID. L’entrypoint di root verifica workflow, repository, ref, run, reviewer, fase e digest e ricalcola il piano sotto lock. I workflow invocano `sudo -n -- /usr/local/sbin/ouf-a2` e condividono il lock dell’installazione.
@@ -122,11 +189,17 @@ Con binding `database`, dopo una ricevuta `READY` la perdita di `database.privat
 
 Il comando di migrazione rimane in `migration-plan.json`. Questo file, `baseline.private.json` e `return-frame.json` restano nella custodia di root (file 0600, directory 0700). La review della migrazione pubblica versioni, checksum e digest. Risultati e ricevute trasmessi dal dispatcher, stdout/stderr, riepilogo, notice e artefatti dei workflow sono output pubblicati.
 
+## Ripartenza automatica e memoria
+
+La sezione facoltativa `resilience` del profilo attiva la ripartenza dopo un errore e il limite di memoria. Senza la sezione il rilascio non cambia. [Campi, effetti e rifiuti](OUF_SERVICE_SELF_RECOVERY.md)
+
 ## Prima installazione (`module-install`)
 
 Il custode completa `modules.<modulo>.install` nel profilo A2 privato. La voce del modulo fornisce nome del container, gate, readiness, reti, socket, nsenter, CI, inbox e journal. Usare un UID numerico positivo, ed eventualmente un GID e gruppi supplementari numerici. Ogni dato persistente richiede un bind. Ogni destinazione dichiarata in `Config.Volumes`, compreso `/tmp`, richiede un bind o un tmpfs esplicito. [Sezione di esempio](module-install.example.json)
 
 Gli antenati delle sorgenti sono directory in custodia root. Il mount RO ordinario richiede una sorgente di root. Per le directory condivise scritte dallo stesso UID del servizio usare la custodia esplicita `dirRo` descritta nella procedura Gateway. Un bind RW ammette anche l’UID del servizio e la scrittura di gruppo con un GID dichiarato. Per i file RO fissati per contenuto indicare `sha256`. Il valore di una variabile `*_FILE` coincide con la destinazione di un bind RO. Il custode inserisce solo configurazione pubblicabile nelle altre variabili. Prima dell’apply acquisisce una copia coerente dello store, inclusi i writer che lo condividono. [Registro di custodia](CONFIGURATION_REGISTER.md)
+
+Per una finestra approvata usare `module` e `window_run` restituiti dal [piano](OUF_FINESTRA_TECNICA.md). La sequenza seguente vale per la singola installazione autonoma.
 
 1. Dopo il trasporto dello ZIP per digest, avviare il workflow manuale con il solo `module`. Il plan legge il pacchetto locale e verifica l’assenza del servizio, la disponibilità dei binding e la custodia dei file. Il riepilogo mostra destinazioni e modalità dei bind, i digest dichiarati e i nomi delle variabili.
 2. Confrontare l’annotazione **Da approvare: apply** con il job protetto. Il digest copre l’intera richiesta CREATE con 64 zeri nella sola label autoreferenziale `ouf.install.plan`. L’apply sostituisce gli zeri con il digest approvato e registra l’impronta della richiesta effettiva prima della CREATE. La ricevuta READY lega CID, immagine, generazione e risposta HTTP. Il puntatore storico è `module-<modulo>.installed`.

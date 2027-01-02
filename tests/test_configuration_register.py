@@ -6,7 +6,7 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from capture.contract import registry
 
 
@@ -69,12 +69,42 @@ class RegisterTest(unittest.TestCase):
             if path.is_file() and "systemd" in path.relative_to(ROOT).parts:
                 self.assertTrue(any(fnmatchcase(path.name, p) for s in selectors
                                     for p in s.get("unitPatterns", [])), path)
+        # Units written by the installer have no file of their own.
+        code = [*(ROOT / "scripts/a5").glob("*.py"), *(ROOT / "tools/site_profile").glob("*.py"),
+                *(ROOT / "tools/platform_restart").glob("*.py"), ROOT / "ops/vps/platform-restart-install.sh"]
+        units = {u for path in code for u in re.findall(r"ouf-[a-z0-9@-]*[a-z0-9@]\.(?:service|timer)\b", path.read_text("utf-8"))}
+        self.assertGreater(len(units), 20)
+        self.assertEqual([u for u in sorted(units) if not any(fnmatchcase(u, p) for s in selectors
+                                                             for p in s.get("unitPatterns", []))], [])
         for path in (ROOT / "contracts").glob("*profile*.json"):
             self.assertTrue(any(path.name in s.get("profileSchemas", []) for s in selectors), path)
+        from tools.site_profile.evidence import PROFILES
+        for role in (*PROFILES, "onboarding", "control"):
+            for suffix in ("timer", "service"):
+                unit = f"ouf-installation-tokens-{role}.{suffix}"
+                self.assertTrue(any(fnmatchcase(unit, p) for p in self.entries["capture.units"]["selector"]["unitPatterns"]))
         guard = self.entries["capture.boot-guard"]
         self.assertEqual("configurazione", guard["class"])
         for key in ("restore", "test"):
             self.assertIn("docs/OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md", guard[key])
+
+    def test_units_generated_from_the_site_profile(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from scripts.a5 import caddy, endpoints, services
+        from tools.site_profile import control
+
+        site = dict(root="/lab", dockerSocket="/lab/engine",
+                    access=dict(installationId="demo", control=dict(uid=1234)))
+        units = set(control.units(site, "gateway", "etcd"))
+        units.update(caddy.UNIT+suffix for suffix in (".service", ".timer"))
+        host = SimpleNamespace(c=dict(generation="demo", address="192.0.2.1/24"))
+        with patch.object(services, "install_units") as install, patch.object(services, "enabled"):
+            for role in ("public", "iam"):
+                endpoints.ingress(host, role, "192.0.2.2", 443)
+                units.update(path.name for path in install.call_args.args[0])
+        patterns = self.entries["capture.units"]["selector"]["unitPatterns"]
+        self.assertEqual(sorted(u for u in units if not any(fnmatchcase(u, p) for p in patterns)), [])
 
     def test_a5_installer_destinations(self):
         patterns = [p for e in self.new for p in e["selector"].get("installRoots", [])]

@@ -75,4 +75,7 @@ try:
 except Exception:
     sys.exit("RUNNER_REGISTRATION_HELD")
 PY
+if [[ -n ${NOTIFY_SOCKET:-} ]]; then
+    systemd-notify --ready
+fi
 exec ./run.sh </dev/null

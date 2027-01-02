@@ -1794,3 +1794,294 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 26 dicembre 2026 · Task 565 · Open data
+
+Verificate le due impronte del contratto. Preparato il profilo spento.
+Confrontati i sei file della generazione sintetica senza sezione con la
+base 80952587. Provati il fascicolo e le letture anonime su server locale.
+Nessuna operazione sul sito.
+
+## 26 dicembre 2026 · Task 674 · Generazione nuova
+
+Aggiunte la preparazione separata di ruolo e database e la verifica delle
+due identità al rilascio. Provati con doppi locali avvio da zero, interruzione
+e ritorno per Java e MCP. Nessuna creazione reale o modifica sul sito.
+
+## 26 dicembre 2026 · Task 674 · Review indipendente
+
+Riprodotti i dodici difetti con prove locali prima delle correzioni.
+Il bootstrap vincola la creazione alla sessione e al modulo. Il rilascio
+verifica la ricevuta, l'isolamento PostgreSQL, i bind, i log e la connessione
+dal candidato. A2 ricontrolla la storia prima di confermare READY e conserva
+il puntatore in caso di annullamento. Provata la ripresa dopo l'uscita di
+Flyway. Nessuna prova su PostgreSQL, Docker o VPS reali. Restano le
+[qualifiche dell'ambiente isolato](OUF_MODULE_RELEASE.md#esclusività-postgresql).
+
+## 26 dicembre 2026 · Task 682 · PostgreSQL separato
+
+La [procedura corrente](OUF_MODULE_RELEASE.md#generazione-nuova) sostituisce la
+riserva HBA condivisa del task 674. Aggiunti piano e applicazione dell'istanza,
+bootstrap vincolato alla ricevuta, preparazione amministrativa e controlli
+della storia su entrambi i CID. Provate localmente la ripresa della prima
+installazione e la risposta CREATE tardiva. [Prova Docker](../tests/integration/test_postgres_generation.py)
+da eseguire su Linux. Nessun accesso al sito.
+
+## 29 dicembre 2026 · Rinnovo della copia OntoPiA
+
+A5 aggiunge il timer al passo di avvio. Il [contratto con Semantic](OUF_A5_SERVIZI.md#contratto-con-semantic-per-la-rotazione)
+distingue la consegna locale dalla pubblicazione confermata.
+
+## 30 dicembre 2026 · Dalla macchina vuota alla ricostruzione
+
+[Installare OUF](INSTALLARE_OUF.md) riunisce i comandi e distingue la verifica del kit dalla consegna al server. Indica dove servono interventi del gestore delle identità, del custode e di chi approva i permessi. Revisione documentale sul codice locale. Nessuna installazione o prova sul sito.
+
+## 30 dicembre 2026 · D-245, installatore A5
+
+[Guida](INSTALLARE_OUF.md#copia) aggiornata per la copia cifrata su richiesta,
+la scelta esplicita dei timer, gli avvisi SMTP e i tempi dell’API.
+Prove locali con servizi simulati. Nessun intervento sul sito o sulla postazione del custode.
+
+## 30 dicembre 2026 · Task 1281, ripresa moduli A5
+
+Il banco ha riprodotto `RELEASE_JOURNAL_UNVERIFIED` dopo la compensazione
+del primo rilascio del Gateway. La ripresa attende con puntatore nullo o
+`PENDING` e verifica di nuovo i registri dopo `APPLIED`. La mancanza di
+`signal.json` resta bloccante. Verificati offline anche i filtri del resoconto.
+Nessuna osservazione diretta del sito.
+
+## 31 dicembre 2026 · Task 1281, secondo giro
+
+Il custode rilegge motivo e contesto pubblico del Gateway. Un HTTP 400
+iniettato in scrittura ha prodotto `GATEWAY_WRITE_FAILED_RESTORED`.
+Due riprese hanno riportato nel riepilogo la stessa risorsa e lo stato HTTP.
+Per i vecchi giornali si recuperano solo i campi presenti.
+
+Prova offline con sorgente Gateway `885f96c7` estratto da Git, opzioni e
+run 52678179908 della distinta. Per generare lo ZIP con `artifacts.bundle`
+il test ha fornito al produttore il commit dell'archivio al posto di
+`git rev-parse HEAD`. Con profilo sintetico, Onboarding pronto, nessuna
+testa iniziale, Admin e pubblicazione ingress simulati, la finestra ha
+raggiunto `APPLIED` (228 risorse). Il rifiuto della macchina resta da
+identificare. Nessuna modifica alle regole di rilascio o al sito.
+## 31 dicembre 2026 ? D-213, proposta permessi 1282
+
+Riprodotto offline il rifiuto della proposta del run 52790070486 con
+PermissionProposalService.compile, riga 245 di Onboarding 0600944a.
+Il modello CSV e il grant diretto ripetevano la coppia Onboarding e
+`ouf.semantic.reference-definition.read` su risorse diverse.
+Spostato il grant diretto nella base approvata. Il compilatore accetta
+12 voci e restituisce i 148 grant previsti, con ID e vincoli invariati.
+Il laboratorio contratti controlla le coppie dopo l'espansione CSV.
+Nessuna prova HTTP sul sito o esecuzione dei due laboratori completi.
+
+## 31 dicembre 2026 · Collegamenti fra elenchi, task 1275
+
+[Prova generale 3f](OUF_3F_1275.md) estesa ai due ordini di arrivo dei CSV sintetici.
+Aggiunti controlli sul produttore, sui limiti della proposta di permessi e sulle risposte THS.
+Il confronto fra fixture rileva una differenza su ReferenceQuestionsV1. Prova con servizi reali ancora da eseguire.
+Nessuna modifica ai sigilli, alla distinta della prova o all’installazione.
+
+## 31 dicembre 2026 · Collegamenti fra elenchi, task 1297
+
+[Seconda prova 3f](OUF_3F_1275.md). Le 22 fixture coincidono con Onboarding, inclusi gli ordinali delle alternative.
+La prova propone e pubblica con THS la relazione e la sua inversa prima dei CSV. Estesi i controlli
+alle attese oltre soglia, alla saturazione e alle riprese distinte. Allineati gli inventari O V140, U V99 e S V63.
+Verifica locale con 232 test Python superati, 2 saltati e 15 test della pagina superati. Test Java aggiuntivo compilato.
+Restano la copia della domanda in MCP, la scelta sul singolo dubbio e la verifica su macchina con distinta aggiornata.
+Nessuna concessione aggiunta, nessuna modifica alla distinta o al sito.
+
+## 31 dicembre 2026 · Cataloghi esterni e pagina HUMAN, task 1294
+
+[Interruttore unico e prova 3b](OUF_CSV_EXTERNAL_DISCOVERY_1294.md).
+Confrontati i documenti dei moduli e il pacchetto Gateway generato localmente.
+Le rotte fra servizi sono presenti nella 1302. Il selettore della pagina esclude i tre percorsi THS.
+Preparati il laboratorio isolato e i controlli sulla proposta, sulle decisioni e sulla ripresa.
+Compilata la prova Java. PostgreSQL e percorso su macchina restano da eseguire.
+Nessuna modifica alla distinta, al filtro o ai siti.
+## 31 dicembre 2026 - Task 1307, macchina sintetica
+
+[Prove offline e limiti](OUF_PROVA_MACCHINA_1307.md). 258 test superati, un salto POSIX.
+Restano da verificare i tagli sulla VM e i servizi reali. Nessun cambio al sito o ai sigilli.
+
+## 31 dicembre 2026 · Task 1306, riavvio dei moduli
+
+[Prove di ripresa D-213](OUF_RIPRESA_MODULI_1306.md) su giornali locali con Engine simulato.
+Il controllore riconosce Onboarding prima di AVVIO e le installazioni READY in attesa di pubblicazione.
+A2 verifica la partenza attestata e la disponibilità. Corretti anche l’ordine del timer MCP e il ripristino
+di PostgreSQL con IAM esterno. Restano da verificare i riavvii reali sulla VM.
+
+## 31 dicembre 2026 · Ripresa di APERTO, task 1305
+
+[Prove offline e verifiche sulla macchina](OUF_GATEWAY_RIPRESA_1305.md).
+A5 riconosce il run locale pendente e chiude i selettori prima della ripresa privata.
+Gateway conferma gli artefatti già scritti e conserva i digest esatti di LIST e GET.
+
+## 31 dicembre 2026 - Kit per versione, task 1315
+
+Il registro contava 32 segnalazioni sul runner, 86 nelle immagini e una nella copia Gateway.
+Il kit confronta SHA-256 del runner, livelli delle basi pubbliche, digest di Weed e copie
+dei blob Git verificati. Le prove negative rilevano anche un segreto in un livello aggiunto
+e nel runner con impronta diversa. Superati 60 test offline. Resta la prova su GitHub
+con le immagini e le ricevute reali.
+## 31 dicembre 2026 · Prova generale A5, task 1314
+
+[Innesti, interruzioni e tempi di fase](OUF_PROVA_GENERALE_1314.md).
+Il banco usa la finestra locale, le decisioni HUMAN e il lettore della pratica e del lotto UDP.
+Verifica offline con 418 prove superate e quattro saltate. Le sei interruzioni sui servizi e i tempi restano da misurare su GitHub.
+
+## 31 dicembre 2026 - Task 1326, letture delle banche
+
+[Confronto con gli scrittori di sei moduli](OUF_LETTURE_BANCHE_1326.md) alle revisioni di prova generale e alle teste locali.
+Corretti lettori A5, collaudo, Semantic, OntoPiA e salute MCP. Suite offline con 639 prove superate e 17 saltate.
+Dopo la verifica delle condizioni di ripresa storiche, 126 superate e una saltata nella selezione mirata.
+Nessuna modifica sul sito. Restano PostgreSQL, aggiornamento della vista di salute MCP con il suo sigillo e collaudo reale.
+31 dicembre 2026 - Task 1327. [Confronto delle risposte dell’installatore](OUF_RISPOSTE_INSTALLATORE_1327.md).
+Corrette le attese HTTP, MCP e dei rinnovi, la verifica delle pubblicazioni, l’accesso IAM esterno,
+la classificazione degli errori Admin e la ripresa degli aggiornamenti automatici sul banco.
+303 prove superate e una saltata per permessi POSIX. Nessuna azione sui servizi.
+Resta il confronto fra impronte UDP per il task 1326.
+
+31 dicembre 2026 - [Task 1329, orologio M8](OUF_OROLOGIO_M8_1329.md).
+Limite M8 invariato a 1.000 ms. Intervallo massimo di 512 s per timesyncd attivo, verifica della misura nel collaudo e nella salute.
+Il banco QEMU sintetico riceve l’ora via guestfwd e SNTP. Rimosso il campione SSH.
+332 prove locali superate e una saltata per permessi POSIX. Restano da verificare le perdite consecutive sul server e i riavvii, i tagli e la sospensione sul banco.
+31 dicembre 2026 - Task 1335. [Collegamenti, rinnovo CA e lettura dello stato](OUF_COLLEGAMENTI_RINNOVI_1335.md).
+La prova attende il piano attivo, aggiorna entrambi gli elenchi nei due ordini e verifica pagine MCP, ambiguità e diniego.
+Corretto il confronto con l’ora di emissione della CA. `ouf-stato` distingue attesa e guasto.
+In locale 301 prove superate, una saltata per permessi Linux e due controlli CI separati superati.
+Restano il banco, GitHub Linux e il permesso di gruppo del task 1336. Nessun intervento sul sito.
+
+31 dicembre 2026 - [Task 1357, doppia fiducia TLS](OUF_DOPPIA_FIDUCIA_1357.md).
+Con Onboarding attivo il gestore ignorava i tempi scritti accanto alla tabella dalla prova generale.
+Il laboratorio applica i tempi dopo la lettura del profilo iniziale, verifica il giornale e si ferma dopo 60 osservazioni invariate.
+129 prove offline superate e una saltata per permessi Linux. Resta il caso TLS su GitHub. Nessuna modifica al gestore installato.
+## 31 dicembre 2026 - [Task 1356, impostazioni della prima installazione](OUF_IMPOSTAZIONI_1356.md).
+Verifica offline sui sei moduli. Aggiunti tenant dei log protetti, origine THS Semantic e impronta Gateway delle revoche.
+Restano da definire il mittente e lo scope delle revoche di riga, gli ID per la sonda del primo lotto e il fuso delle date Excel. Nessun intervento sul sito.
+Sette prove mirate superate. Registro dei vuoti verificato per modulo.
+
+## 1 gennaio 2027 - [Task 1377, ricerca dal vivo](OUF_RICERCA_DAL_VIVO_1377.md)
+
+Verificati offline il lessico delle due colonne sintetiche e la compatibilità delle proposte generiche.
+Corretti il controllo della porta, la versione della scheda e la ripresa del pilota. 241 test superati e uno saltato per i permessi Linux.
+La colonna senza proposte e il riavvio durante una ricerca restano da provare nel laboratorio.
+
+## 1 gennaio 2027 - [Task 1386, relazioni ordinarie](OUF_RELAZIONE_ORDINARIA_1386.md)
+
+Riprodotti il filtro degli scope MCP e la validazione fallita senza la classe. Corretto il pilota del laboratorio.
+215 test Python superati, uno saltato per permessi Linux. Un test Go e due test Java con PostgreSQL superati in copie temporanee.
+Nessuna esecuzione integrata o modifica dei quattro moduli.
+
+## 1 gennaio 2027 - [Task 1387, ritiro della CA del deposito](OUF_RITIRO_DEPOSITO_1387.md)
+
+Riprodotti la perdita del motivo, il ritiro durante una ricarica del sito e la fiducia singola residua dopo un errore.
+Verificati ripristino, nuova verifica di tutti i processi e secondo tentativo a 900 secondi con orologio simulato.
+799 prove locali superate e 14 saltate. Mancano il motivo originale del fallimento e la conferma in Actions.
+## 1 gennaio 2027 - [Task 1388, riavvio dopo lo stacco](OUF_STACCO_1388.md)
+
+Riprodotti offline risposta USR1 persa, transazione aperta, scrittura interrotta, stato del guardiano
+troncato e uscita anomala senza OOM. Il boot ricontrolla il piano e riprova con pausa limitata.
+873 test superati e 14 saltati. Mancano la prova macchina e il riscontro della causa del singolo evento.
+
+## 1 gennaio 2027 - [Task 1389, collegamenti fra elenchi](OUF_COLLEGAMENTI_1389.md)
+
+Riprodotto il rifiuto di MCP e corretto il piano della destinazione. Verificati 272 invii sul kernel locale.
+Con i sorgenti locali 254 prove superate e una saltata per i permessi Linux.
+Banco e servizi invariati. La verifica funzionale dei due ordini resta aperta.
+
+## 1 gennaio 2027 - Task 1419, rinnovo dei certificati e versioni dei moduli
+
+Riprodotti in locale il rifiuto dei file TLS ruotati e quello del nuovo contenitore UDP.
+Le prove verificano anche il ritorno automatico, la ripresa dopo un timeout e il rifiuto
+di una firma alterata. Nessun accesso alla macchina. Resta da provare il ciclo completo sul banco.
+
+## 1 gennaio 2027 - Task 1422, riaccensione durante il cambio della CA
+
+Prima della correzione 24 letture in attesa e 4 rifiuti alla prima rotazione. Dopo la correzione
+tutte le 28 combinazioni passano sia in riaccensione sia in copia. Simulati lo stacco dopo il
+truststore, il timeout di keytool e il cambio del giornale. Un solo segnale di avvio e rinnovo
+concluso nei cicli ordinari. Verificati con Python isolato e keytool locale entrambi gli archivi.
+Nelle otto suite 207 prove superate su 208. Il riferimento 99dafe008 dei due avviatori differisce
+da HEAD d4559dabf per identity.py, install.py e history.py. Nessun aggiornamento della consegna.
+Restano da verificare sulla macchina lo stacco, le connessioni TLS dei servizi e la copia a freddo.
+
+## 1 gennaio 2027 - Task 1426, archivio di installazione MCP nella prova TLS
+
+Riprodotto il rifiuto della ricevuta isolata anche in test_tls_initial. Le due prove ora
+usano lo stesso archivio A2 temporaneo. Il lettore riconosce una sospensione aperta come
+BUSY e rifiuta una ricevuta assente con RECEIPT. Superate 62 prove offline, incluse 8.640
+sequenze del modello. Verificati gli import dalla copia dei programmi e la rilettura da un
+secondo processo con Python isolato. Le due unità TLS consentono la lettura dei percorsi
+A2 e del giornale. Docker e custodia root simulati su Windows. La CI deve ancora provare
+i servizi reali, i rinnovi ripetuti e la rotazione della CA.
+## 1 gennaio 2027 - Task 1425, permessi dei collegamenti fra elenchi
+
+Il catalogo di Onboarding rifiuta la stessa capacità due volte in un ruolo interno.
+Due assegnazioni aggiuntive conservano i ruoli IAM e concedono tre letture su relazioni riservate.
+La prova confronta il collegamento del pilota e del titolare temporaneo nei due versi e ricontrolla la revoca.
+Verificati offline il piano di installazione e 288 invii MCP. Su 449 prove, 441 superate e 8 saltate.
+Restano il banco e il permesso per la decisione sul singolo gruppo del task 1336.
+[Tabella dei controlli e riscontri](OUF_PERMESSI_COLLEGAMENTI_1425.md).
+
+## 1 gennaio 2027 - Task 1430, attesa dei lucchetti per i comandi manuali
+
+Estesa ai sei percorsi l'attesa della copia a freddo. Il limite è di 120 secondi per acquisizione.
+La copia manuale passa da `evento`. L'unità notturna continua a invocare direttamente `salva`.
+L'ordine resta `/srv` per la copia, poi sito, installazione A2 ed esecutore. La prima misura
+libera A2 prima di prenotare il sito. I certificati liberano A2 se il giornale TLS è occupato.
+La posta usa solo il lucchetto della salute. Uno spegnimento in corso ha precedenza sul piano di avvio.
+
+Le sei prove iniziali hanno riprodotto il problema. Superate 272 prove locali, più 10 della
+suite di rinnovo con una saltata su Windows. Tempo e contesa simulati. Nessuna prova sul sito.
+Secondo giro, 121 prove superate. La copia notturna attende il guardiano e il timer dei
+certificati esce con 75 durante un rilascio aperto. Solo la copia manuale attende su `/srv`.
+
+## 1 gennaio 2027 · Task 1445 · Porta dei cataloghi sulla macchina completa
+
+Il modello facoltativo espone i quattro valori di rete. Il kit proietta il catalogo nazionale
+e il profilo europeo CDM dopo il mirror. La VM isolata richiede la verifica locale della porta.
+Il collaudo e la salute distinguono la mancata risoluzione da una sospensione locale. La copia
+arresta la coppia dopo il timer e ne confronta le identità alla ripresa.
+
+Su Windows 430 prove superate su 432. Ripresa con successo la prova sul contratto Semantic
+nella copia indicata, resta esclusa la prova dei permessi POSIX. Verificata con simulazione
+la scomparsa dell’avviso al ritorno del DNS. Nessuna esecuzione su VM, Docker o rete.
+Il grafo e la sonda europei restano da confermare sul servizio.
+## 1 gennaio 2027 - Task 1446, recuperi
+
+Il campione lascia una chiave vuota e una data illeggibile. La prova richiede 25 righe
+visibili e una ferma, con riscontro della ricevuta THS. Per la seconda analisi verifica
+il diniego al lettore e due riletture dopo la revoca. Il promemoria si consulta una volta.
+Scambi simulati in locale. Restano da verificare sul banco il trasporto HUMAN e la revoca.
+
+## 2 gennaio 2027 - Task 1455, rilascio di un modulo senza runner
+
+Il custode firma la richiesta preparata da `aggiorna`, verifica il piano e deposita
+le impronte di apply e, se necessario, migrate. Il comando usa A2 e le ricevute
+del modulo. Le prove isolate con ZIP e firme Ed25519 coprono il cambio UDP e MCP,
+il rifiuto di materiali alterati, interruzioni durante il cambio e il ritorno automatico.
+Nessun servizio reale modificato. [Procedura](INSTALLARE_OUF.md#rilascio-locale-senza-runner).
+
+## 1 gennaio 2027 - Task 1456, produzione locale sul banco
+
+Il [confronto dei percorsi](OUF_PROVA_MACCHINA_1456.md) distingue la consegna di produzione
+senza runner dalle autorizzazioni del custode sintetico. Verificati offline modello, composizione
+con dati sintetici, certificato con due nomi e rifiuto della custodia automatica. Restano la prova
+su QEMU con custodia manuale e la verifica delle copie, escluse dall'installazione in modo locale.
+
+## 2 gennaio 2027 - Task 1459, custode sintetico su produzione locale
+
+Il [banco QEMU](OUF_PROVA_MACCHINA_1456.md) accetta la coppia sintetica di produzione solo con
+selezione esplicita e controlli di macchina, supporto e sito. Verificati offline anche il rifiuto
+delle incoerenze, la persona amministratrice, gli ingressi Caddy e il ciclo con motore simulato.
+Rettifica sulle copie del task 1456. Senza runner, salute installa il profilo con destinatario age.
+Restano da provare nel guest installazione, accesso THS, riavvii, stacco e collaudo.
+
+## 2 gennaio 2027 - Task 1472, ricerca esterna sul banco QEMU
+
+Il banco porta nel guest i due programmi di prova con cloud-init. Il catalogo parte alla comparsa di
+`/srv/ouf-lab/inbox/sito.json` e a ogni avvio. Il ponte del banco evita la sovrapposizione con il suo DNS.
+La prova offline copre modello, consegna simulata, guardie del laboratorio e conservazione del checkpoint.
+Per importare il kit v2 usare il clone pulito della sua revisione. Restano da verificare su Debian la porta
+privata, l'attesa, la scelta dalla scheda e la pubblicazione della proposta sintetica.

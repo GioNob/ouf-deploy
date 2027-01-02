@@ -13,29 +13,43 @@ import tempfile
 import zipfile
 
 SOURCE = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(SOURCE / "tools"))
-from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require, safe_path, sha
-from platform_restart.controller import receipt, stamp
+if not __package__:
+    sys.path.insert(0, str(SOURCE / "tools"))
+    __package__ = "platform_restart"
+from .profile import Held, canonical, custody, load_profile, private_dir, publication_temp, require, safe_path, safe_socket, sha
+from .controller import receipt, stamp
 
 UNIT = "ouf-platform-start.service"
 TEMPLATE = SOURCE / "ops/vps/systemd" / UNIT
 MODULES = ("__init__", "profile", "docker", "identity", "controller")
 
 
-def archive():
+def archive(*, recovery=False):
     result = io.BytesIO()
     with zipfile.ZipFile(result, "w") as delivery:
         files = {"__main__.py": SOURCE / "scripts/platform-restart.py"}
         files.update({f"platform_restart/{m}.py": SOURCE / f"tools/platform_restart/{m}.py" for m in MODULES})
-        for module in ("__init__", "contract", "frame", "public_output", "fingerprints"):
+        if recovery:
+            files["platform_restart/mirror.py"] = SOURCE / "tools/platform_restart/mirror.py"
+            files["platform_restart/renewal_state.py"] = SOURCE / "tools/site_profile/renewal_state.py"
+            files["platform_restart/recovery.py"] = SOURCE / "tools/platform_restart/recovery.py"
+        for module in ("__init__", "contract", "frame", "public_output", "fingerprints", "supervised_gate", "history", "messages"):
             files[f"module_release/{module}.py"] = SOURCE / f"tools/module_release/{module}.py"
+        # The installed zip runs with -I and cannot import the site's checkout.
+        for package in ("tools", "tools/site_profile", "tools/analysis_mandate_deploy", "tools/cert_autorenew"):
+            delivery.writestr(zipfile.ZipInfo(package+"/__init__.py"), b"")
+        for name in ("site_profile/expiry", "analysis_mandate_deploy/clock"):
+            files[f"tools/{name}.py"] = SOURCE / f"tools/{name}.py"
+        for name in ("trust", "authority", "model", "manager", "flow", "runtime", "adapters", "ack",
+                     "common", "identity", "issue", "certs", "stores", "java_tls", "site_profile"):
+            files[f"tools/cert_autorenew/{name}.py"] = SOURCE / f"tools/cert_autorenew/{name}.py"
         for member, path in files.items():
             delivery.writestr(zipfile.ZipInfo(member), path.read_bytes())
     return result.getvalue()
 
 
-def filehash(path):
-    custody(path)
+def filehash(path, *, publishing=None):
+    custody(path, publishing=publishing)
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -68,6 +82,18 @@ def checked_unit(meta):
 
 
 def publish(path, data, mode):
+    from .profile import publish_unit
+    publish_unit(path, dict(mode=mode, content=data.hex()), sha(data), len(data))
+
+
+def delivery_pending(dest, units):
+    # The unit is published last. A link pair is still in progress even
+    # though both the manifest and the unit already exist.
+    unit = units / UNIT
+    return not (dest / "installation.json").exists() or not unit.exists() or unit.lstat().st_nlink != 1
+
+
+def standalone_publish(path, data, mode):
     # Publish only complete bytes. Exact partial installs can be planned again.
     if path.exists():
         require(filehash(path) == sha(data), "INSTALL_TARGET_CHANGED")
@@ -125,12 +151,21 @@ def install_files(args, dest, commit, profile, cfg):
         require(not (dest.is_relative_to(directory) or Path(directory).is_relative_to(dest)
                      or unit_dir.is_relative_to(directory)), "OUTPUT_OVERLAPS_INSTALLATION")
     require(filehash(cfg["docker"]["path"]) == cfg["docker"]["sha256"], "DOCKER_HASH_CHANGED")
-    custody(cfg["dockerSocket"], stat.S_ISSOCK)
-    pyz = archive()
+    custody(safe_socket(cfg["dockerSocket"]), stat.S_ISSOCK)
+    pyz = archive(recovery="recovery" in cfg)
     meta = dict(commit=commit, unit=str(unit_path), systemctl=binary, systemctlSha256=filehash(binary),
                 python=python, pythonSha256=filehash(python), checksum=checksum, checksumSha256=filehash(checksum),
                 receipts=cfg["receipts"], incidents=cfg["incidents"], profileSha256=sha(profile), sourceSha256=sha(pyz))
+    if "recovery" in cfg:
+        meta["recovery"] = True
     unit = TEMPLATE.read_text(encoding="utf8")
+    if "recovery" in cfg and "generation" in cfg:
+        unit = unit.replace("ReadWritePaths=@RECEIPTS@", "ReadWritePaths=@RECEIPTS@ /opt/ouf-a2/state")
+    mirror = cfg.get("recovery", {}).get("ontopia")
+    if mirror:
+        meta["ontopia"] = mirror["root"]
+        unit = unit.replace("ReadWritePaths=@RECEIPTS@", "ReadWritePaths=" + mirror["root"] +
+                            "/ontopia-updates @RECEIPTS@")
     delays = cfg["bootRetryDelaysSeconds"]
     inventory = cfg["inventoryTimeoutSeconds"]
     # Two initial observations, then at most one new inventory per level retry.
@@ -138,7 +173,7 @@ def install_files(args, dest, commit, profile, cfg):
         (1 + len(delays)) * level["timeoutSeconds"] + sum(delays) + len(delays) * inventory
         for level in cfg["levels"])
     for key, value in dict(CHECKSUM=checksum, DEST=str(dest), PYTHON=python, PROFILE_SHA=sha(profile),
-                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT=str(boot_timeout)).items():
+                           RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], BOOT_TIMEOUT=str(boot_timeout + sum(delays))).items():
         unit = unit.replace(f"@{key}@", value)
     meta["unitSha256"] = sha(unit.encode())
     sums = "".join(f"{digest}  {path}\n" for path, digest in
@@ -147,12 +182,19 @@ def install_files(args, dest, commit, profile, cfg):
     files = {dest / "profile.json": profile, dest / "platform.pyz": pyz, dest / "boot.sha256": sums.encode(),
              dest / "installation.json": canonical(meta), unit_path: unit.encode()}
     custody(dest.parent, stat.S_ISDIR)
+    resumable = "recovery" in cfg
     if dest.exists():
         private_dir(dest)
-        require(set(dest.iterdir()) <= set(files), "INSTALL_DIRECTORY_IN_USE")
+        allowed = set(files)
+        if resumable:
+            allowed.update(publication_temp(path, sha(raw)) for path, raw in files.items())
+        require(set(dest.iterdir()) <= allowed, "INSTALL_DIRECTORY_IN_USE")
     state = {}
     for path, raw in files.items():
-        state[str(path)] = filehash(path) if os.path.lexists(path) else None
+        current = None
+        if os.path.lexists(path):
+            current = filehash(path, publishing=sha(raw)) if resumable else filehash(path)
+        state[str(path)] = current
         require(state[str(path)] in (None, sha(raw)), "INSTALL_TARGET_CHANGED")
     fragment = installed_fragment(binary)
     require(fragment in ("", str(unit_path)), "UNIT_NAME_IN_USE")
@@ -165,8 +207,9 @@ def install_files(args, dest, commit, profile, cfg):
         return dict(status="PLAN_READY", plan=plan, planSha256=digest)
     require(args.plan_sha256 == digest, "INSTALL_PLAN_CHANGED")
     dest.mkdir(mode=0o700, exist_ok=True)
+    write = publish if resumable else standalone_publish
     for path, raw in files.items():
-        publish(path, raw, 0o644 if path == unit_path else 0o600)
+        write(path, raw, 0o644 if path == unit_path else 0o600)
     systemctl(binary, "daemon-reload")
     checked_unit(meta)
     require(systemctl(binary, "is-enabled", UNIT, check=False) == "disabled", "UNIT_NOT_DISABLED")
@@ -185,13 +228,15 @@ def administer(args, dest, commit):
         systemctl(meta["systemctl"], "disable", UNIT)
         require(systemctl(meta["systemctl"], "is-enabled", UNIT, check=False) == "disabled", "DISABLE_UNCONFIRMED")
         return dict(status="DISABLED")
-    for path, expected in [(dest / "platform.pyz", sha(archive())), (dest / "boot.sha256", meta["bootBindingsSha256"]),
+    for path, expected in [(dest / "platform.pyz", sha(archive(recovery=meta.get("recovery", False)))), (dest / "boot.sha256", meta["bootBindingsSha256"]),
                            (meta["unit"], meta["unitSha256"]),
                            (meta["python"], meta["pythonSha256"]), (meta["checksum"], meta["checksumSha256"])]:
         require(filehash(path) == expected, "INSTALLED_FILE_CHANGED")
     profile = dest / "profile.json"
-    if args.mode == "enable":
+    if args.mode in ("enable", "verify"):
         require(filehash(profile) == meta["profileSha256"], "PROFILE_HASH_CHANGED")
+        if args.mode == "verify":
+            return dict(status="VERIFIED")
         require(args.receipt and re.fullmatch(r"apply-[0-9a-f]{32}\.json", args.receipt), "START_RECEIPT_REQUIRED")
         private_dir(meta["receipts"])
         proof = Path(meta["receipts"]) / args.receipt
@@ -247,6 +292,8 @@ if __name__ == "__main__":
     try:
         main()
     except (Held, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(canonical(dict(status="HELD", reason=str(error) if isinstance(error, Held) else "INSTALL_IO_FAILED")).decode(),
+        from .identity import messages
+        code = str(error) if isinstance(error, Held) else "INSTALL_IO_FAILED"
+        print(canonical(dict(status="HELD", reason=code, **messages.explain(code))).decode(),
               file=sys.stderr)
         sys.exit(1)

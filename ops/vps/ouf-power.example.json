@@ -6,7 +6,7 @@
     ["<IDENTITA>", "http", 8080, "/<PERCORSO>"],
     ["<GATEWAY>", "tcp", 9080],
     ["<MODULO>", "java", 8080, "/actuator/health/readiness"],
-    ["<SERVER>", "mcp", 8080, "/health/ready"],
+    ["<SERVER>", "mcp", 8081, "/health/ready"],
     ["<CHATBOT>", "healthy", 8080]
   ],
   "stopSeconds": 180,

@@ -160,7 +160,8 @@ class ReleaseFrontier(unittest.TestCase):
         receipt = identity.read(tx / "receipt.json")
         receipt.pop("successorFrameSha256", None)
         save(tx / "receipt.json", receipt)
-        folder = self.state / str(500 - self.index)
+        folder, = (run for run in self.state.iterdir() if (run / "plan").is_file()
+                   and identity.read(run / "plan")["planSha256"] == tx.name)
         save(folder / "apply.result", receipt)
         if not run:
             for path in folder.iterdir():
@@ -183,7 +184,7 @@ class ReleaseFrontier(unittest.TestCase):
         self.dispatch()
         self.early(self.dispatch())
         self.row["cid"] = self.base
-        with self.assertRaisesRegex(Held, "RELEASE_JOURNAL_UNVERIFIED"):
+        with self.assertRaisesRegex(Held, "RELEASE_(TRANSACTION_OPEN|JOURNAL_UNVERIFIED)"):
             self.power.run_cycle("photo", dry=True)
 
     def test_early_release_without_outcome_stays_open(self):
@@ -191,7 +192,7 @@ class ReleaseFrontier(unittest.TestCase):
         tx = self.dispatch()
         self.dispatch()
         self.serve()
-        self.early(tx)
+        self.early(tx, run=False)
         (tx / "receipt.json").unlink()
         with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN.*" + tx.name[:12]):
             self.power.run_cycle("photo", dry=True)

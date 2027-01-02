@@ -10,14 +10,17 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+if os.name != 'posix':
+    raise unittest.SkipTest('The staging script requires POSIX file locking (fcntl)')
+
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / 'stage-coordinated-provider-owner.py'
 if not SCRIPT.exists():
     ROOT = ROOT.parent
     SCRIPT = ROOT / 'scripts/stage-coordinated-provider-owner.py'
 SOURCE = ROOT / 'gateway-source'
-if not SOURCE.exists():
-    SOURCE = ROOT / 'coordinated-work'
+if os.environ.get('OUF_GATEWAY_SOURCE'):
+    SOURCE = Path(os.environ['OUF_GATEWAY_SOURCE'])
 spec = importlib.util.spec_from_file_location('stage', SCRIPT)
 stage = importlib.util.module_from_spec(spec); spec.loader.exec_module(stage)
 
@@ -32,6 +35,7 @@ def kernel():
 
 
 class BoundaryTest(unittest.TestCase):
+    @unittest.skipUnless(SOURCE.is_dir(), 'Use the pinned gateway-source checkout or set OUF_GATEWAY_SOURCE')
     def test_exact_reviewed_source_closure(self):
         for name, expected in stage.SOURCE_HASHES.items():
             self.assertEqual(stage.digest((SOURCE / name).read_bytes()), expected, name)

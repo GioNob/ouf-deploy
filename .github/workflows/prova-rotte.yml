@@ -1,0 +1,54 @@
+name: Tutte le rotte vere su APISIX vero
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/prova-rotte.yml
+      - tests/integration/prova_rotte.py
+      - tests/integration/prova-generale.json
+      - tests/test_gateway_release.py
+      - tools/site_profile/foundation.py
+      - tools/privileged_executor/gateway_*.py
+      - tools/chatbot_file_cohort/assets/apisix/**
+
+permissions:
+  contents: read
+
+env:
+  APISIX: apache/apisix@sha256:51bb7b7fcd4162bec53f276c5a9b7b93d5de55723586842becb3e5f165fc0281
+  ETCD: quay.io/coreos/etcd:v3.5.17
+
+jobs:
+  rotte:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # The Gateway of the one version list: gateway_policy.ROUTES must declare its selectors.
+      - id: distinta
+        run: |
+          set -eu
+          ref=$(jq -er '.runs.gateway[1]' tests/integration/prova-generale.json)
+          [[ "$ref" =~ ^[a-f0-9]{40}$ ]]
+          echo "gateway=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.distinta.outputs.gateway }}
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Ogni rotta accettata e riletta uguale
+        run: |
+          set -eu
+          python3 -m pip install -q --disable-pip-version-check pyyaml jsonschema
+          OUF_GATEWAY_SOURCE="$PWD/.pairwise/gateway" PYTHONPATH=tests:tools:. python3 -B -m unittest \
+            test_gateway_release.PublishedGateway.test_mcp_reject_cleartext \
+            test_gateway_release.PublishedGateway.test_real_bundle_through_first_install \
+            test_gateway_release.PublishedGateway.test_version_cannot_change_existing_grants \
+            test_gateway_release.PublishedGateway.test_open_data_and_private_versions_fail_closed
+          for image in "$APISIX" "$ETCD"; do
+            docker pull -q "$image" || { sleep 20; docker pull -q "$image"; }
+          done
+          OUF_GATEWAY_SOURCE="$PWD/.pairwise/gateway" python3 -B tests/integration/prova_rotte.py "$APISIX" "$ETCD"

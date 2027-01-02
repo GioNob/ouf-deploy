@@ -1,9 +1,15 @@
 import hashlib
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
 from time import monotonic
+
+
+def overlap_time(now):
+    """Time source for the three overlap deadlines, independent of TLS validity."""
+    return now
 
 
 class Held(Exception):
@@ -17,6 +23,27 @@ def need(ok, reason):
 
 def reason(error):
     return str(error) if isinstance(error, Held) else type(error).__name__
+
+
+def valid_code(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", value) is not None
+
+
+def storage_reason(error):
+    # Never serialize an exception message, command or stderr. Held labels
+    # are supplied by the checks, including three fixed lowercase role names.
+    code = getattr(error, "storage_check", None)
+    if valid_code(code):
+        return code
+    if isinstance(error, Held):
+        label = str(error).upper()
+        if valid_code(label):
+            return label
+    if isinstance(error, KeyboardInterrupt):
+        return "STORAGE_INTERRUPTED"
+    if isinstance(error, OSError):
+        return "STORAGE_FILE_IO"
+    return "STORAGE_CYCLE"
 
 
 def inode(info):

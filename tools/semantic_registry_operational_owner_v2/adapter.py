@@ -1,20 +1,81 @@
-"""Actual existing-IAM transport and atomic publisher; no credential provisioning."""
+"""Actual existing-IAM transport and atomic publisher; no credential provisioning.
+
+The sealed dependency closure stops on any refusal. This adapter only decides
+WHICH failure it was, temporary or refused; core decides when to ask again.
+"""
+from contextlib import contextmanager
 import copy
 import hashlib
+import http.client
+import os
+import re
 import ssl
+import stat
+import urllib.parse
 from pathlib import Path
-from .core import require, NotSubmitted, number
+from .core import require, Denied, Rejected, Unavailable, number
 from .guard import InstalledGuard, protected_file
 from .store import Store
-from tools.semantic_policy_token_owner.producer import Binding, CredentialFile, HttpsGrant, AtomicTokenFile, token_response
-from tools.semantic_policy_token_owner.iam_admission import IamProfile, PinnedIamOpener, OnlineIamAdmission
-from tools.semantic_lease_recovery.bounded_recovery import Temporary
+from tools.semantic_policy_token_owner.producer import (Binding, CredentialFile, HttpsGrant, AtomicTokenFile,
+                                                       protected_directory, token_response)
+from tools.semantic_policy_token_owner.iam_admission import (IamProfile, PinnedIamOpener, OnlineIamAdmission,
+                                                             _Connection, _Deadline, _Response)
+from tools.semantic_lease_recovery.bounded_recovery import Permanent, Temporary
+
+
+class IamTransport(PinnedIamOpener):
+    """Same pinned peer, hostname, CA and deadline; failures are told apart.
+
+    4xx and redirects: the IAM understood and refused. 408, 425, 429, 5xx, a
+    reply that is not JSON, or a broken connection: the IAM is not answering now.
+    `failure` is a fixed code for the public status, never a message.
+    """
+    failure=None;turn=0
+
+    def unavailable(self,reason,retry_after=0):
+        self.failure=reason;return Temporary('SERVICE_UNAVAILABLE',retry_after=retry_after)
+
+    def refused(self,reason):
+        self.failure=reason;return Permanent('PERMANENT_FAILURE')
+
+    def open(self,request,timeout):
+        self.failure=None;self.trust_digest();p=self.profile;url=request.full_url;method=request.get_method()
+        require((url==p.issuer+'/.well-known/openid-configuration' and method=='GET' and request.data is None)
+                or (url in(p.token_endpoint,p.introspection_endpoint) and method=='POST'),'EXACT_IAM_REQUEST_REQUIRED')
+        parts=urllib.parse.urlsplit(url);deadline=_Deadline(self.clock,timeout)
+        address=p.peer_addresses[self.turn%len(p.peer_addresses)]
+        connection=_Connection(parts.hostname,parts.port or 443,address,self.context,deadline);response=None
+        try:
+            connection.connect()
+            headers={'Host':parts.netloc,'Accept':'application/json','Connection':'close'}
+            if method=='POST':headers['Content-Type']='application/x-www-form-urlencoded'
+            connection.request(method,parts.path,body=request.data,headers=headers)
+            response=connection.getresponse();deadline.remaining();code=response.status
+            if code!=200:
+                if 300<=code<500 and code not in(408,425,429):raise self.refused('IAM_REFUSED_HTTP_'+str(code))
+                wait=response.getheader('Retry-After','').strip()
+                raise self.unavailable('IAM_UNAVAILABLE_HTTP_'+str(code),int(wait) if re.fullmatch('[0-9]{1,9}',wait) else 0)
+            if response.getheader('Content-Type','').split(';',1)[0].strip().lower()!='application/json':
+                raise self.unavailable('IAM_REPLY_IS_NOT_JSON')
+            return _Response(connection,response,deadline,False)
+        except BaseException as error:
+            try:
+                if response is not None:response.close()
+            finally:connection.close()
+            if isinstance(error,ssl.SSLCertVerificationError):raise self.refused('IAM_CERTIFICATE_NOT_TRUSTED') from None
+            if isinstance(error,(OSError,http.client.HTTPException)):
+                self.turn+=1 # A later attempt may use another approved address.
+                raise self.unavailable('IAM_UNREACHABLE') from None
+            raise
 
 
 class ExpiryAdmission(OnlineIamAdmission):
     """Retain only exp after the unchanged online validator accepts the response."""
-    def __init__(self,*args,**kwargs):
-        super().__init__(*args,**kwargs);self.response_expiry=None;self.verified_expiry=None
+    def __init__(self,profile,credential,transport,clock):
+        # The sealed constructor accepts only its own exact transport class.
+        require(type(transport) is IamTransport and transport.profile==profile,'PINNED_IAM_TRANSPORT_REQUIRED')
+        super().__init__(profile,credential,PinnedIamOpener(profile,clock,context=transport.context),clock)
+        self.transport=transport;self.response_expiry=None;self.verified_expiry=None
 
     def request(self,url,deadline,data=None):
         value=super().request(url,deadline,data)
@@ -44,11 +105,34 @@ class NativeAdapter:
         require(type(ca) is dict and set(ca)=={'path','sha256'},'EXACT_OPERATIONAL_PUBLIC_CA_BINDING_REQUIRED')
         ca_raw=protected_file(ca['path'],4194304,expected=ca['sha256'],modes=(0o400,0o440,0o444,0o600,0o640,0o644))
         context=ssl.create_default_context(cadata=ca_raw.decode('ascii'))
-        self.transport=PinnedIamOpener(self.profile,self.pair_clock,context=context)
+        self.transport=IamTransport(self.profile,self.pair_clock,context=context)
         require(self.transport.trust_digest()==inputs['tlsTrustHash'],'EXISTING_IAM_CA_TRUST_CHANGED')
         self.grant_transport=HttpsGrant(self.pair_clock,opener=self.transport)
         self.admission=ExpiryAdmission(self.profile,self.credential,self.transport,self.pair_clock)
         self.writer=AtomicTokenFile(self.binding);self.pending=None
+        self.remove_unfinished()
+
+    def remove_unfinished(self):
+        """A killed writer leaves a private temporary that no consumer reads.
+
+        Both lifetime locks are held, so nobody is writing it; while it exists
+        the sealed publisher refuses the directory, and would do so forever.
+        """
+        self.store.assert_invocation();b=self.binding
+        with protected_directory(b.output_directory,gid=b.output_gid,mode=0o750) as directory:
+            for name in os.listdir(directory):
+                if re.fullmatch('[.]token-[0-9a-f]{32}',name) is None:continue
+                info=os.stat(name,dir_fd=directory,follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid==0 and info.st_nlink==1,'OWN_UNFINISHED_TOKEN_REQUIRED')
+                os.unlink(name,dir_fd=directory);os.fsync(directory)
+
+    @contextmanager
+    def outcomes(self):
+        """Translate the sealed closure's failures into the two that core knows."""
+        self.transport.failure=None
+        try:yield
+        except Temporary as error:raise Unavailable(self.transport.failure or error.code,error.retry_after) from None
+        except Permanent as error:raise Rejected(self.transport.failure or error.code) from None
 
     def authority_guard(self):
         self.owner.guard();self.store.assert_invocation()
@@ -57,22 +141,18 @@ class NativeAdapter:
 
     def guard(self):
         self.authority_guard()
-        self.writer.check_custody()
+        try:self.writer.check_custody()
+        except Permanent:raise Denied('TOKEN_OUTPUT_CUSTODY_CHANGED') from None
 
     def grant_and_admit(self,deadline):
         self.guard();self.pending=None
-        try:self.admission.prepare(deadline)
-        except Temporary as error:
-            # Discovery is a GET. No grant transport has been called.
-            raise NotSubmitted() from error
-        secret=self.credential.read();self.guard()
-        _,wall,mono=self.clock()
-        try:response=self.grant_transport.request(self.binding,secret,deadline)
-        except Temporary as error:
-            if error.no_effect is True:raise NotSubmitted() from error
-            raise
-        token,seconds=token_response(response,self.binding)
-        self.admission.admit(token,mono+seconds,deadline)
+        with self.outcomes():
+            self.admission.prepare(deadline)
+            secret=self.credential.read();self.guard()
+            _,wall,mono=self.clock()
+            response=self.grant_transport.request(self.binding,secret,deadline)
+            token,seconds=token_response(response,self.binding)
+            self.admission.admit(token,mono+seconds,deadline)
         expiry=min(wall+seconds,self.admission.verified_expiry)
         self.guard()
         require(number(expiry),'VERIFIED_OPERATIONAL_TOKEN_WINDOW_REQUIRED')
@@ -90,22 +170,15 @@ class NativeAdapter:
             # check must not reject the publisher's own in-flight temporary.
             # Authority, source, credentials, fence and ledger stay checked.
             self.authority_guard();_,wall,mono=self.clock()
-            require(value['startedWall']<=wall and value['startedMono']<=mono<value['deadline']
-                    and min(value['expiresWall']-wall,value['expiresMono']-mono)>=self.binding.minimum_remaining,
-                    'CURRENT_TOKEN_PUBLICATION_WINDOW_REQUIRED')
-        before_replace();self.writer.publish(token,before_replace)
+            if not (value['startedWall']<=wall and value['startedMono']<=mono<value['deadline']
+                    and min(value['expiresWall']-wall,value['expiresMono']-mono)>=self.binding.minimum_remaining):
+                raise Unavailable('TOKEN_PUBLICATION_WINDOW_ELAPSED')
+        before_replace()
+        with self.outcomes():self.writer.publish(token,before_replace)
 
-    def verify_publication(self,token_hash):
+    def published(self):
+        """Hash of the complete token now on disk, or None. Core compares it with its ledger."""
         self.guard()
-        path=Path(self.binding.output_directory)/self.binding.output_member
-        protected_file(path,16384,expected=token_hash,modes=(0o440,))
-
-    def readmit_existing(self,token_hash):
-        self.guard();row=self.store.read();_,wall,mono=self.clock()
-        require(row['tokenHash']==token_hash and row['tokenExpiresWall']>wall,'EXACT_CURRENT_PUBLICATION_FOR_READMISSION_REQUIRED')
-        raw=protected_file(Path(self.binding.output_directory)/self.binding.output_member,16384,expected=token_hash,modes=(0o440,))
-        token=raw.decode('ascii');deadline=mono+self.owner.configuration['policy']['attempt_timeout_seconds']
-        self.admission.prepare(deadline)
-        self.admission.admit(token,mono+row['tokenExpiresWall']-wall,deadline)
-        self.verify_publication(token_hash)
-        return min(self.admission.verified_expiry,row['tokenExpiresWall'])
+        try:raw=protected_file(Path(self.binding.output_directory)/self.binding.output_member,16384,modes=(0o440,))
+        except FileNotFoundError:return None
+        return hashlib.sha256(raw).hexdigest()

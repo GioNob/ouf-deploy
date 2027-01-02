@@ -7,33 +7,58 @@ import sys
 
 sys.dont_write_bytecode = True
 ROOT = Path("/opt/ouf-a2")
+
+
+def busy():
+    # Only the two pre-dispatch flock calls can promise that no claim was used.
+    print("A2_LOCK_BUSY")
+    sys.exit(75)
+
+
 if __name__ == "__main__":
     # Hold the shared installation lock until process exit, including all imports.
     import fcntl
     try:
         installation = os.open(ROOT.parent, os.O_DIRECTORY)
         fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        busy()
     except OSError:
-        sys.exit("INSTALLATION_LOCK_UNAVAILABLE")
+        sys.exit("INSTALLATION_LOCK_UNAVAILABLE — Installazione A2 occupata o inaccessibile. Attendere e verificare i permessi.")
 sys.path.insert(0, str(ROOT / "lib"))
 from mandate import Held, authorize, github_reader, need, validate
 from store import trusted
-from pipeline import Cutover, adopt_cli, complete_policy, install_cert_renewal, prepare_entry_environment
+from store import complete_policy, install_cert_renewal, prepare_entry_environment
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import dispatch_gateway
 from vertical_mock_admin import OPERATION, VerticalMockAdmin
-from source_api_quota import execute as quota
+
+
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
+    if (req.get("phase") in ("rollback", "return") or req.get("direction") in ("return", "compensate")
+            and req.get("phase") != "plan") and (state / "d213-active").exists():
+        from store import save
+        save(state / "d213-active", None, replace=True)
+    if req.get("operation") == "d213-databases":
+        import d213
+        return d213.execute(cfg, state, req, review)
     if req.get("operation") in ("module-install", "seaweedfs-cert-renewal"):
         return ModuleInstall(cfg, state, req).execute(review) if req["operation"] == "module-install" else install_cert_renewal(req, review, ROOT, trusted)
     if req.get("operation") == "semantic-database-migration":
+        from pipeline import Cutover
         return Cutover(cfg, state, req).database_operation(review)
     if req.get("operation") == "module-release":
         return ModuleRelease(cfg, state, req).execute(review)
     if req.get("operation") in ("gateway-release", "apisix-runtime-key"):
         return dispatch_gateway(cfg, state, req, review, token)
-    return quota(cfg, state, req, review) if req.get("operation") == "source-api-quota" else (VerticalMockAdmin(cfg, req) if req.get("operation") == OPERATION else Cutover(cfg, state, req, source_get)).execute(review)
+    if req.get("operation") == "source-api-quota":
+        from source_api_quota import execute
+        return execute(cfg, state, req, review)
+    if req.get("operation") == OPERATION:
+        return VerticalMockAdmin(cfg, req).execute(review)
+    from pipeline import Cutover
+    return Cutover(cfg, state, req, source_get).execute(review)
 
 
 def main():
@@ -42,6 +67,7 @@ def main():
     prepare_entry_environment()
     # The runner sudoers rule permits only the argument-free dispatch.
     if len(sys.argv) != 1:
+        from pipeline import adopt_cli
         return adopt_cli(ROOT, sys.argv[1:])
     cfg = complete_policy(ROOT)
     raw = sys.stdin.buffer.read(8193)
@@ -51,7 +77,10 @@ def main():
     req = envelope["request"]
     validate(req, cfg)
     with trusted(ROOT / "lock", private=True).open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            busy()
         token = envelope["token"]
         source_get = None
         image_key = "nextSuccessorImage" if req.get("release") == "next" else "successorImage"
@@ -81,5 +110,9 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         # Neither arbitrary API responses nor subprocess diagnostics are public.
-        print(public_error(error), file=sys.stderr)
+        from module_release import messages
+        diagnostic = public_error(error)
+        print(diagnostic, file=sys.stderr)
+        code = "INSTALLATION_LOCK_UNAVAILABLE" if isinstance(error, BlockingIOError) else diagnostic
+        print(messages.describe(code), file=sys.stderr)
         sys.exit(1)

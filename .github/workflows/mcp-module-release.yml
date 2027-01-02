@@ -75,7 +75,7 @@ jobs:
     name: plan ${{ needs.intent.outputs.digest }}
     needs: intent
     if: inputs.return_plan == '' && inputs.retention_plan == ''
-    runs-on: &vps [self-hosted, Linux, X64, ouf-vps-test]
+    runs-on: &vps [self-hosted, Linux, X64, "${{ vars.OUF_RUNNER_LABEL }}"]
     permissions: {contents: read, actions: read, deployments: read}
     timeout-minutes: 40
     env:

@@ -1,0 +1,97 @@
+{
+ "bundleId": "d213-2d82c02f9a8d82635b636966",
+ "capabilities": [
+  {
+   "allowedActors": [
+    "HUMAN",
+    "SERVICE"
+   ],
+   "capabilityId": "datalake.write",
+   "operation": "READ",
+   "requiredScope": "datalake.write"
+  },
+  {
+   "allowedActors": [
+    "HUMAN",
+    "SERVICE"
+   ],
+   "capabilityId": "ouf.onboarding.configuration.read",
+   "operation": "READ",
+   "requiredScope": "ouf.onboarding.configuration.read"
+  },
+  {
+   "allowedActors": [
+    "HUMAN",
+    "SERVICE"
+   ],
+   "capabilityId": "ouf.semantic.read",
+   "operation": "READ",
+   "requiredScope": "ouf.semantic.read"
+  }
+ ],
+ "grants": [
+  {
+   "capabilityId": "ouf.onboarding.configuration.read",
+   "constraints": {
+    "allowedDataLabels": [],
+    "allowedDetailLevels": [],
+    "effect": "ALLOW",
+    "externalRoleRef": null,
+    "maxAuthenticationAgeSeconds": null,
+    "requiredAcr": null,
+    "requiredAmr": [],
+    "resourceAttributes": {
+     "Zeta": "città \\u001b",
+     "alfa": "\u001b",
+     "": "a",
+     "😀": "b"
+    },
+    "resourceId": null,
+    "resourceType": "published-configuration"
+   },
+   "grantId": "d213-ingestion-ouf.onboarding.configuration.read",
+   "organizationId": null,
+   "servicePrincipalId": "app-ingestion",
+   "subjectId": null,
+   "tenantId": "city",
+   "validFrom": "2032-01-01T12:00:00Z",
+   "validUntil": "UNTIL_REVOKED"
+  },
+  {
+   "capabilityId": "datalake.write",
+   "constraints": {
+    "allowedDataLabels": [],
+    "allowedDetailLevels": [],
+    "effect": "ALLOW",
+    "externalRoleRef": null,
+    "maxAuthenticationAgeSeconds": null,
+    "requiredAcr": null,
+    "requiredAmr": [],
+    "resourceAttributes": {
+     "module": "UDP"
+    },
+    "resourceId": null,
+    "resourceType": "ingestion-intake"
+   },
+   "grantId": "d213-ingestion-datalake.write",
+   "organizationId": null,
+   "servicePrincipalId": "app-ingestion",
+   "subjectId": null,
+   "tenantId": "city",
+   "validFrom": "2032-01-01T12:00:00Z",
+   "validUntil": "UNTIL_REVOKED"
+  },
+  {
+   "capabilityId": "ouf.semantic.read",
+   "grantId": "d213-ingestion-ouf.semantic.read",
+   "organizationId": null,
+   "servicePrincipalId": "app-ingestion",
+   "subjectId": null,
+   "tenantId": "city",
+   "validFrom": "2032-01-01T11:00:00.000000000-01:00",
+   "validUntil": "UNTIL_REVOKED"
+  }
+ ],
+ "publishedAt": "2032-01-01T12:00:00Z",
+ "version": 2
+}

@@ -33,6 +33,12 @@ def flyway_checksum(raw):
     return value if value < 2**31 else value-2**32
 
 
+def migration_version(name):
+    match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql', name)
+    require(match is not None, 'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
+    return match[1].replace('_','.')
+
+
 def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", source=None):
     """Reconcile the executable and its manifest class path as one inventory."""
     rows = []
@@ -42,20 +48,18 @@ def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", so
         require(inventory.found == inventory.paths, 'BOUNDED_PACKAGED_MIGRATIONS_REQUIRED')
         for member, payload in inventory.members:
             name = member.filename.split('/')[-1]
-            match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql',name)
-            require(match is not None,
-                    'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
+            version = migration_version(name)
             raw = archive.read(member) if payload is None else payload
             if scripts is not None:
                 scripts[name] = raw
-            rows.append({'version':match[1].replace('_','.'),'script':name,'type':'SQL',
+            rows.append({'version':version,'script':name,'type':'SQL',
                          'checksum':flyway_checksum(raw),'success':True})
     rows.sort(key=lambda r:tuple(int(v) for v in r['version'].split('.')))
     require(len({version_key(r['version']) for r in rows}) == len(rows), 'DUPLICATE_MIGRATION_VERSION_DENIED')
     return rows
 
 
-def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
+def inventory(doc, *, scripts=None, locations="classpath:db/migration", jar_digest=None):
     origin = jar_name(doc["Config"]["Cmd"])
     with ExitStack() as stack:
         flags = os.O_RDONLY | os.O_DIRECTORY
@@ -71,6 +75,10 @@ def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
         source = (app, origin)
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_JAR_BYTES, "FLYWAY_JAR_UNPROVEN")
+        if jar_digest is not None:
+            from .contract import checksum
+            jar_digest.append(checksum(jar))
+            jar.seek(0)
         return java_migrations(jar, scripts=scripts, locations=locations, source=source)
 
 
@@ -78,7 +86,7 @@ def canonical_property(name):
     return re.sub(r"[._-]", "", name).lower()
 
 
-def check_application_json(raw, binding):
+def check_application_json(raw, binding, values=None):
     """Check Spring's nested and dotted properties without exporting keys or values."""
     denied = "FLYWAY_DATASOURCE_UNPROVEN"
 
@@ -105,7 +113,7 @@ def check_application_json(raw, binding):
     try:
         obj = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
         require(isinstance(obj, dict), denied)
-        walk(obj, "")
+        return checked_spring_properties(obj, binding, values, walk)
     except (ValueError, RecursionError):
         raise Held(denied) from None
 
@@ -117,10 +125,10 @@ def datasource(binding, config, *, predecessor):
     options = jvm_options(values, config["Cmd"])
     allowed = location_keys(binding, config["Env"], values, predecessor)
     args = config["Cmd"]
-    if binding.get("effectiveDatasource") == "profile-env":
+    if binding.get("effectiveDatasource") == "profile-env" or pinned_peer(binding, values):
         allowed.update(("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_APPLICATION_JSON"))
         if "SPRING_APPLICATION_JSON" in values:
-            check_application_json(values["SPRING_APPLICATION_JSON"], binding)
+            check_application_json(values["SPRING_APPLICATION_JSON"], binding, values)
         if values.get("SPRING_FLYWAY_ENABLED") in (("true", "false") if predecessor else ("true",)):
             allowed.add("SPRING_FLYWAY_ENABLED")
         if predecessor:
@@ -151,27 +159,27 @@ def datasource(binding, config, *, predecessor):
             and values.get("SPRING_DATASOURCE_URL", jdbc) == jdbc
             and values.get("SPRING_DATASOURCE_USERNAME", user) == user, "FLYWAY_DATASOURCE_UNPROVEN")
     url = urlsplit(jdbc[5:])
-    require(url.query in ("", "currentSchema=" + binding["schema"]) and not url.fragment and not url.username
+    require(valid_query(binding, url.query) and not url.fragment and not url.username
             and not url.password and matches(r"/[a-z_][a-z0-9_]{0,62}", url.path)
             and binding.get("database", url.path[1:]) == url.path[1:], "FLYWAY_DATASOURCE_UNPROVEN")
     return url, user
 
 
-def observe(rt, candidate, *, predecessor=False):
-    binding = rt.p["migration"].get("flyway")
+def observe(rt, candidate, *, predecessor=False, binding=None, observer=None):
+    binding = binding or rt.p["migration"].get("flyway")
     if binding is None:
         require(rt.p["module"] == "onboarding" and rt.flyway_peer, "FLYWAY_BINDING_UNPROVEN")
         binding = dict(rt.flyway_peer, urlEnv="OUF_ONB_DB_URL", userEnv="OUF_ONB_DB_USER", schema="ouf_onboarding")
-    url, user = datasource(binding, candidate["Config"], predecessor=predecessor)
+    url, user, observer = reader(binding, candidate["Config"], predecessor, observer)
     pg = rt.inspect(binding["postgresCid"])
     nets = {ep["NetworkID"] for ep in candidate["NetworkSettings"]["Networks"].values()}
     require(pg["Id"] == binding["postgresCid"] and pg["State"]["Running"] and any(
         ep["NetworkID"] in nets and url.hostname in
         [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or [])]
         for ep in pg["NetworkSettings"]["Networks"].values()), "FLYWAY_POSTGRES_CHANGED")
-    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", pg["Id"],
+    args = ["/usr/bin/docker", "--host", "unix://" + rt.p["dockerSocket"], "exec", "-i", *(["-u", "postgres"] if observer == "postgres" else []), pg["Id"],
             "psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
-            "-v", "schema=" + binding["schema"], "-U", user, "-d", url.path[1:]]
+            "-v", "schema=" + binding["schema"], "-U", observer or user, "-d", url.path[1:]]
     result = subprocess.run(args, input=SQL.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and 0 < len(result.stdout) <= 1 << 20, "FLYWAY_READ_FAILED")
     facts = json.loads(result.stdout)
@@ -188,13 +196,16 @@ def baseline(current):
 
 
 def checkpoint(rt, candidate):
-    expected = reviewed_inventory(candidate, rt.p["migration"].get("flyway", {}))
+    jars = [] if rt.p.get("sameSchema") and rt.p["module"] == "semantic" else None
+    expected = reviewed_inventory(candidate, rt.p["migration"].get("flyway", {}), jar_digest=jars)
     current = observe(rt, candidate)
     rows = current["history"]
     sql = [r for r in rows if r["type"] == "SQL"]
     require(sql == expected[:len(sql)], "FLYWAY_BASELINE_CHANGED")
     pending = expected[len(sql):]
     proof = {**baseline(current), "after": digest(rows + pending)}
+    if jars is not None:
+        proof["jarSha256"], = jars
     if "flyway" in rt.p["migration"]:
         proof["pending"] = pending
     return proof
@@ -366,11 +377,15 @@ class MigrationInventory:
             before = len(self.members)
             with archive.open(member) as stream:
                 graph[name] = self.dependency(stream, member.file_size, name)
-            referenced.update(graph[name])
             if len(self.members) != before:
                 contributors.add(name)
+        # References resolve only inside this ZIP. Libraries still name versions that
+        # the build replaced: an entry that is not there cannot bring migrations.
+        for name in graph:
+            graph[name] &= graph.keys()
+            referenced.update(graph[name])
         # Retain the existing prohibition on implicit extra Boot resources.
-        require(contributors <= referenced <= graph.keys(), "FLYWAY_INVENTORY_CHANGED")
+        require(contributors <= referenced, "FLYWAY_INVENTORY_CHANGED")
         if referenced:
             check_cycles(graph)
 
@@ -409,8 +424,9 @@ def version_key(version):
     return tuple(parts)
 
 
-def reviewed_inventory(candidate, binding):
-    rows = inventory(candidate, locations=binding.get("locations", "classpath:db/migration"))
+def reviewed_inventory(candidate, binding, *, jar_digest=None):
+    options = {} if jar_digest is None else dict(jar_digest=jar_digest)
+    rows = inventory(candidate, locations=binding.get("locations", "classpath:db/migration"), **options)
     if "expectedTail" in binding:
         tail = binding["expectedTail"]
         require(isinstance(tail, list) and 0 < len(tail) <= len(rows), "FLYWAY_INVENTORY_CHANGED")
@@ -420,3 +436,57 @@ def reviewed_inventory(candidate, binding):
                     type(pin["checksum"]) is int and pin["checksum"] == row["checksum"]),
                     "FLYWAY_INVENTORY_CHANGED")
     return rows
+
+
+def valid_query(binding, query):
+    schema = "currentSchema=" + binding["schema"]
+    if binding.get("generationPeer"):
+        return query in ("sslmode=verify-full", schema + "&sslmode=verify-full")
+    return query in ("", schema, "sslmode=verify-full", schema + "&sslmode=verify-full")
+
+
+def spring_properties(binding, values):
+    url = values[binding["urlEnv"]]
+    user = values[binding["userEnv"]]
+    # In file mode all three properties are exact configtree leaves.
+    key = binding.get("passwordEnv", binding["urlEnv"][:-3] + "PASSWORD")
+    files = binding.get("passwordFiles", False)
+    require(type(files) is bool and files == (key not in values), "FLYWAY_DATASOURCE_UNPROVEN")
+    auth = {} if files else {"password": values[key]}
+    pool = {"jdbc-url": url, "username": user, **auth}
+    return {"datasource": dict(url=url, username=user, hikari=pool, **auth),
+            "flyway": dict(url=url, user=user, **auth)}
+
+
+def checked_spring_properties(obj, binding, values, walk):
+    # A subsequent ordinary release may inherit exactly the two generated
+    # sections. All other JSON, including dotted aliases, follows the old rules.
+    spring = obj.get("spring")
+    pinned = bool(values and isinstance(spring, dict) and spring.keys() >= {"datasource", "flyway"})
+    if pinned:
+        url = values.get(binding["urlEnv"], "")
+        require("sslmode=verify-full" in url.partition("?")[2].split("&")
+                and binding["userEnv"] in values, "FLYWAY_DATASOURCE_UNPROVEN")
+        for key, expected in spring_properties(binding, values).items():
+            require(spring.pop(key) == expected, "FLYWAY_DATASOURCE_UNPROVEN")
+    walk(obj, "")
+    return obj, pinned
+
+
+def pinned_peer(binding, values):
+    raw = values.get("SPRING_APPLICATION_JSON")
+    if not raw or "sslmode=verify-full" not in values.get(binding["urlEnv"], "").partition("?")[2].split("&"):
+        return False
+    # Reject duplicates, aliases and any partial or altered pin first.
+    _, pinned = check_application_json(raw, binding, values)
+    return pinned
+
+
+def reader(binding, config, predecessor, observer):
+    url, user = datasource(binding, config, predecessor=predecessor)
+    values = dict(item.split("=", 1) for item in config["Env"] if "=" in item)
+    if observer is None and pinned_peer(binding, values):
+        # The dedicated cluster permits only postgres via local peer. SQL
+        # remains the fixed read-only history query on the bound CID.
+        observer = "postgres"
+    return url, user, observer

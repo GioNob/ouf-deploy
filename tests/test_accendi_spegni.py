@@ -88,9 +88,6 @@ class FakeDocker:
         row = self.rows[step["containerName"]]
         return (row["startedAt"], row["pid"]), "application" if row["opened"] else "armed"
 
-    def java_started(self, cid, since, deadline):
-        return self.find(cid)["opened"]
-
     def postgres_ready(self, cid, port, deadline):
         return self.find(cid)["running"]
 
@@ -515,6 +512,19 @@ class PowerTests(unittest.TestCase):
         self.assertLessEqual(self.now, self.cfg["runSeconds"])
         self.system.change.assert_not_called()
 
+    def test_storage_network_survives_power_cycle(self):
+        row = self.docker.rows["demo-udp"]
+        binding = dict(live="10.8.0.63", static="10.8.0.63")
+        row["networks"]["files"] = binding
+        self.run_cycle("stop")
+        binding["live"] = None
+        del row["networks"]["files"]
+        with self.assertRaises(Held):
+            self.run_cycle("start")
+        row["networks"]["files"] = binding
+        self.run_cycle("start")
+        self.assertEqual(binding["live"], "10.8.0.63")
+
     def test_stable_network_only_and_oom(self):
         self.run_cycle("stop")
         row = self.docker.rows["demo-udp"]
@@ -590,7 +600,9 @@ class PowerTests(unittest.TestCase):
             stack.enter_context(patch.object(power.os, "geteuid", create=True, return_value=0))
             stack.enter_context(patch.object(power.os, "umask"))
             stack.enter_context(patch.object(power.os, "O_DIRECTORY", create=True, new=0))
-            stack.enter_context(patch.object(power.os, "open", return_value=7))
+            real_open = power.os.open
+            stack.enter_context(patch.object(power.os, "open", side_effect=lambda path, *a, **kw:
+                                7 if path == power.ROOT else real_open(path, *a, **kw)))
             stack.enter_context(patch.object(power.os, "close"))
             for key in ("custody", "private_dir", "checked"):
                 stack.enter_context(patch.object(power, key))
@@ -632,7 +644,9 @@ class PowerTests(unittest.TestCase):
             stack.enter_context(patch.object(power.os, "geteuid", create=True, return_value=0))
             stack.enter_context(patch.object(power.os, "umask"))
             stack.enter_context(patch.object(power.os, "O_DIRECTORY", create=True, new=0))
-            stack.enter_context(patch.object(power.os, "open", return_value=7))
+            real_open = power.os.open
+            stack.enter_context(patch.object(power.os, "open", side_effect=lambda path, *a, **kw:
+                                7 if path == power.ROOT else real_open(path, *a, **kw)))
             stack.enter_context(patch.object(power.os, "close"))
             for key in ("custody", "private_dir", "checked", "daemon", "publish"):
                 stack.enter_context(patch.object(power, key))

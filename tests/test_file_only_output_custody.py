@@ -6,7 +6,7 @@ effects and no predicted inode stand in for the completed output receipt.
 import copy,json,os,sys,unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-TOKEN=ROOT if (ROOT/'tools/semantic_policy_token_owner/owner_installation.py').exists() else ROOT.parent/'token-owner-installer-work'
+TOKEN=ROOT
 sys.path[:0]=[str(ROOT),str(TOKEN),str(TOKEN/'tests'),str(ROOT/'tests'),
     str(ROOT/'tools/semantic_application_cutover'),str(ROOT/'tools/semantic_database_cutover'),
     str(ROOT/'tools/semantic_frame_compiler'),str(TOKEN/'tools/semantic_policy_token_owner'),

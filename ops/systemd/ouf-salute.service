@@ -1,0 +1,19 @@
+[Unit]
+Description=Controlla il sito OUF e avvisa ai cambi di stato
+After=ouf-platform-start.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ouf-salute controlla --timer
+StateDirectory=ouf-salute
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=105s
+MemoryMax=128M
+TasksMax=8
+Nice=10
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+StandardOutput=journal

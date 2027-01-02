@@ -16,9 +16,24 @@ def file_ref(path):
     return sha(str(path).encode())
 
 
-def make_plan(host, cfg, entries, profile_path, commit):
+def make_plan(host, cfg, entries, profile_path, commit, *, remember=True):
     for tool in ("age", "nice", "docker"):
         host.binary(tool)
+    if "survey" in cfg:
+        from .survey import ATTEMPTS, SourceChanged, build
+        for attempt in range(ATTEMPTS):
+            try:
+                plan, digest = build(host, cfg, entries, profile_path, commit, host.inventory())
+                break
+            except SourceChanged:
+                if attempt + 1 == ATTEMPTS:
+                    raise
+        if remember and not plan["reasons"]:
+            # Keep diagnostics for callers that compare several plans before apply.
+            if not hasattr(host, "reviewed_decisions"):
+                host.reviewed_decisions = {}
+            host.reviewed_decisions[digest] = plan["decision"]
+        return plan, digest
     inv = host.inventory()
     reasons, files, skipped, families = set(), {}, {}, {}
     unknown = set()

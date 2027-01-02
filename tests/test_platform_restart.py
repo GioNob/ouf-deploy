@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 from tools.platform_restart.controller import Controller, http_ready
 from tools.module_release import frame as release_frame
-from tools.platform_restart.docker import Docker, GATE_INSPECT, pid1_state
+from tools.platform_restart.docker import Docker, GATE_INSPECT, GateHeld, pid1_state
 from tools.platform_restart import identity, install
 from tools.platform_restart.profile import GATE_LOOP, Held, canonical, load_profile, sha
 
@@ -101,6 +101,26 @@ class PlatformTests(unittest.TestCase):
         plan = self.controller.run("plan", action)
         self.assertEqual(plan["status"], "PLAN_READY", plan)
         return self.controller.run("apply", action, plan["planSha256"])
+
+    def test_wait_directory_drift_before_start(self):
+        from tools.platform_restart import profile
+        name = "sample-0"
+        row = self.engine.rows[name]
+        row["memory"] = 1 << 30
+        source = "/srv/example/oidc-waits"
+        self.cfg.update(generation=dict(active={name:row["cid"]}, retained={}, roles=dict(gateway=name)),
+                        recovery=dict(memoryBytes={name:row["memory"]}, waitSources=dict(gateway=source)))
+        mount = dict(Type="bind", Destination="/var/lib/ouf-oidc", Source=source, RW=True)
+        self.engine.install_frame = lambda cid: (cid, None, [mount], {})
+        info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=636, st_gid=636)
+        with patch.object(profile, "custody"), patch.object(Path, "lstat", return_value=info):
+            self.assertFalse(self.controller.plan("start")["reasons"])
+            for change in (dict(RW=False), dict(Source="/srv/other"), dict(Type="volume")):
+                with patch.dict(mount, change):
+                    self.assertIn(["WAIT_DIRECTORY_DRIFT",name], self.controller.plan("start")["reasons"])
+            info.st_mode |= 0o050
+            self.assertIn(["WAIT_DIRECTORY_DRIFT",name], self.controller.plan("start")["reasons"])
+            self.assertFalse(self.controller.plan("stop")["reasons"])
 
     def test_levels_skip_readiness_and_reverse_stop(self):
         self.engine.change("start", self.engine.rows["sample-1"]["cid"], None)
@@ -273,6 +293,18 @@ class PlatformTests(unittest.TestCase):
                 mismatched.append(path)
         self.assertEqual(mismatched, [], "Update both launcher pins after review")
 
+    @unittest.skipUnless(sys.platform == "linux", "serve Bash di Linux")
+    def test_manual_installer_stages_every_file_of_the_boot_archive(self):
+        script = (ROOT / "ops/vps/platform-restart-install.sh").read_text()
+        stage = script[script.index("files=("):script.index("env -i ")]
+        with tempfile.TemporaryDirectory() as work:
+            # HEAD stands for the pin, which a separate commit updates after this one.
+            subprocess.run(["bash", "-euo", "pipefail", "-c", "repo=$1 stage=$2 C=$(git -C \"$1\" rev-parse HEAD)\n" + stage,
+                            "-", str(ROOT), work], check=True)
+            subprocess.run([sys.executable, "-I", "-B", "-c", "import runpy,sys; m=runpy.run_path(sys.argv[1]);"
+                            "assert m['archive']() and m['archive'](recovery=True)",
+                            work + "/tools/platform_restart/install.py"], check=True)
+
     def test_installed_archive_and_enable_proof(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp)
@@ -361,22 +393,17 @@ def gated_member():
 
 class GatedEngine(Engine):
     gate_state = Docker.gate_state
-    java_started = Docker.java_started
+    _gate_state = Docker._gate_state
 
     def _command(self, args, deadline, *, stderr):
-        row = self.rows["sample-0"]
-        self.asserted_log_request = args
-        self.trace.append(("logs", row["name"]))
-        if args[2] == row["startedAt"]:
-            return self.current_logs
-        return "Started PriorApplication in 0.1 seconds"
+        # A power cut can leave a log that Docker no longer reads. No start may depend on it.
+        raise AssertionError(args)
 
     def __init__(self, cfg):
         super().__init__(cfg)
         self.config = copy.deepcopy(cfg["levels"][0]["containers"][0]["gate"])
         self.trace = []
         self.process = "armed"
-        self.current_logs = "INFO Started CurrentApplication in 0.2 seconds (process running for 0.4)"
 
     def change(self, action, cid, deadline):
         super().change(action, cid, deadline)
@@ -437,23 +464,18 @@ class GatedRestartTests(unittest.TestCase):
         result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED")
         row = self.engine.rows["sample-0"]
-        proof = next(e for e in result["events"] if e.get("operation") == "readiness")
-        self.assertEqual(proof["javaStartedAt"], row["startedAt"])
-        self.assertEqual(self.engine.asserted_log_request,
-                         ("logs", "--since", row["startedAt"], "--tail", "2000", row["cid"]))
+        self.assertEqual([e["outcome"] for e in result["events"] if e.get("operation") == "readiness"], ["UP"])
         self.assertEqual(self.engine.trace, [
             ("start", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "armed"), ("USR1", "sample-0"),
             ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
-            ("logs", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "application"),
+            ("inspect_gate", "sample-0"), ("pid1", "application"),
             ("start", "sample-1"), ("start", "sample-2")])
         self.assertEqual(self.start()["status"], "SUCCEEDED")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
-        self.assertEqual(self.engine.trace.count(("logs", "sample-0")), 1)
 
-    def test_running_java_reuses_started_proof_after_log_rotation(self):
+    def test_running_java_is_probed_again_without_a_second_signal(self):
         first = self.start()
         self.assertEqual(first["status"], "SUCCEEDED", first)
-        self.engine.current_logs = "INFO application running\n" * 2000
         self.reopen_controller()
         self.engine.trace.clear()
 
@@ -465,53 +487,6 @@ class GatedRestartTests(unittest.TestCase):
             ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
             ("inspect_gate", "sample-0"), ("pid1", "application"),
         ])
-        proof = next(e for e in retry["events"] if "javaStartedAt" in e)
-        self.assertEqual(proof["javaStartedAt"], self.engine.rows["sample-0"]["startedAt"])
-
-    def test_started_proof_is_bound_to_cid_and_started_at(self):
-        self.assertEqual(self.start()["status"], "SUCCEEDED")
-        self.engine.current_logs = "INFO application running\n" * 2000
-        row = self.engine.rows["sample-0"]
-        for field, value in (("cid", "f" * 64), ("startedAt", "2026-12-06T09:00:01Z")):
-            with self.subTest(field=field), patch.dict(row, {field: value}):
-                self.reopen_controller()
-                self.engine.trace.clear()
-                result = self.start()
-                self.assertEqual((result["status"], result.get("reason")),
-                                 ("HELD", "READINESS_NOT_UP"))
-                self.assertIn(("logs", "sample-0"), self.engine.trace)
-
-    def test_actuator_up_and_prior_started_marker_cannot_open_next_level(self):
-        self.engine.current_logs = "Starting CurrentApplication"
-        result = self.start()
-        self.assertEqual((result["status"], result["reason"], result["container"]),
-                         ("HELD", "READINESS_NOT_UP", "sample-0"))
-        self.assertEqual(self.engine.changes, [("start", "sample-0")])
-        self.assertIn(("GET", "/sample/ready"), self.engine.trace)
-        self.assertIn(("logs", "sample-0"), self.engine.trace)
-        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
-
-    def test_running_java_generation_still_requires_started_marker_on_new_apply(self):
-        started = self.engine.current_logs
-        self.engine.current_logs = "Starting CurrentApplication"
-        first = self.start()
-        self.assertEqual((first["status"], first["reason"]), ("HELD", "READINESS_NOT_UP"))
-        row = self.engine.rows["sample-0"]
-        generation = row["startedAt"]
-
-        self.reopen_controller()
-        retry = self.start()
-        self.assertEqual((retry["status"], retry.get("reason")), ("HELD", "READINESS_NOT_UP"))
-        self.assertEqual(retry["plan"]["steps"][0]["operation"], "skip")
-        self.assertEqual(row["startedAt"], generation)
-        self.assertEqual(self.engine.changes, [("start", "sample-0")])
-
-        self.engine.current_logs = started
-        retry = self.start()
-        self.assertEqual(retry["status"], "SUCCEEDED")
-        proof = next(e for e in retry["events"] if e.get("operation") == "readiness")
-        self.assertEqual(proof["javaStartedAt"], generation)
-        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_release_reads_only_projected_baseline_and_image_fields(self):
         from tools.platform_restart.docker import BASELINE_INSPECT, IMAGE_LAUNCH
@@ -526,6 +501,10 @@ class GatedRestartTests(unittest.TestCase):
                              dict(Id=cid, Image=img, Config={"Cmd": ["java"]}, HostConfig={},
                                   Mounts=[], Path="/bin/sh", Args=[]))
             self.assertEqual(engine.image_defaults(img)["Cmd"], ["java"])
+        emptied = dict(Dns=[], DnsOptions=[], DnsSearch=[], GroupAdd=[])
+        with patch.object(engine, "command", return_value=json.dumps([cid, img, {}, emptied, [], "/bin/sh", []])):
+            self.assertEqual(engine.release_frame(cid)["HostConfig"],
+                             dict(Dns=None, DnsOptions=None, DnsSearch=None, GroupAdd=[]))
         self.assertEqual([call.args for call in command.call_args_list], [
             ("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid),
             ("image", "inspect", "--format", IMAGE_LAUNCH, img),
@@ -539,7 +518,7 @@ class GatedRestartTests(unittest.TestCase):
         command = ["/usr/local/bin/ouf-mcp", "server"]
         member["gate"]["command"] = self.engine.config["command"] = command
         probe = member["readiness"]
-        probe.update(path="/health/ready", acceptStatus=[204])
+        probe.update(path="/health/ready", port=8081, acceptStatus=[204])
         del probe["jsonStatus"]
 
         def cmdline():
@@ -644,6 +623,58 @@ class GatedRestartTests(unittest.TestCase):
                          ("pid1", "arming"), ("inspect_gate", "sample-0"), ("pid1", "armed"), ("USR1", "sample-0")])
         self.http.assert_not_called()
 
+    def test_supervised_boot_resumes_between_udp_and_ingestion(self):
+        cfg = self.ctrl.cfg
+        first, second, last = cfg["levels"]
+        second["containers"][0].update(gate=self.engine.config, readiness=gated_member()["readiness"])
+        first["containers"].extend(second["containers"])
+        cfg.update(levels=[first, last], recovery={})
+        boot = str(uuid.uuid4())
+        signals = []
+        def state(step, gate, deadline):
+            row = self.engine.rows[step["containerName"]]
+            pid = int(row["cid"], 16) + 100
+            return (row["startedAt"], pid), "application" if row["cid"] in signals else "armed"
+        def signal(command, option, cid, *, deadline):
+            signals.append(cid)
+            if len(signals) == 1:
+                raise Held("DOCKER_TIMEOUT")  # USR1 accepted, reply lost
+        with patch.object(self.engine, "gate_state", side_effect=state), \
+                patch.object(self.engine, "command", side_effect=signal), \
+                patch("tools.platform_restart.recovery.check_memory"):
+            result = self.ctrl.run("boot", "start", boot_id=boot)
+            self.assertEqual(result["gateReason"], "SIGNAL_UNCONFIRMED")
+            self.assertEqual(self.engine.changes, [("start", "sample-0")])
+            self.assertTrue(result["deferred"])
+            self.reopen_controller()
+            self.assertEqual(self.ctrl.run("boot", "start", boot_id=boot)["status"], "SUCCEEDED")
+            self.assertEqual(signals, [self.engine.rows[n]["cid"] for n in ("sample-0","sample-1")])
+
+    def test_release_signal_lost_before_delivery_is_repeated_only_while_armed(self):
+        from tools.module_release import supervised_gate
+        cfg = self.ctrl.cfg
+        cfg["recovery"] = {}
+        cfg["levels"][0]["containers"][0]["gate"]["entrypoint"] = list(supervised_gate.ENTRY)
+        boot = str(uuid.uuid4())
+        sent, process = [], ["armed"]
+        def state(step, gate, deadline):
+            return (self.engine.rows[step["containerName"]]["startedAt"], 100), process[0]
+        def signal(command, option, cid, *, deadline):
+            sent.append(cid)
+            if len(sent) < 3:
+                raise Held("DOCKER_TIMEOUT")  # Never delivered: the process still waits.
+            process[0] = "application"
+        with patch.object(self.engine, "gate_state", side_effect=state), \
+                patch.object(self.engine, "command", side_effect=signal), \
+                patch("tools.platform_restart.recovery.check_memory"):
+            for n in (1, 2):
+                result = self.ctrl.run("boot", "start", boot_id=boot)
+                self.assertEqual((len(sent), result["gateReason"]), (n, "SIGNAL_UNCONFIRMED"))
+                self.reopen_controller()
+            self.assertEqual(self.ctrl.run("boot", "start", boot_id=boot)["status"], "SUCCEEDED")
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(self.engine.changes.count(("start", "sample-0")), 1)
+
     def test_two_gates_share_level_but_have_independent_deadlines(self):
         first, second, last = self.ctrl.cfg["levels"]
         peer = second["containers"][0]
@@ -665,12 +696,13 @@ class GatedRestartTests(unittest.TestCase):
         self.assertEqual(signals, [self.engine.rows[n]["cid"] for n in ("sample-0", "sample-1")])
         self.assertEqual(self.engine.changes, [("start", "sample-0"), ("start", "sample-1")])
 
-    def test_interruptions_resume_or_hold_without_repeating_effects(self):
+    def test_interruptions_resume_without_repeating_effects(self):
         class Interrupted(BaseException):
             pass
 
-        for mode, action, cuts in (("apply", "start", ("change", "signal", "verified")),
-                                   ("boot", "start", ("change", "signal", "verified")),
+        starts = ("starting", "change", "armed", "signal", "sent", "verified")
+        for mode, action, cuts in (("apply", "start", starts),
+                                   ("boot", "start", starts),
                                    ("apply", "stop", ("change", "verified"))):
             for cut in cuts:
                 with self.subTest(mode=mode, action=action, cut=cut):
@@ -683,10 +715,12 @@ class GatedRestartTests(unittest.TestCase):
                         engine.trace.clear()
                         engine.changes.clear()
                         obj, method = {"change": (engine, "change"), "signal": (engine, "command"),
-                                       "verified": (ctrl, "level")}[cut]
+                                       "verified": (ctrl, "level")}.get(cut, (os, "replace"))
                         original = getattr(obj, method)
                         def interrupt(*args, **kwargs):
                             result = original(*args, **kwargs)
+                            if method == "replace" and json.loads(Path(args[1]).read_bytes()).get("phase") != cut:
+                                return result
                             if cut != "signal" or args[0] == "kill":
                                 raise Interrupted
                             return result
@@ -700,23 +734,75 @@ class GatedRestartTests(unittest.TestCase):
                             invoke(ctrl, boot)
                         resumed = Controller(ctrl.cfg, ctrl.profile_hash, engine, clock=ctrl.clock,
                                              sleep=ctrl.sleep, tcp=ctrl.tcp)
+                        # The boot claim and gate intent survive the controller. A fresh
+                        # process can finish that operation, but cannot repeat a success.
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            result = invoke(resumed, boot)
+                        self.assertEqual(result["status"], "SUCCEEDED", result)
                         if mode == "boot":
                             self.assertEqual(invoke(resumed, boot)["reason"], "BOOT_ALREADY_ATTEMPTED")
-                        with contextlib.redirect_stderr(io.StringIO()):
-                            result = invoke(resumed, str(uuid.uuid4()))
-                        if action == "start" and cut == "change":
-                            self.assertEqual((result["status"], result["gateReason"], result["container"]),
-                                             ("HELD", "GATE_START_NOT_OWNED", "sample-0"))
-                            self.assertTrue(result["plan"]["steps"][0]["observation"]["running"])
-                        else:
-                            self.assertEqual(result["status"], "SUCCEEDED", result)
-                            if action == "start":
-                                self.assertIn(("GET", "/sample/ready"), engine.trace)
+                        if action == "start":
+                            self.assertIn(("GET", "/sample/ready"), engine.trace)
                         self.assertTrue(all(engine.changes.count(change) == 1 for change in engine.changes))
                         self.assertEqual(engine.trace.count(("USR1", "sample-0")),
-                                         int(action == "start" and cut != "change"))
+                                         int(action == "start"))
                     finally:
                         fixture.doCleanups()
+
+    def test_interruptions_resume_or_hold_without_repeating_effects(self):
+        # A legacy interruption has no durable start witness. Even when
+        # the service is armed a fresh controller must not send USR1.
+        for mode in ("apply", "boot"):
+            with self.subTest(mode=mode):
+                fixture = GatedRestartTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                ctrl, engine = fixture.ctrl, fixture.engine
+                original = engine.change
+                def interrupt(*args, **kwargs):
+                    original(*args, **kwargs)
+                    raise KeyboardInterrupt
+                plan = ctrl.run("plan", "start")
+                with patch.object(engine, "change", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    ctrl.run(mode, "start", plan["planSha256"], boot_id=str(uuid.uuid4()))
+                witness, = Path(ctrl.cfg["receipts"]).glob("gate-*.state")
+                witness.unlink()
+                resumed = Controller(ctrl.cfg, ctrl.profile_hash, engine, clock=ctrl.clock,
+                                     sleep=ctrl.sleep, tcp=ctrl.tcp)
+                plan = resumed.run("plan", "start")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = resumed.run(mode, "start", plan["planSha256"], boot_id=str(uuid.uuid4()))
+                self.assertEqual(result["gateReason"], "GATE_START_NOT_OWNED")
+                self.assertEqual(engine.changes, [("start", "sample-0")])
+                self.assertNotIn(("USR1", "sample-0"), engine.trace)
+
+    def test_gate_requires_exact_start_and_epoch(self):
+        row = self.engine.rows["sample-0"]
+        row.update(status="running", running=True)
+        self.assertEqual(self.start()["gateReason"], "GATE_START_NOT_OWNED")
+        row.update(status="exited", running=False)
+        command = self.engine.command
+        def interrupt(*args, **kwargs):
+            if args[0] == "kill":
+                raise KeyboardInterrupt
+            return command(*args, **kwargs)
+        with patch.object(self.engine, "command", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.start()
+        self.reopen_controller()
+        for key in ("cid", "startedAt"):
+            with self.subTest(key=key), patch.dict(row, {key:"a"*64}):
+                self.assertEqual(self.start()["status"], "HELD")
+        with patch.object(self.ctrl, "profile_hash", "f"*64):
+            self.assertEqual(self.start()["status"], "HELD")
+        path = Path(self.ctrl.cfg["receipts"]) / ("gate-"+row["cid"]+".state")
+        original = path.read_bytes()
+        for change in (dict(planSha256="e"*64), dict(pid=999), dict(phase="sent")):
+            path.write_bytes(canonical(json.loads(original) | change))
+            self.assertEqual(self.start()["gateReason"], "GATE_START_NOT_OWNED")
+        path.write_bytes(original)
+        self.assertNotIn(("USR1", "sample-0"), self.engine.trace)
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_new_container_stays_with_upgrade_owner(self):
         self.engine.rows["sample-0"]["status"] = "created"
@@ -782,6 +868,24 @@ class GatedRestartTests(unittest.TestCase):
             cmd.return_value = argv(gate["entrypoint"] + gate["command"] + ["unexpected"])
             with self.assertRaisesRegex(Held, "GATE_HELD"):
                 pid1_state(4321, gate)
+
+    def test_a_process_read_before_its_exec_is_read_again(self):
+        gate = gated_member()["gate"]
+        docker, step = Docker({}), dict(observation=dict(cid="a"*64), containerName="sample-0")
+        row = json.dumps(["a"*64, "/sample-0", "running", "now", 4321, gate["imageId"], gate["entrypoint"], gate["command"]])
+        early = GateHeld("PID1_COMMAND_MISMATCH")
+        def read(*states, seconds=2):
+            with (patch.object(docker, "command", return_value=row) as inspect, patch("time.sleep"),
+                  patch("tools.platform_restart.docker.SETTLE", seconds),
+                  patch("tools.platform_restart.docker.pid1_state", side_effect=states)):
+                try:
+                    return docker.gate_state(step, gate, None), inspect.call_count
+                except GateHeld as held:
+                    return held.detail, inspect.call_count
+        self.assertEqual(read(early, early, "arming"), ((("now", 4321), "arming"), 3))
+        # A command that stays different, and every other refusal, still stop the start.
+        self.assertEqual(read(early, "arming", seconds=0), ("PID1_COMMAND_MISMATCH", 1))
+        self.assertEqual(read(GateHeld("PID1_UNVERIFIED"), "arming"), ("PID1_UNVERIFIED", 1))
 
     def test_http_requires_bounded_json_and_top_level_up(self):
         probe = gated_member()["readiness"]
@@ -1024,6 +1128,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.start()["status"], "SUCCEEDED")
         self.assertIn(("USR1", "sample-0"), self.engine.trace)
 
+    def test_new_approval_without_terminal_blocks_prior_return(self):
+        # Complement the unused approval case. A dispatch without a result
+        # can no longer borrow a different run's terminal receipt.
+        self.returned()
+        pending = self.journal.state / "3"
+        pending.mkdir()
+        store_json(pending / "plan.review", self.journal.review("plan", pending.name))
+        store_json(pending / "approvals", ["apply"])
+        store_json(pending / "plan", identity.read(self.journal.state / "1/plan"))
+        store_json(pending / "apply.review", self.journal.review("apply", pending.name))
+        self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertEqual(self.engine.trace, [])
+
     def test_release_lock_reports_affected_module_without_probing(self):
         with patch.object(identity, "release_locks", side_effect=identity.OpenTransaction("executor-lock")):
             result = self.ctrl.run("plan", "stop")
@@ -1031,6 +1148,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("example", result["message"])
         self.assertIn("attendere", result["message"])
         self.assertEqual(self.engine.trace, [])
+
+    def test_boot_retries_tls_observation(self):
+        resolve = identity.resolve
+        failures = [identity.OpenTransaction("tls-read"), identity.OpenTransaction("tls-read")]
+        def observe(*args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return resolve(*args, **kwargs)
+        with patch.object(identity, "resolve", observe):
+            result = self.ctrl.run("boot", "start", boot_id=str(uuid.uuid4()))
+        self.assertEqual(result["status"], "SUCCEEDED", result)
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_dynamic_and_static_profile_contract(self):
         cfg = configuration()

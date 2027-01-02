@@ -106,7 +106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 role = sys.argv[1]
 signal.signal(signal.SIGTERM, signal.SIG_IGN if role == 'stubborn' else lambda *_:sys.exit(0))
 assert os.path.getsize('/heartbeat/token') > 0
-server = http.server.HTTPServer(('127.0.0.1',8080), Handler)
+server = http.server.HTTPServer(('127.0.0.1',8081 if role == 'application' else 8080), Handler)
 server.timeout = 0.05
 while role != 'fall' or os.path.exists('/heartbeat/token'):
     server.handle_request()
@@ -134,7 +134,7 @@ with ExitStack() as stack:
     cfg = read(CONFIG)
     cfg.update(stopSeconds=1, readySeconds=6, runSeconds=8, roles=[
         ["fall", "http", 8080, "/ready"], ["stubborn", "http", 8080, "/ready"],
-        ["application", "mcp", 8080, "/ready"]])
+        ["application", "mcp", 8081, "/ready"]])
     engine = ScopedDocker(dict(docker=dict(path=binary, sha256=checked(binary)), receipts=work,
                                 dockerSocket=sock_path, inventoryTimeoutSeconds=8, stopTimeoutSeconds=1))
     boot = "first"

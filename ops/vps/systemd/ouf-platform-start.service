@@ -2,13 +2,18 @@
 Description=OUF governed platform boot start (D-063)
 After=docker.service network-online.target
 Wants=docker.service network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 User=root
 Group=root
 UMask=0077
-Restart=no
+Restart=on-failure
+RestartSec=5s
+RestartSteps=4
+RestartMaxDelaySec=60s
+RestartPreventExitStatus=2
 TimeoutStartSec=@BOOT_TIMEOUT@
 ExecStartPre=@CHECKSUM@ --check --status @DEST@/boot.sha256
 ExecStart=@PYTHON@ -I -B @DEST@/platform.pyz boot --profile @DEST@/profile.json --profile-sha256 @PROFILE_SHA@ --receipts @RECEIPTS@ --incidents @INCIDENTS@

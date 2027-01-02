@@ -1,5 +1,4 @@
 import base64
-import contextlib
 import copy
 import importlib.util
 import io
@@ -8,7 +7,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import types
 import unittest
 from unittest.mock import patch
 
@@ -32,26 +30,6 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.emitter=patch.object(m,'emit');self.emitter.start();self.addCleanup(self.emitter.stop)
 
-    @contextlib.contextmanager
-    def ownership_adapter(self):
-        # The Work filesystem cannot chown. Emulate ownership metadata only;
-        # open/no-follow/chmod/write/fsync/rename and producer code remain real.
-        original_stat,original_fstat=os.stat,os.fstat
-        owners={}
-        def wrapped(s):
-            if (s.st_dev,s.st_ino)not in owners:return s
-            values={name:getattr(s,name)for name in dir(s)if name.startswith('st_')}
-            values['st_uid'],values['st_gid']=owners[(s.st_dev,s.st_ino)]
-            return types.SimpleNamespace(**values)
-        def chown(path,uid,gid):
-            s=original_stat(path);owners[(s.st_dev,s.st_ino)]=(uid,gid)
-        def fchown(fd,uid,gid):
-            s=original_fstat(fd);owners[(s.st_dev,s.st_ino)]=(uid,gid)
-        with patch.object(os,'stat',side_effect=lambda *a,**k:wrapped(original_stat(*a,**k))),\
-             patch.object(os,'fstat',side_effect=lambda *a,**k:wrapped(original_fstat(*a,**k))),\
-             patch.object(os,'chown',side_effect=chown),patch.object(os,'fchown',side_effect=fchown):
-            yield owners
-
     def test_drift_unreviewed_origin_mount_and_url_reject_before_credential(self):
         a,p=fixture();u,s=m.selected(a,p)
         self.assertEqual(s,'/private/token/current')
@@ -73,9 +51,10 @@ class Tests(unittest.TestCase):
             a['Config']['Env'][0]=p['registry']['creationRequest']['Env'][0]=row
             with self.assertRaises(m.ReadDenied):m.selected(a,p)
 
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Serve root per verificare proprietà e permessi dei file")
     def test_real_private_file_expiry_and_symlink_rejection(self):
         claims=base64.urlsafe_b64encode(b'{"exp":1,"private":"SECRET"}').decode().rstrip('=')
-        with tempfile.TemporaryDirectory(dir=ROOT)as d,self.ownership_adapter():
+        with tempfile.TemporaryDirectory(dir=ROOT) as d:
             os.chown(d,0,10001);os.chmod(d,0o750)
             b=Binding('https://issuer.invalid/token','test','scope',d,'token',10001)
             writer=AtomicTokenFile(b);writer.check_custody()
@@ -90,8 +69,9 @@ class Tests(unittest.TestCase):
             p.chmod(0o644)
             with self.assertRaises(m.ReadDenied):m.credential(p)
 
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Serve root per verificare proprietà e permessi dei file")
     def test_custody_contract_rejects_wrong_uid_gid_mode_and_directory(self):
-        with tempfile.TemporaryDirectory(dir=ROOT)as d,self.ownership_adapter():
+        with tempfile.TemporaryDirectory(dir=ROOT) as d:
             os.chown(d,0,10001);os.chmod(d,0o750)
             p=Path(d)/'token';p.write_text('not-read')
             for uid,gid,mode in ((0,0,0o400),(10001,10001,0o400),(0,10001,0o640),(0,10001,0o600)):

@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "ouf.certificates.v1"
+    },
+    "inventory": {
+      "type": "object"
+    },
+    "rows": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": {"type":"string","minLength":1},
+          "impact": {"type":"string","minLength":1},
+          "owner": {"type":"string","minLength":1},
+          "adapter": {
+            "enum": [
+              "watch",
+              "authority",
+              "internal",
+              "storage",
+              "r3"
+            ]
+          },
+          "authority": {"type":"string","minLength":1},
+          "producer": {"type":"string","minLength":1},
+          "names": {
+            "type": "array",
+            "items": {"type":"string","minLength":1}
+          },
+          "uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usage": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "server",
+                "client",
+                "ca"
+              ]
+            }
+          },
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 2,
+            "maximum": 3650
+          },
+          "overlapDays": {"type":"integer","minimum":15,"maximum":3648},
+          "advance": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {"type":"string","minLength":1},
+                "uid": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483647
+                },
+                "mode": {
+                  "enum": [
+                    "0600",
+                    "0444",
+                    "0644",
+                    "0400"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "uid",
+                "mode"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "reload": {"type":"string","minLength":1},
+          "verify": {"type":"string","minLength":1},
+          "depends": {
+            "type": "array",
+            "items": {"type":"string","minLength":1}
+          },
+          "chain": {"type":"string","minLength":1},
+          "certificate": {"type":"string","minLength":1},
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "name",
+          "impact",
+          "owner",
+          "adapter",
+          "authority",
+          "producer",
+          "names",
+          "uri",
+          "usage",
+          "days",
+          "advance",
+          "files",
+          "reload",
+          "verify",
+          "depends"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "inventory",
+    "rows"
+  ],
+  "additionalProperties": false
+}

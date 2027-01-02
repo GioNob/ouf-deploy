@@ -11,7 +11,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from . import pki, signing
+from . import clock, pki, signing
 
 
 CONTRACT = "ouf.deploy.analysis-mandate.references.v1"
@@ -178,13 +178,13 @@ def resolve(profile, environ):
     return values, links
 
 
-def gateway(values, link):
+def gateway(values, link, *, local=False):
     return {
         "contract": "ouf.analysis.batch.installation.v2",
         **{key: values[key] for key in ("installationId", "issuer", "audience", "workload", *signing.signing_fields(values))},
         **{channel: {field[0].lower() + field[1:]: values[channel + field]
                      for field in ("Url", "CaFile", "CertFile", "KeyFile")}
-           for channel in CHANNELS},
+           for channel in CHANNELS if not local or channel != "rights"},
         "clockSkewMs": 2000, "timeoutSeconds": 5, "readinessSeconds": 10,
         "maxResultBytes": 264192, "dispatchCapacity": 4,
         "listen": {
@@ -193,6 +193,20 @@ def gateway(values, link):
             "mcpCertSha256": values["mcpCertSha256"], "humanRelayCertSha256": values["humanRelayCertSha256"],
         },
     }
+
+
+def gateway_v3(values, link, store, timeout):
+    if not 1 <= timeout <= 10 or type(timeout) is not int:
+        raise ValueError("M8 timeout")
+    if set(signing.signing_fields(values)) != signing.SIGNING_FILES:
+        raise ValueError("M8 signing files")
+    signing.validate_signing_paths(values)
+    result = gateway(values, link, local=True)
+    result.update(contract="ouf.analysis.batch.installation.v3", store=store,
+                  localClock=dict(mode="linux-adjtimex", maxErrorMs=clock.MAX_ERROR_MS, holdoverMs=10000),
+                  rowModelEnabled=True, rowModelV2Enabled=True, columnMeaningEnabled=True,
+                  csvReaderProofsEnabled=True, timeoutSeconds=timeout)
+    return result
 
 
 def mcp(values, enabled):

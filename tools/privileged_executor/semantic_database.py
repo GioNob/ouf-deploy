@@ -279,3 +279,121 @@ def observation_timeout(deadline):
     timeout = 12 if deadline is None else min(12, deadline - time.monotonic())
     need(timeout > 0, "INGRESS_WINDOW_EXPIRED")
     return timeout
+
+
+# D-213. The ordinary T2 books own the pair and the signal. No migration
+# proposal, drain command or activation is ever submitted to the origin.
+def generation_profile(cfg):
+    profile = cfg.get("modules", {}).get("semantic", {})
+    if "generation" not in profile:
+        return None
+    from module_release import contract
+    contract.validate(profile)
+    binding = profile["migration"]["flyway"]
+    queue = cfg["queue"]
+    need(profile["module"] == "semantic" and profile["dockerSocket"] == cfg["socket"]
+         and profile["container"] == cfg["originalProfile"]["containerName"]
+         and profile["ci"] == cfg["nextSuccessorImage"]["ci"]
+         and profile["ci"]["manifestSchema"] == contract.SEMANTIC_SCHEMA
+         and binding["schema"] == "ouf_sem" and "locations" not in binding
+         and binding["effectiveDatasource"] == "profile-env"
+         and all(queue[k] == binding[k] for k in ("database", "socket"))
+         and queue["container"] == binding["postgresCid"]
+         and "rowModel" not in cfg.get("semantic", {})
+         and "configDelta" not in profile and "install" not in profile
+         and all(contract.matches(contract.SHA, profile.get(k))
+                 for k in ("semanticFrameSha256", "semanticMigrationsSha256")),
+         "SEMANTIC_GENERATION_PROFILE")
+    return profile
+
+
+def generation_receipt(profile, site, old):
+    from module_release import generation
+    from module_release.docker import Docker
+    need(old["Id"] == site["originalCid"] and old["Image"] == profile["oldImage"], "ORIGIN_CHANGED")
+    source = generation.origin(profile, Docker(profile), old)
+    receipt = generation.approved_target(profile, source)
+    need(digest(receipt) == site["generation"]["receiptSha256"], "BOOTSTRAP_RECEIPT_MISMATCH")
+
+
+def generation_queue(cfg, pair):
+    from queue_inventory import Queue
+    target = pair["destination"]
+    return Queue(dict(cfg["queue"], container=target["postgresCid"], database=target["database"],
+                      role=target["role"], socket="/var/run/postgresql"), cfg["socket"], peer=True)
+
+
+def active_frame(queue, oid, *, deadline=None, quiescent=True):
+    quiet = "ouf_sem.discovery_quiescent()" if quiescent else "true"
+    rows = queue.query(f"""SELECT json_build_object(
+        'oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+        'generation',generation,'digest',configuration_digest,
+        'state',ouf_sem.discovery_frame_state(f),'quiet',{quiet})
+        FROM ouf_sem.discovery_frame f WHERE NOT urgent AND (state<>'ACTIVE' OR deadline IS NULL)""",
+        deadline=deadline)
+    reason = "SEMANTIC_DISCOVERY_FRAME_DRIFT"
+    need(len(rows) == 1, reason)
+    row = rows[0]
+    need(row["oid"] == oid and type(row["generation"]) is int and row["generation"] >= 0
+         and re.fullmatch("[0-9a-f]{64}", row["digest"]) and type(row["quiet"]) is bool
+         and row["state"] in ("ACTIVE", "DRAINING", "DRAINED"), reason)
+    if row["state"] != "ACTIVE" or not row["quiet"]:
+        raise TimeoutError("Attesa frame Semantic")
+    return {k: row[k] for k in ("oid", "generation", "digest")}
+
+
+def full_inventory(rows):
+    need(rows and all(r["version"] == str(i) for i, r in enumerate(rows, 1)),
+         "SEMANTIC_MIGRATION_INVENTORY_DRIFT")
+    return {"count": len(rows), "historySha256": flyway.digest(rows)}
+
+
+def generation_plan(cfg, queue, old, frame):
+    from module_release import generation
+    from module_release.docker import Docker
+    p = generation_profile(cfg)
+    image = frame["successorImage"]
+    need(old["Image"] == p["oldImage"] and image["ci"] == p["ci"]
+         and digest(sorted(image["migrations"], key=lambda r: r["name"])) == p["semanticMigrationsSha256"]
+         and route(frame["request"]) == "spring-flyway", "SEMANTIC_GENERATION_PROFILE")
+    rt = Docker(p)
+    pair = generation.plan_binding(p, rt, old, frame["request"], {})
+    origin, target = pair["origin"], pair["destination"]
+    need(origin["postgresCid"] != target["postgresCid"] and origin["system"] != target["system"],
+         "SAME_POSTGRES_INSTANCE")
+    rows, _ = reviewed(old, frame["predecessorImage"]["migrations"])
+    current = generation.database_read(p, rt, flyway.observe, rt, old, predecessor=True)
+    need(flyway.digest(current) == origin["stateSha256"], "ORIGIN_CHANGED")
+    history = current["history"]
+    if history and history[0]["type"] == "SCHEMA":
+        marker, history = history[0], history[1:]
+        need(marker["version"] in (None, "0") and marker["checksum"] is None
+             and marker["script"] in ("ouf_sem", '"ouf_sem"'), "FLYWAY_HISTORY_UNPROVEN")
+    need(history == rows and rows, "ORIGIN_CHANGED")
+    return dict(pair, sourceFrame=active_frame(queue, origin["databaseOid"]),
+                targetFrame=p["semanticFrameSha256"])
+
+
+def verify_generation(cfg, queue, plan, *, candidate=None, proof=None, deadline=None):
+    from module_release import generation
+    from module_release.docker import Docker
+    p = generation_profile(cfg)
+    pair = plan["semanticGeneration"]
+    rt = Docker(p)
+    old = plan["template"]
+    binding = {"generation": pair}
+    generation.verify_origin(p, rt, old, binding)
+    need(active_frame(queue, pair["origin"]["databaseOid"], deadline=deadline) == pair["sourceFrame"],
+         "ORIGIN_CHANGED")
+    if candidate is None:
+        return
+    if proof is None:
+        generation.verify_empty(p, rt, old, binding, candidate, probe=True)
+        return
+    generation.verify_ready(p, rt, old, candidate, binding, proof)
+    target = pair["destination"]
+    current = generation_queue(cfg, pair)
+    observed = active_frame(current, target["databaseOid"], deadline=deadline)
+    need(observed["generation"] == 0 and observed["digest"] == pair["targetFrame"] == p["semanticFrameSha256"],
+         "SEMANTIC_DISCOVERY_FRAME_DRIFT")
+    need(not current.snapshot(deadline=deadline), "QUEUE_NOT_EMPTY")

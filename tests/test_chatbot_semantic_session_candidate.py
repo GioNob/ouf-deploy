@@ -10,6 +10,7 @@ spec=importlib.util.spec_from_file_location('candidate',ROOT/'scripts/prepare-ch
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class Tests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Serve root per verificare proprietà e permessi dei file")
     def test_pinned_source_reader_rejects_drift(self):
         with tempfile.TemporaryDirectory(dir=ROOT)as d:
             path=Path(d)/'source.py';path.write_bytes(b'print(1)\n');path.chmod(0o600)
@@ -27,13 +28,12 @@ class Tests(unittest.TestCase):
         f=fixture.fixture()
         self.assertEqual(ns['compile_governed_session'](*f,'7'*64,'8'*64,60),fixture.compile_fixture(f))
 
-    def test_complete_fixture_with_launcher_umask077_and_simulated_ownership_only(self):
-        from test_chatbot_semantic_policy_refresh_reader import Tests as OwnershipFixture
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Serve root per verificare proprietà e permessi dei file")
+    def test_complete_fixture_with_launcher_umask077_and_native_ownership(self):
         raw=(ROOT/'tools/semantic_policy_token_owner/producer.py').read_bytes()
-        adapter=OwnershipFixture()
         previous=os.umask(0o077)
         try:
-            with adapter.ownership_adapter(),patch.object(m,'CONTEXT',ROOT/'unused-context'):
+            with patch.object(m,'CONTEXT',ROOT/'unused-context'):
                 result=m.qualify_native_publication(raw)
             self.assertTrue(result['fixtureRemoved'])
             self.assertTrue(result['atomicPublisherCodeUsed'])

@@ -17,7 +17,7 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
 from tools.module_release.contract import inline_secret
 from tools.privileged_executor.bootstrap import initial_profile
-from tools.site_profile.generate import build, canonical, _json
+from tools.site_profile.generate import build, canonical, _json, read_profile, normalize, digest as profile_digest
 from tools.site_profile.runner import binding as runner_binding
 
 
@@ -111,7 +111,17 @@ def approved_scripts(commit):
     return scripts
 
 
-def render(batch, host_id, binding):
+def public_names(profile, host_id):
+    # A site domain can denote a zone. Only concrete public origins are hostnames.
+    origins = {row["publicOrigin"] for row in profile["endpoints"].values()
+               if row.get("hostId") == host_id and row.get("publicOrigin")}
+    if profile.get("openData") and any(m["enabled"] and m["module"] == "gateway"
+                                      and m["hostId"] == host_id for m in profile["modules"].values()):
+        origins.add(profile["openData"]["publicOrigin"])
+    return sorted({urlsplit(origin).hostname for origin in origins})
+
+
+def render(batch, host_id, binding, public=()):
     cfg = initial_profile(batch, host_id)
     runner_binding(cfg)
     policy = batch["hosts"][host_id]["policy"]
@@ -130,7 +140,7 @@ def render(batch, host_id, binding):
     vm["vmName"] = short_name
     guest = {k: v for k, v in binding.items() if k not in vm}
     scripts = approved_scripts(cfg["deployCommit"])
-    guest.update(initial=cfg, pins=pins, bindingSha256=hashlib.sha256(canonical(binding)).hexdigest(),
+    guest.update(initial=cfg, publicNames=list(public), pins=pins, bindingSha256=hashlib.sha256(canonical(binding)).hexdigest(),
                  scriptSha256={k: hashlib.sha256(v).hexdigest() for k, v in scripts.items()})
     root = binding["seedRoot"]
 
@@ -171,7 +181,9 @@ def compile_host(path, pin, host_id):
     batch = build(base / ctx["profile"], base / ctx["manifest"],
                   [(base / r["path"], r["sha256"]) for r in ctx["facts"]], t2=t2)
     require(batch["plan"]["inputs"]["profileSha256"] == ctx["profileSha256"])
-    return render(batch, host_id, ctx["binding"])
+    profile = normalize(read_profile(base / ctx["profile"]))
+    require(profile_digest(profile) == ctx["profileSha256"])
+    return render(batch, host_id, ctx["binding"], public_names(profile, host_id))
 
 
 if __name__ == "__main__":

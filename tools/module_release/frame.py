@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 
 from .contract import ENTRY, SHA, candidate_command, digest, matches, require
-
+from . import supervised_gate
 
 def merge_image(cfg, image):
     """Docker daemon merge for a Linux container (API 1.44), request wins."""
@@ -69,9 +69,10 @@ def configuration(doc):
 def baseline(p, old, *, predecessor_image=None):
     host = old["HostConfig"]
     require(matches(SHA, old["Id"]) and old["Image"] == (predecessor_image or p["oldImage"])
-            and old["Name"] == "/" + p["container"] and old["State"]["Running"], "PREDECESSOR_CHANGED")
-    require(old["Config"]["Entrypoint"] == ENTRY and old["Config"]["Cmd"] == p["gate"]["command"]
-            and [old["Path"], *old["Args"]] == ENTRY + p["gate"]["command"], "KNOWN_GATE_REQUIRED")
+            and old["Name"] == "/" + p["container"], "PREDECESSOR_CHANGED")
+    require(old["State"]["Running"], "PREDECESSOR_NOT_RUNNING")
+    require(old["Config"]["Entrypoint"] in (ENTRY, supervised_gate.ENTRY) and old["Config"]["Cmd"] == p["gate"]["command"]
+            and [old["Path"], *old["Args"]] == old["Config"]["Entrypoint"] + p["gate"]["command"], "KNOWN_GATE_REQUIRED")
     require(not host["AutoRemove"] and host["RestartPolicy"]["Name"] == "no"
             and not host.get("VolumesFrom") and not host.get("PublishAllPorts"), "UNSUPPORTED_RETENTION_POLICY")
     # Anonymous volumes would be allocated afresh by CREATE.
@@ -192,12 +193,40 @@ def check_live_networks(old, doc):
         require(digest(actual) == digest(expected), "ENDPOINT_DELTA")
 
 
+def frame_mounts(doc):
+    # Docker can enumerate bind mounts in a different order on every inspect.
+    # Preserve the historical digest format for releases outside ModuleInstall.
+    if "ouf.install.plan" in (doc["Config"].get("Labels") or {}):
+        return sorted(doc["Mounts"], key=lambda m: m["Destination"])
+    return doc["Mounts"]
+
+
+def settled(doc):
+    """Engine 29 stores an absent DNS list as null, and returns [] once it has been restarted.
+
+    Read both as null, otherwise a container nobody touched stops matching its own signed frame.
+    """
+    host = doc.get("HostConfig") if isinstance(doc, dict) else None
+    if host:
+        host.update({key: None for key in ("Dns", "DnsOptions", "DnsSearch") if host.get(key) == []})
+    return doc
+
+
+def immutable(doc):
+    """Signed across starts. Endpoint and sandbox IDs are allocated at START."""
+    networks = {name: [ep["NetworkID"], ep["IPAddress"], aliases(ep, doc["Id"])]
+                for name, ep in doc["NetworkSettings"]["Networks"].items()}
+    return binding("immutable-frame", [doc["Id"], doc["Name"], doc["Image"], configuration(doc),
+                   doc["HostConfig"], frame_mounts(doc), doc["Path"], doc["Args"], networks])
+
+
 def snapshot(old, *, recorded=False):
     nets = deepcopy(old["NetworkSettings"])
     nets.pop("MacAddress", None)
     for ep in nets["Networks"].values():
         ep.pop("MacAddress", None)
-    return bind_frame(old, recorded, [old["Name"], old["Image"], configuration(old), old["HostConfig"], old["Mounts"],
+    mounts = frame_mounts(old)
+    return bind_frame(old, recorded, [old["Name"], old["Image"], configuration(old), old["HostConfig"], mounts,
                    old["Path"], old["Args"], nets, epoch(old)])
 
 

@@ -8,7 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
+import struct
+from urllib.parse import urlsplit
 import stat
 import subprocess
 import sys
@@ -47,9 +50,9 @@ def decode(raw):
     return value
 
 
-def run(*args, data=b""):
+def run(*args, data=b"", timeout=1800):
     return subprocess.run(args, check=True, input=data, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=ENV, cwd="/").stdout
+                          stderr=subprocess.DEVNULL, env=ENV, cwd="/", timeout=timeout).stdout
 
 
 def trusted(path):
@@ -132,6 +135,252 @@ def check_network(seed, uplink):
     return name
 
 
+def dns_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def local_addresses(deadline):
+    # Include down interfaces, bridges and all scopes. Compare IPv6 without zone IDs.
+    try:
+        interfaces = json.loads(run("ip", "-j", "addr", "show", timeout=dns_remaining(deadline)))
+        addresses = set()
+        for interface in interfaces:
+            for entry in interface["addr_info"]:
+                ip = ipaddress.ip_address(entry["local"])
+                if isinstance(ip, ipaddress.IPv6Address):
+                    ip = ip.ipv4_mapped or ipaddress.IPv6Address(ip.packed)
+                addresses.add(ip)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        raise Held("SEED_DNS") from None
+    check(addresses, "SEED_DNS")
+    return addresses
+
+
+def dns_servers(uplink, deadline):
+    # Only use resolved for link configuration. An empty link list is definitive.
+    try:
+        raw = run("resolvectl", "dns", uplink, timeout=dns_remaining(deadline))
+        tokens = raw.decode("ascii", "replace").partition(":")[2].split()
+    except (OSError, subprocess.SubprocessError):
+        for path in ("/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"):
+            try:
+                config = Path(path).read_text(encoding="utf-8")
+                break
+            except (OSError, UnicodeError):
+                continue
+        else:
+            return []
+        tokens = [parts[1] for line in config.splitlines()
+                  if len(parts := line.split()) >= 2 and parts[0] == "nameserver"]
+    servers = []
+    for token in tokens:
+        try:
+            ip = ipaddress.ip_address(token)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            check(not ip.is_loopback, "SEED_DNS")
+            if ip.is_unspecified or ip.is_multicast:
+                continue
+            if ip.version == 4:
+                server = (socket.AF_INET, (str(ip), 53))
+            else:
+                scope = socket.if_nametoindex(uplink) if ip.is_link_local or ip.scope_id else 0
+                if ip.scope_id and ip.scope_id not in (uplink, str(scope)):
+                    continue
+                server = (socket.AF_INET6, (str(ip).split("%")[0], 53, 0, scope))
+        except (ValueError, OSError):
+            continue
+        servers.append(server)
+    if servers:
+        local = local_addresses(deadline)
+        check(all(ipaddress.ip_address(endpoint[0]) not in local for _, endpoint in servers),
+              "SEED_DNS")
+    return list(dict.fromkeys(servers))
+
+
+def dns_exchange(server, query, deadline, *, tcp=False):
+    family, endpoint = server
+    # A connected UDP socket only receives datagrams from the selected peer.
+    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
+        sock.settimeout(dns_remaining(deadline))
+        sock.connect(endpoint)
+        sock.settimeout(dns_remaining(deadline))
+        sock.sendall(struct.pack("!H", len(query)) + query if tcp else query)
+        if not tcp:
+            sock.settimeout(dns_remaining(deadline))
+            return sock.recv(65535)
+
+        def exact(size):
+            data = bytearray()
+            while len(data) < size:
+                sock.settimeout(dns_remaining(deadline))
+                part = sock.recv(size - len(data))
+                check(part, "SEED_DNS")
+                data.extend(part)
+            return bytes(data)
+
+        length = int.from_bytes(exact(2), "big")
+        return exact(length)
+
+
+def dns_name(packet, offset, limit, suffixes):
+    # Only completed names publish suffixes. A pointer can reuse a previous
+    # suffix (even a compressed one) but cannot enter this name or a fixed field.
+    start = offset
+    prefix = []
+    while True:
+        check(offset < limit, "SEED_DNS")
+        length = packet[offset]
+        if length == 0:
+            labels, size = (), 1
+            end = offset + 1
+            break
+        if length >= 192:
+            check(offset + 2 <= limit, "SEED_DNS")
+            target = ((length & 63) << 8) | packet[offset + 1]
+            check(target < offset and target in suffixes, "SEED_DNS")
+            labels, size = suffixes[target]
+            end = offset + 2
+            break
+        end = offset + 1 + length
+        check(length <= 63 and end <= limit and end - start < 255, "SEED_DNS")
+        prefix.append((offset, packet[offset + 1:end].lower()))
+        offset = end
+
+    check(offset - start + size <= 255, "SEED_DNS")
+    suffixes[offset] = labels, size
+    for position, label in reversed(prefix):
+        labels = (label,) + labels
+        size += 1 + len(label)
+        suffixes[position] = labels, size
+    return labels, end
+
+
+def check_dns_rdata(packet, kind, offset, end, suffixes):
+    check(end <= len(packet), "SEED_DNS")
+    if kind in (1, 28):  # A, AAAA
+        check(end - offset == (4 if kind == 1 else 16), "SEED_DNS")
+    elif kind in (2, 5, 12):  # NS, CNAME, PTR
+        target, offset = dns_name(packet, offset, end, suffixes)
+        check(offset == end, "SEED_DNS")
+        return target
+    elif kind == 6:  # SOA: MNAME, RNAME and five unsigned 32-bit fields
+        _, offset = dns_name(packet, offset, end, suffixes)
+        _, offset = dns_name(packet, offset, end, suffixes)
+        check(end - offset == struct.calcsize("!5I"), "SEED_DNS")
+    elif kind == 41:  # OPT
+        while offset < end:
+            check(offset + 4 <= end, "SEED_DNS")
+            _, length = struct.unpack_from("!HH", packet, offset)
+            offset += 4 + length
+            check(offset <= end, "SEED_DNS")
+    else:  # Allowlist: an address answer needs no other record type.
+        check(False, "SEED_DNS")
+
+
+def dns_answers(packet, query, labels, *, download=False):
+    check(len(packet) >= len(query) >= 17, "SEED_DNS")
+    ident, flags, questions, answers, authority, additional = struct.unpack_from("!6H", packet)
+    # Require QR, standard opcode, zero reserved bit and NOERROR or SERVFAIL. AA is optional
+    # because the link DNS can be a recursive resolver.
+    check(ident == int.from_bytes(query[:2], "big") and flags & 0xF840 == 0x8000
+          and flags & 0x000F in (0, 2) and questions == 1, "SEED_DNS")
+    suffixes = {}
+    labels = tuple(labels)
+    question, offset = dns_name(packet, 12, len(query), suffixes)
+    check(question == labels and offset + 4 == len(query)
+          and struct.unpack_from("!HH", packet, offset) == (1, 1)
+          and packet[12:len(query)] == query[12:], "SEED_DNS")
+    offset += 4
+    addresses = set()
+    seen_opt = False
+    owner_expected = labels
+    aliases = {labels}
+    for index in range(answers + authority + additional):
+        owner, offset = dns_name(packet, offset, len(packet), suffixes)
+        check(offset + 10 <= len(packet), "SEED_DNS")
+        kind, cls, ttl, size = struct.unpack_from("!HHIH", packet, offset)
+        offset += 10
+        end = offset + size
+        check(kind == 41 or cls == 1, "SEED_DNS")  # IN only; OPT carries the UDP size.
+        target = check_dns_rdata(packet, kind, offset, end, suffixes)
+        if kind == 5:
+            check(download and index < answers and owner == owner_expected and not addresses, "SEED_DNS")
+            check(target and target not in aliases, "SEED_DNS")
+            owner_expected = target
+            aliases.add(owner_expected)
+            offset = end
+            continue
+        if kind == 41:  # EDNS OPT carries the upper RCODE bits in the TTL field.
+            check(index >= answers + authority and not owner and not seen_opt
+                  and ttl >> 24 == 0, "SEED_DNS")
+            seen_opt = True
+        if index < answers:
+            check(owner == owner_expected and kind == cls == 1, "SEED_DNS")
+        if kind == 1 and owner == owner_expected and (index < answers or not download):
+            check(cls == 1, "SEED_DNS")
+            addresses.add(str(ipaddress.IPv4Address(packet[offset:end])))
+        offset = end
+    check(offset == len(packet) and (download or len(addresses) <= 1), "SEED_DNS")
+    if flags & 0x000F == 2:
+        # Retry only a well-formed SERVFAIL without contradictory data.
+        check(not answers and not addresses and not flags & 0x0200, "SEED_DNS")
+        raise OSError("SEED_DNS_SERVFAIL")
+    if flags & 0x0200:
+        return None
+    check(answers > 0, "SEED_DNS")
+    return addresses
+
+
+def check_dns(name, address, uplink, seconds):
+    deadline = time.monotonic() + seconds
+    labels = name.lower().encode("ascii").split(b".")
+    check(all(1 <= len(label) <= 63 for label in labels), "SEED_DNS")
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\0"
+    check(len(qname) <= 255, "SEED_DNS")
+    question = qname + struct.pack("!HH", 1, 1)  # A, IN
+    servers = dns_servers(uplink, deadline)
+    for index, server in enumerate(servers):
+        # One attempt per distinct server. Reserve time for subsequent servers.
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        until = now + (deadline - now) / (len(servers) - index)
+        query = secrets.token_bytes(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question
+        try:
+            records = dns_answers(dns_exchange(server, query, until), query, labels, download=address is None)
+            if records is None:
+                records = dns_answers(dns_exchange(server, query, until, tcp=True), query, labels, download=address is None)
+            check(records and (address is None or records == {address}), "SEED_DNS")
+            dns_remaining(until)
+            return
+        except OSError:
+            continue
+    raise Held("SEED_DNS_UNAVAILABLE")
+
+
+def site_dns(cfg, address, uplink, downloads=()):
+    # No public canary. Offline installations need only their own DNS zone.
+    targets = dict.fromkeys((cfg[k] for k in ("dnsName", "domain", "iamHost") if cfg.get(k)), address)
+    if cfg.get("iamKind") == "existing-iam" and cfg["iamHost"] != cfg["dnsName"]:
+        targets[cfg["iamHost"]] = None
+    for name in cfg.get("publicNames", ()):
+        targets[name] = address
+    for url in downloads:
+        name = urlsplit(url).hostname
+        targets.setdefault(name, None)
+    for name, expected in targets.items():
+        try:
+            ip = ipaddress.ip_address(name)
+        except ValueError:
+            check_dns(name, expected, uplink, 10)
+        else:
+            check(expected is None or str(ip) == expected, "SEED_DNS")
+
+
 def preflight(seed, uplink=None):
     cfg = seed["initial"]
     check(sys.platform == "linux" and sys.version_info[:2] == (3, 13)
@@ -142,8 +391,9 @@ def preflight(seed, uplink=None):
           and seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
     check(seed["networkAuthorized"] is True and seed["protected"] is True, "SEED_AUTHORITY")
     interface = check_network(seed, uplink)
-    answers = socket.getaddrinfo(cfg["dnsName"], None, socket.AF_INET)
-    check({a[4][0] for a in answers} == {seed["address"]}, "SEED_DNS")
+    site_dns(dict(cfg, publicNames=seed.get("publicNames", [])), seed["address"], interface,
+             (seed[k] for k in ("cloneUrl", "dockerUrl", "containerdUrl")))
+    check(seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
     return interface
 
 

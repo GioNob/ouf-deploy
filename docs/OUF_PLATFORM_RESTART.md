@@ -173,16 +173,17 @@ Il controller verifica nel namespace che il PID 1 sia la shell del cancello, con
 
 La sonda `actuator` esegue la GET sul loopback del container al percorso dichiarato. Accetta i
 codici elencati in `acceptStatus`. Se il profilo dichiara `jsonStatus`, il campo `status`
-dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. Per ogni
-modulo Java a cancello, la barriera richiede anche la prova del marker Spring `Started`. Per una
-generazione priva di prova il controller cerca il marker nei log del CID a partire dal suo
-`StartedAt` Docker. Un nuovo apply può riusare la prova nelle ricevute private di avvio per la
-stessa coppia CID e `StartedAt`, anche dopo la rotazione dei log. La sonda e le verifiche di
-identità del processo e della generazione si ripetono. La ricevuta registra `javaStartedAt`.
+dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. I moduli
+Java rispondono `UP` solo ad avvio concluso, perché la loro sonda comprende `readinessState` di Spring.
+I log non fanno da prova: dopo uno stacco della corrente possono contenere byte nulli e Docker non li
+legge più. La sonda e le verifiche di
+identità del processo e della generazione si ripetono.
 Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra prima di
 ricalcolare l’hash.
 
 Il budget del modulo decorre dall’operazione di start o skip. Ogni GET è limitata dal tempo residuo e da `timeoutSeconds`. Dimensionare il livello per l’avvio dei suoi membri e per le sonde. In caso di scadenza la ricevuta riporta `status=HELD`, `reason=READINESS_NOT_UP`, livello e modulo. Un rifiuto di apertura riporta `reason=GATE_HELD` e il dettaglio in `gateReason`. Entrambi gli esiti fermano anche il boot. Un nuovo apply verifica l’applicazione già avviata. Una shell trovata già in attesa richiede riconciliazione con l’owner dell’upgrade, anche dopo una risposta persa al segnale.
+
+Per un modulo con [ripartenza automatica](OUF_SERVICE_SELF_RECOVERY.md) indicare in `gate.entrypoint` il cancello con supervisione. La shell resta il PID 1 e il controller verifica comando ed eseguibile sul processo figlio. Se trova l’applicazione in pausa fra due avvii la considera già ammessa, non invia un secondo segnale e attende la prontezza.
 
 ### Comandi equivalenti in emergenza
 
@@ -241,11 +242,11 @@ argv_matches '.gate.command'
 
 Con le due unità installate, systemd ordina R3 dopo la piattaforma. Configurare in R3 `platformReceipts` con la directory delle ricevute di questa installazione. Il successo del boot pubblica `boot-<bootId senza trattini>.json`. Prima dello stop, fermare i peer esclusi con il loro owner. Il plan e ogni effetto di stop verificano che siano fermi (`GOVERNED_CONTAINER_RUNNING`). Lo start presidiato mantiene il lifecycle di R3 sotto il suo owner.
 
-L’unità verifica i digest del sorgente installato e dell’interprete. Il driver verifica il profilo e il binding Docker. Registra in modo esclusivo il boot ID del kernel nella directory persistente delle ricevute prima del primo inventario. Una seconda invocazione nello stesso boot restituisce `BOOT_ALREADY_ATTEMPTED`. Il lock della directory serializza le operazioni del controller.
+L’unità verifica i digest del sorgente installato e dell’interprete. Il driver verifica il profilo e il binding Docker. Registra il boot ID del kernel nella directory persistente delle ricevute prima del primo inventario. Il lock della directory serializza le operazioni del controller. Nel profilo con guardiano, un nuovo processo riprende un tentativo interrotto o rinviato. Dopo il completamento confermato restituisce `BOOT_ALREADY_ATTEMPTED`.
 
 Le attese crescenti nel profilo sono intervalli fra tentativi. Ogni livello dispone di un primo tentativo e di un ulteriore tentativo per intervallo. Su errore transitorio Docker o timeout di prontezza il driver riosserva l’inventario prima di riprovare quel livello e verifica gli ID autorizzati. Un diniego di identità o di binding interrompe il ciclo. Il tempo massimo dell’unità deriva dai timeout di inventario e di livello, dai tentativi e dalle attese, con margine per l’avvio e la scrittura delle ricevute.
 
-Un fallimento conclusivo del driver scrive `PLATFORM_BOOT_START_FAILED` nella directory degli incidenti e sul journal a priorità `err`. L’incidente contiene schema, codice, tempo, livello, container e motivo. Livello e container valgono `null` per un errore precedente all’identificazione del bersaglio. Per un errore di systemd precedente all’ingresso nel driver, consultare il journal dell’unità. Conservare il marcatore anche dopo un’interruzione e riprendere con plan e apply presidiati.
+Un fallimento del ciclo scrive `PLATFORM_BOOT_START_FAILED` nella directory degli incidenti e sul journal a priorità `err`. L’incidente contiene schema, codice, tempo, livello, container e motivo. Livello e container valgono `null` per un errore precedente all’identificazione del bersaglio. Per un errore di systemd precedente all’ingresso nel driver, consultare il journal dell’unità. Conservare il marcatore. Nel profilo con guardiano systemd riprova automaticamente con una pausa crescente fino a 60 secondi. Ogni tentativo verifica di nuovo identità, transazioni e consensi. Vedi [ripresa dopo uno stacco](OUF_STACCO_1388.md).
 
 ## Verifiche riproducibili
 

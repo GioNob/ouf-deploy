@@ -1,0 +1,38 @@
+name: Raggiungibilità pubblica OUF
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency: salute-esterna
+jobs:
+  verifica:
+    if: ${{ vars.OUF_PUBLIC_HOST != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Verifica il solo bordo HTTPS
+        env:
+          PUBLIC_HOST: ${{ vars.OUF_PUBLIC_HOST }}
+        run: |
+          python3 -I -B - <<'PY'
+          import http.client, ipaddress, os, re, socket, ssl
+          host = os.environ["PUBLIC_HOST"]
+          try:
+              label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              if len(host) > 253 or not re.fullmatch(r"(?:" + label + r"\.)+[a-z]{2,63}", host):
+                  raise ValueError
+              addr = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)[0][4][0]
+              if not ipaddress.ip_address(addr).is_global:
+                  raise ValueError
+              ctx = ssl.create_default_context()
+              with socket.create_connection((addr, 443), timeout=10) as raw:
+                  with ctx.wrap_socket(raw, server_hostname=host) as peer:
+                      peer.sendall(f"GET /salute HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                      response = http.client.HTTPResponse(peer)
+                      response.begin()
+                      if response.status != 204:
+                          raise ValueError
+          except Exception:
+              raise SystemExit("Pagina di salute non raggiungibile o risposta inattesa") from None
+          PY

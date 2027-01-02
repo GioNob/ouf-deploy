@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_module_release import ROOT, TESTED, artifact, sha
 from module_release import transport
@@ -84,12 +84,14 @@ class SemanticTransport(unittest.TestCase):
         ci.update({k: receipt[k] for k in ("runId", "runAttempt", "artifactId", "zipSha256")}, imageId=self.target_id)
         spec = dict(ci=ci, inbox=str(self.inbox), migrationsField="flywayMigrations", predecessorMigrations=[])
         with patch("store.sync_dir"), patch("successor_image.Docker") as engine:
-            def load(archive, facts):
+            journal = Journal(self.root / "run", guard=Mock())
+            def load(archive, facts, *, guard):
+                self.assertIs(guard, journal.guard)
                 self.assertEqual(archive.read(), self.image)
                 self.assertEqual(facts["testedCommit"], TESTED)
                 return self.target_id
             engine.return_value.load.side_effect = load
-            result = admit(dict(successorImage=spec, socket="fixture"), Journal(self.root / "run"), self.api.__getitem__)
+            result = admit(dict(successorImage=spec, socket="fixture"), journal, self.api.__getitem__)
             engine.return_value.load.assert_called_once()
         self.assertEqual(result["newMigrations"], MIGRATIONS)
 

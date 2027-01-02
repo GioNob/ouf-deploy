@@ -16,7 +16,9 @@ runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 
 class CompleteSourceClosure(unittest.TestCase):
     def sources(self):
-        owner=Path(os.environ.get('OUF_CHATBOT_ONBOARDING_ROOT',str(ROOT.parent/'onboarding-review-work')))
+        owner=Path(os.environ.get('OUF_CHATBOT_ONBOARDING_ROOT',ROOT/'.pairwise/onboarding'))
+        if not owner.is_dir():
+            raise unittest.SkipTest('Set OUF_CHATBOT_ONBOARDING_ROOT to the Onboarding checkout')
         paths=json.loads((ROOT/'tools/chatbot_file_cohort/source_paths.json').read_text())
         return {name:((owner/path.split(':',1)[1]) if path.startswith('ouf-onboarding:') else ROOT/path).read_bytes()
                 for name,path in paths.items()}

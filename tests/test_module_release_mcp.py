@@ -147,7 +147,9 @@ class Release(unittest.TestCase):
         self.assertEqual((receipt["restoredCid"], receipt["predecessorImageId"], receipt["predecessorReadyHttp"]),
                          (OLD, return_operation.MCP_123_IMAGE, 204))
         self.assertEqual(receipt["targetSchemaSha256"], self.p["migration"]["targetSchemaSha256"])
-        self.assertEqual(response["returnReceipt"]["receiptSha256"], digest(receipt))
+        self.assertIn("eventAt", receipt)
+        self.assertEqual(response["returnReceipt"]["receiptSha256"],
+                         digest({k: v for k, v in receipt.items() if k != "eventAt"}))
         self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
         self.assertEqual(self.db, state)
         self.assertTrue(any("stop:2" in events and "gate:1" not in events for events in self.batch_reads))
@@ -450,8 +452,12 @@ class Release(unittest.TestCase):
         env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=self.cfg["commit"],
                    PHASE="plan", DIGEST=self.req["digest"], REVIEW_TOKEN="fixture",
                    GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
-        with patch.dict(os.environ, env), patch("subprocess.run", return_value=Mock(stdout=json.dumps(plan))):
+        waiting = dict(status="RETRY", digest=self.req["digest"], automatic=True, reason="DATABASE_READ_FAILED")
+        replies = [Mock(returncode=0, stdout=json.dumps(value)) for value in [waiting]*4+[plan]]
+        with patch.dict(os.environ, env), patch("subprocess.run", side_effect=replies) as call, patch("time.sleep"):
             client()
+            self.assertEqual(call.call_count, 5)
+            self.assertTrue(all(c == call.call_args for c in call.call_args_list))
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         self.assertEqual(fields["retention"], "false")
         self.assertEqual(json.loads(fields["migrations"]), migration["migrations"])

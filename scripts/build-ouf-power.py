@@ -26,14 +26,14 @@ def delivery():
                 raise ValueError("Pin R3 diverso per " + path)
             yield path, raw
     yield "r3-pins.json", json.dumps(pins, sort_keys=True).encode()
-    for path in ["scripts/ouf-spegni", "scripts/ouf-accendi", "scripts/ouf-r3-metti-al-sicuro",
+    for path in ["scripts/ouf-rilasci", "scripts/ouf-spegni", "scripts/ouf-accendi", "scripts/ouf-r3-metti-al-sicuro",
                  "ops/vps/ouf-power.json", "ops/vps/ouf-power.example.json",
                  "ops/vps/systemd/ouf-accendi.service", "docs/OUF_ACCENDI_SPEGNI.md",
                  *("tools/platform_restart/" + m + ".py" for m in
                    ("__init__", "controller", "profile", "docker", "identity", "power", "power_engine",
-                    "power_units", "power_r3", "power_boot")),
+                    "power_units", "power_r3", "power_boot", "register")),
                  *("tools/module_release/" + m + ".py" for m in
-                   ("__init__", "frame", "contract", "public_output", "fingerprints"))]:
+                   ("__init__", "frame", "contract", "public_output", "fingerprints", "history", "messages", "supervised_gate"))]:
         yield path, (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
 
 

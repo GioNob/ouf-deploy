@@ -71,6 +71,9 @@ def client(row, label):
          and all(ord(ch) >= 32 for ch in key), "PROFILE_OBJECT_KEY")
     need(all(name != result["store"] for _, name in files), "PROFILE_CREDENTIAL_FILES")
     result["knownKey"] = key
+    if "siteCa" in row:
+        result["siteCa"] = path(row["siteCa"]["path"])
+        result["siteCaSha256"] = matches(row["siteCa"]["sha256"], HEX)
     result["trust"] = result["destination"] + "/" + result["store"]
     return result
 

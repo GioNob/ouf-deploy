@@ -1,0 +1,14 @@
+{
+  "example": {
+    "bridge": "10.80.3.0/29",
+    "uplink": "wan0",
+    "resolver": "192.0.2.53",
+    "exclude_cidrs": ["198.51.100.0/24"]
+  },
+  "probes": {
+    "public": {
+      "probe-term": "latitudine",
+      "probe-resource": "https://w3id.org/italia/onto/CLV/lat"
+    }
+  }
+}

@@ -10,7 +10,11 @@ import stat
 import subprocess
 import time
 
-from .profile import HEX, Held, custody, require
+if __package__ == "platform_restart":  # Installed archive, as in identity.py.
+    from module_release.frame import settled
+else:
+    from ..module_release.frame import settled
+from .profile import HEX, Held, custody, require, safe_socket, supervised_gate
 
 # A header followed by one record per endpoint. IPAMConfig survives stop.
 INSPECT = (
@@ -23,13 +27,15 @@ INSPECT = (
     '{{with index $e "IPAMConfig"}}{{json (index . "IPv4Address")}}{{else}}null{{end}}]{{end}}'
 )
 
+MEMORY_INSPECT = INSPECT.replace("null{{end}}]", "null{{end}},{{json .HostConfig.Memory}}]", 1)
 GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .State.StartedAt}},'
                 '{{json .State.Pid}},{{json .Image}},{{json .Config.Entrypoint}},{{json .Config.Cmd}}]')
 BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")
 BASELINE_INSPECT = "[" + ",".join("{{json ." + field + "}}" for field in BASELINE_FIELDS) + "]"
 IMAGE_LAUNCH = '[{{json .Id}},{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Config.Env}}]'
-START_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
-JAVA_STARTED = re.compile(r"\bStarted [\w.$]+ in [0-9]+(?:\.[0-9]+)? seconds?\b")
+
+
+SETTLE = 2
 
 
 class GateHeld(Held):
@@ -48,7 +54,7 @@ def pid1_state(pid, gate):
     expected = [os.fsencode(arg) for arg in gate["command"]] + [b""]
     if argv == [os.fsencode(arg) for arg in gate["entrypoint"]] + expected:
         caught = int(status["SigCgt"], 16) & (1 << (signal.SIGUSR1 - 1))
-        return "armed" if caught else "arming"
+        return supervised_gate.pid1_state(proc, gate) if supervised_gate.is_supervised(gate["entrypoint"]) else "armed" if caught else "arming"
     if argv == expected:
         command = gate["command"][0]
         exe = (proc / "exe").readlink()
@@ -73,7 +79,7 @@ class Docker:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             require(digest == binding["sha256"], "DOCKER_HASH_CHANGED")
             self.identity = identity
-        custody(self.cfg["dockerSocket"], stat.S_ISSOCK)
+        custody(safe_socket(self.cfg["dockerSocket"]), stat.S_ISSOCK)
 
     def command(self, *args, deadline=None):
         signal_command = (len(args) == 3 and args[:2] == ("kill", "--signal=USR1")
@@ -102,10 +108,12 @@ class Docker:
 
     def inspect(self, cid, deadline=None):
         require(HEX.fullmatch(cid), "INVALID_CID")
-        lines = self.command("inspect", "--type", "container", "--format", INSPECT, cid,
+        lines = self.command("inspect", "--type", "container", "--format",
+                             MEMORY_INSPECT if "recovery" in self.cfg else INSPECT, cid,
                              deadline=deadline).splitlines()
         try:
             header, *networks = (json.loads(line) for line in lines)
+            limits = {"memory": header.pop()} if "recovery" in self.cfg else {}
             found, name, status, running, restarting, since, policy, health = header
             policy_name, retry_count = policy
             require(found == cid and isinstance(name, str) and name.startswith("/")
@@ -119,7 +127,7 @@ class Docker:
                     for k, v in (("live", live), ("static", static))}
             return dict(cid=cid, name=name[1:], status=status, running=running, restarting=restarting,
                         startedAt=since, restartPolicy=dict(name=policy_name, maximumRetryCount=retry_count),
-                        health=health, networks=endpoints)
+                        health=health, networks=endpoints, **limits)
         except (TypeError, ValueError):
             raise Held("INSPECT_INVALID") from None
 
@@ -152,11 +160,23 @@ class Docker:
         found, name, _, _, _, image, entry, cmd = json.loads(raw)
         return dict(Id=found, Name=name, Image=image, Config=dict(Entrypoint=entry, Cmd=cmd))
 
+    def install_frame(self, cid):
+        require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
+        # No environment or credentials are needed to identify the installed generation.
+        fmt = ('[{{json .Id}},{{json (index .Config.Labels "ouf.install.plan")}},'
+               '{{json .Mounts}},{{json .NetworkSettings.Networks}}]')
+        return json.loads(self.command("inspect", "--type", "container", "--format", fmt, cid))
+
+    def release_label(self, cid):
+        require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
+        return json.loads(self.command("inspect", "--type", "container", "--format",
+                                       '{{json (index .Config.Labels "ouf.release.plan")}}', cid))
+
     def release_frame(self, cid):
         # The compact journal owns the other fields of the API 1.44 snapshot.
         require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
         raw = self.command("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid)
-        return dict(zip(BASELINE_FIELDS, json.loads(raw), strict=True))
+        return settled(dict(zip(BASELINE_FIELDS, json.loads(raw), strict=True)))
 
     def image_defaults(self, image):
         require(isinstance(image, str) and image.startswith("sha256:") and HEX.fullmatch(image[7:]),
@@ -166,14 +186,22 @@ class Docker:
         require(found == image, "RELEASE_IMAGE_MISMATCH")
         return dict(Entrypoint=entry, Cmd=cmd, Env=env)
 
-    def java_started(self, cid, since, deadline):
-        if not (HEX.fullmatch(cid) and START_TIME.fullmatch(since)):
-            raise GateHeld("START_GENERATION_INVALID")
-        logs = self._command(("logs", "--since", since, "--tail", "2000", cid), deadline,
-                             stderr=subprocess.STDOUT)
-        return JAVA_STARTED.search(logs) is not None
-
     def gate_state(self, step, gate, deadline):
+        """Right after a start PID 1 is still the runtime, and the next exec changes its argv in two steps.
+
+        Read everything again for a short time. A command that stays different is still refused.
+        """
+        limit = time.monotonic() + SETTLE
+        while True:
+            try:
+                return self._gate_state(step, gate, deadline)
+            except GateHeld as held:
+                now = time.monotonic()
+                if held.detail != "PID1_COMMAND_MISMATCH" or now >= limit or deadline is not None and now >= deadline:
+                    raise
+            time.sleep(0.05)
+
+    def _gate_state(self, step, gate, deadline):
         cid = step["observation"]["cid"]
         require(HEX.fullmatch(cid), "INVALID_CID")
         try:

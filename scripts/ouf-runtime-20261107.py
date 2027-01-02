@@ -557,6 +557,11 @@ def main():
     except (OSError, KeyError, subprocess.SubprocessError, ValueError) as exc:
         reason = str(exc)
         report['reason'] = reason if re.fullmatch('[A-Z][A-Z0-9_]+', reason) else type(exc).__name__
+        report.update(soggetto="Avvio dei servizi OUF", motivo="stato o dipendenze del servizio non confermati",
+                      azione="verificare l’ultimo ruolo avviato e la sua sonda prima di riprendere")
+        if mode not in ('e2e', 'seaweedfs', 'auth', 'mcp', 'semantic'):
+            report.update(mode=None, motivo="modalità di avvio non riconosciuta",
+                          azione="scegliere e2e, seaweedfs, auth, mcp o semantic")
     print(json.dumps(report, sort_keys=True))
     return int(report['status'] == 'HELD')
 

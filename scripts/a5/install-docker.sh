@@ -4,17 +4,29 @@ export DEBIAN_FRONTEND=noninteractive
 
 case $# in
     0) docker_version=29.8.1; runtime_version=2.3.5 ;;
+    7)
+        # machine.py esegue il ramo offline con Bash. Nessun comando o argomento su stderr pubblico.
+        if [ -n "${BASH_VERSION:-}" ]; then
+            set -E
+            trap 'printf "OUF_DOCKER %s\n" "$LINENO" >&2' ERR
+        fi
+        test "$1" = --local
+        docker_version=$2; docker_archive=$3; docker_sha=$4
+        runtime_version=$5; runtime_archive=$6; runtime_sha=$7
+        ;;
     11)
         docker_version=$1; runtime_version=$4
         docker_url=$2; docker_sha=$3; runtime_url=$5; runtime_sha=$6
         ;;
     *) exit 2 ;;
 esac
-apt-get -o Acquire::Retries=3 update
+if [ "$#" -ne 7 ]; then
+    apt-get -o Acquire::Retries=3 update
+fi
 if [ "$#" -eq 11 ]; then
     apt-get install -y --no-install-recommends "git=$7" "gh=$8" "openssl=$9" \
         "sudo=${10}" "util-linux=${11}" ca-certificates curl hyperv-daemons iptables nftables
-else
+elif [ "$#" -eq 0 ]; then
     apt-get install -y --no-install-recommends ca-certificates curl hyperv-daemons iptables nftables
 fi
 
@@ -37,17 +49,38 @@ if [ "$#" -eq 0 ]; then
 fi
 printf '%s\n' "$docker_sha" | grep -Eq '^[0-9a-f]{64}$'
 printf '%s\n' "$runtime_sha" | grep -Eq '^[0-9a-f]{64}$'
-download "$docker_url" "$docker"
-download "$runtime_url" "$runtime"
+if [ "$#" -eq 7 ]; then
+    cp -- "$docker_archive" "$docker"
+    cp -- "$runtime_archive" "$runtime"
+else
+    download "$docker_url" "$docker"
+    download "$runtime_url" "$runtime"
+fi
 printf '%s  %s\n' "$docker_sha" "$docker" | sha256sum --check --strict -
 printf '%s  %s\n' "$runtime_sha" "$runtime" | sha256sum --check --strict -
 
 tar -xzf "$docker"
 tar -xzf "$runtime"
-install -m 0755 docker/docker docker/dockerd docker/docker-init docker/docker-proxy docker/runc /usr/bin/
-install -m 0755 bin/containerd bin/containerd-shim-runc-v2 bin/ctr /usr/local/bin/
+# After an interrupted enable one binary can already be in use.
+publish() {
+    if [ "$local_install" = yes ] && [ -f "$2" ]; then
+        cmp -s "$1" "$2" || exit 1
+        return
+    fi
+    tmp=$(mktemp "$2.XXXXXX")
+    install -m "$3" "$1" "$tmp"
+    mv -fT "$tmp" "$2"
+}
+local_install=no
+if [ "$#" -eq 7 ]; then local_install=yes; fi
+for name in docker dockerd docker-init docker-proxy runc; do
+    publish "docker/$name" "/usr/bin/$name" 0755
+done
+for name in containerd containerd-shim-runc-v2 ctr; do
+    publish "bin/$name" "/usr/local/bin/$name" 0755
+done
 
-cat >/etc/systemd/system/containerd.service <<'EOF'
+cat >containerd.service <<'EOF'
 [Unit]
 Description=containerd container runtime
 After=network.target
@@ -65,7 +98,7 @@ UMask=0022
 WantedBy=multi-user.target
 EOF
 
-cat >/etc/systemd/system/docker.service <<'EOF'
+cat >docker.service <<'EOF'
 [Unit]
 Description=Docker Engine
 Requires=containerd.service
@@ -85,6 +118,9 @@ UMask=0022
 WantedBy=multi-user.target
 EOF
 
+for unit in containerd.service docker.service; do
+    publish "$unit" "/etc/systemd/system/$unit" 0644
+done
 systemctl daemon-reload
 systemctl enable --now containerd.service docker.service
 test "$(docker version --format '{{.Server.Version}}')" = "$docker_version"

@@ -66,10 +66,11 @@ elif role == "docker":
         subprocess.run([sys.executable, "-I", "-B", __file__, str(root), "psql",
                         *args[args.index("psql")+1:]], check=True)
     elif "pg_dumpall" in args:
-        count = 1 if '--exclude-database="example"' in args else 2
+        count = 0 if "--globals-only" in args else 1 if '--exclude-database="example"' in args else 2
         print("-- PostgreSQL database dump complete\n" * count + "-- PostgreSQL database cluster dump complete")
     elif "pg_dump" in args:
-        assert '--exclude-table-data="fixture"."sessions"' in args
+        if "--no-password" not in args:
+            assert '--exclude-table-data="fixture"."sessions"' in args
         print("-- PostgreSQL database dump complete")
     elif args[2:4] == ["sh", "-c"] and "etcdctl endpoint status -w json" in args[4]:
         output([{"Status": {"dbSize": 8192}}])

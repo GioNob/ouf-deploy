@@ -17,10 +17,10 @@ import unittest
 from unittest.mock import MagicMock,patch
 
 ROOT=Path(__file__).resolve().parents[1]
-APP=ROOT if (ROOT/'tools/semantic_application_cutover/engine_creation.py').is_file() else ROOT.parent/'file-profile-work'
-TOKEN=ROOT if (ROOT/'tools/semantic_policy_token_owner/owner_installation.py').is_file() else ROOT.parent/'token-owner-installer-work'
-GATEWAY=Path(os.environ.get('OUF_GATEWAY_SOURCE',ROOT.parent/'gateway-read-scope-work'))
-sys.path[:0]=[str(ROOT),str(TOKEN),str(APP),str(GATEWAY),str(APP/'tests'),
+APP=ROOT
+TOKEN=ROOT
+GATEWAY=Path(os.environ['OUF_GATEWAY_SOURCE']) if os.environ.get('OUF_GATEWAY_SOURCE') else None
+sys.path[:0]=[str(ROOT),str(TOKEN),str(APP),*([str(GATEWAY)] if GATEWAY else []),str(APP/'tests'),
     str(TOKEN/'tools/semantic_policy_token_owner'),str(APP/'tools/semantic_application_cutover'),
     str(APP/'tools/semantic_database_cutover'),str(APP/'tools/semantic_cohort_admission/cohort-draft')]
 import test_cutover_authority_native as crypto
@@ -136,6 +136,8 @@ class GatewayPublication(unittest.TestCase):
 
 class Projection(unittest.TestCase):
     def test_file_cohort_materializers_leave_gateway_operational_routes_retained(self):
+        if not GATEWAY:
+            self.skipTest('Set OUF_GATEWAY_SOURCE to the Gateway checkout')
         from tools.compile_config import compile_config
         from tools.apply_installation_projection import apply_projection
         runtime=apply_projection(compile_config(GATEWAY/'ouf-config'),

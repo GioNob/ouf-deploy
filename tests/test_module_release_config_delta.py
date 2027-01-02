@@ -20,7 +20,7 @@ import test_module_release as fixture
 from test_module_install import setup_profile
 import test_privileged_executor_install as installer_fixture
 import module_operation
-from tools.module_release import frame_spec, install_contract, install_operation as install, retention
+from tools.module_release import messages, frame_spec, install_contract, install_operation as install, retention
 import mandate
 import store
 from tools.module_release import config_delta, operation, recovery, return_operation, transport
@@ -66,6 +66,10 @@ def request_for(kind, module, phase="plan"):
 def executor_with_busy_lock(root, policy_module, profile, *, operation_name="module-release", phase="plan",
                             raw_request=None, installation_fd=None):
     """Run the CLI and capture its public output with the operation lock occupied."""
+    # Resolve current dispatch dependencies before substituting the historical
+    # mandate. Neither dispatch runs in these pre-dispatch failure cases.
+    import pipeline
+    import gateway_operation
     script = str(root / "scripts/ouf-a2-executor")
     name = profile.get("module", "mcp")
     req = request_for(operation_name, name, phase)
@@ -90,7 +94,8 @@ def executor_with_busy_lock(root, policy_module, profile, *, operation_name="mod
 
     with ExitStack() as stack:
         enter = stack.enter_context
-        enter(patch.dict(sys.modules, {"fcntl": locks, "mandate": policy_module}))
+        enter(patch.dict(sys.modules, {"fcntl": locks, "mandate": policy_module,
+                                       "pipeline": pipeline, "gateway_operation": gateway_operation}))
         enter(patch.object(sys, "argv", [script]))
         enter(patch.object(sys, "flags", flags))
         enter(patch.object(sys, "path", list(sys.path)))
@@ -160,7 +165,7 @@ class InvalidDeltaTest(unittest.TestCase):
                     self.assertEqual(operation.plan(case.p, case.rt),
                                      {"status": "HELD", "reason": reason, "rollback": "UNVERIFIED"})
                     public, locks, attempts = executor_with_busy_lock(fixture.ROOT, mandate, case.p)
-                    self.assertEqual((public, locks, attempts), ((1, "", reason + "\n"), 0, 0))
+                    self.assertEqual((public, locks, attempts), ((1, "", reason + "\n" + messages.describe(reason) + "\n"), 0, 0))
         self.assertEqual(set(case.root.rglob("*")), files)
         self.assertEqual(case.rt.events, [])
 
@@ -714,7 +719,7 @@ class InvalidDeltaTest(unittest.TestCase):
         profile = json.loads(fixture.PROFILE.with_name("mcp.example.json").read_bytes())
         profile["configDelta"] = self.marker
         output, opens, locks = executor_with_busy_lock(fixture.ROOT, mandate, profile)
-        self.assertEqual(output, (1, "", self.code + "\n"))
+        self.assertEqual(output, (1, "", self.code + "\n" + messages.describe(self.code) + "\n"))
         self.assertEqual((opens, locks), (0, 0))
 
     def test_DEP_58LJ_02_direct_return_denies_before_lock_directory(self):
@@ -815,7 +820,7 @@ class InvalidDeltaTest(unittest.TestCase):
             if phase in retention.COMMAND:
                 profile = dict(p, migration=dict(p["migration"], retentionAdmin032={}))
             output, _, _ = executor_with_busy_lock(fixture.ROOT, mandate, profile, operation_name=kind, phase=phase)
-            self.assertEqual(output, (1, "", reason + "\n"))
+            self.assertEqual(output, (1, "", reason + "\n" + messages.describe(reason) + "\n"))
 
         def installer_cli(mode):
             argv = ["install-ouf-a2", mode, str(bootstrap.path)]
@@ -902,7 +907,9 @@ class InvalidDeltaTest(unittest.TestCase):
                         else:
                             self.assertEqual((result["status"], result["reason"]), ("HELD", reason))
                             self.assertNotIn(self.marker, json.dumps(result))
-                    self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+                    expected = messages.describe(reason) + "\n" if name == "transport.cli" else ""
+                    self.assertEqual((out.getvalue(), err.getvalue()), ("", expected))
+                    self.assertNotIn(self.marker, err.getvalue())
                     self.assertEqual(effects, [])
                     for guard in (*guards, rt, get):
                         self.assertEqual(guard.mock_calls, [])
@@ -946,13 +953,13 @@ class InstalledDeltaTest(unittest.TestCase):
         self.receipt.write_bytes(b"retained receipt")
         case.prepare_installer_cli()
 
-    def cli(self, mode, *args):
+    def cli(self, mode, *args, warning=""):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", ["install", mode, str(self.case.path), *args]), \
                 redirect_stdout(out), redirect_stderr(err):
             self.case.inst.main()
         self.assertNotIn(self.marker, out.getvalue())
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), warning)
         return out.getvalue()
 
     def test_DEP_58LN_03_installer_plans_replacement_and_protects_old_journal(self):
@@ -976,7 +983,9 @@ class InstalledDeltaTest(unittest.TestCase):
     def test_DEP_58LP_01_installed_delta_is_absent_from_plan_and_receipt(self):
         plan = json.loads(self.cli("plan"))
         self.assertNotIn(self.marker, json.dumps(plan))
-        applied = self.cli("apply", "--plan-sha256", plan["planSha256"])
+        # Replacing an installation without a recent copy is announced (D-245), never silent.
+        applied = self.cli("apply", "--plan-sha256", plan["planSha256"], warning=
+                           "Nessuna copia recente verificabile. Installare ouf-copia per usare --con-copia.\n")
         published, status = applied.rstrip().rsplit("\n", 1)
         self.assertEqual(json.loads(published), plan)
         self.assertEqual(status, "OUF_A2_INSTALLED")
@@ -1146,9 +1155,16 @@ class FingerprintPerimeter(unittest.TestCase):
         policy = json.loads(case.path.read_bytes())
         # A managed name that looks like code is also declared as a key source.
         path = case.inst.ROOT / "lib" / "archiveSha256.py"
-        policy["gateway"]["keyFile"] = str(path)
+        policy["gateway"]["keyFile"] = "/fixture/lib/"+path.name if os.name == "nt" else str(path)
         case.path.write_text(json.dumps(policy))
         files = case.inst.inspect(case.path)
+        if os.name == "nt":
+            # Translate the validated POSIX target to the same managed file in the local fixture.
+            profile = case.inst.ROOT / "profile.json"
+            raw, mode = files[profile]
+            local = json.loads(raw)
+            local["gateway"]["keyFile"] = str(path)
+            files[profile] = json.dumps(local).encode(), mode
         data = secrets.token_bytes(32)
         files[path] = data, 0o600
         spec = case.inst.manifest(files)

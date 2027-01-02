@@ -34,6 +34,14 @@ from tools.module_release import frame, operation, recovery, return_operation
 REFERENCE = "6ae7001aee5a845b774f3a6b9d82174aa202ba45"
 # Keep the interrupted-restore and last-claim fault matrix pinned to its original oracle.
 FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
+# Compare the original bytes, including whitespace, key order and trailing text.
+# Only diagnostics in messages and reason fields have a volatile source line.
+_LOCATION = re.compile(
+    rb'((?:"(?:reason|rollbackReason|releaseReason)"\s*:\s*"|^| cause=)'
+    rb'(?:FLYWAY_OUTCOME_UNCONFIRMED/)?'
+    rb'(?:RELEASE_IO_OR_INPUT_ERROR/|A2_EVIDENCE_UNPROVEN/)[A-Za-z_]\w*@[\w.-]+:)[1-9]\d*(?=$|\s|")'
+)
+
 # The integrated main parent defines the T2 delta. The merge pins its source locations.
 INTEGRATED_REFERENCE = "81c2e261c7c88e2a358920a98514f3ab614d3905"
 T2_SOURCE_REFERENCE = "119a2f31d390f37b37bfa25629ce0ba57ec9ccf4"
@@ -68,7 +76,7 @@ NIGHT_0607_SOURCE_REFERENCES = {
     "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
 }
 # Sprint 05 tasks 914, 921, 947 (ouf-spegni/ouf-accendi, PR #380): reviewed baseline.
-POWER_SOURCE_REFERENCE = "1d1b79abfd98d4413937194f7f1a058a5eab2b5e"
+POWER_SOURCE_REFERENCE = "ef22ce5e1b3f94b7c3e1b8b910cbbb5df0141c88"
 POWER_REGISTER_REFERENCE = "051e0a9f6fc6ce81d1c113726f3741b2817a1d9e"
 POWER_SOURCE_PATHS = frozenset({
     "tools/platform_restart/controller.py",
@@ -163,6 +171,46 @@ D144_SOURCE_PATHS = frozenset({
     "tools/privileged_executor/pipeline.py",
     "tools/semantic_application_cutover/gated_creation_plan.py",
 })
+
+
+def historical_result(value):
+    if value.get("status") in ("READY", "ROLLED_BACK"):
+        operation.event_fields(value)
+        return {k: v for k, v in value.items() if k != "eventAt"}
+    return value
+
+
+def historical_journal(root):
+    """Keep the original bytes, except the new top-level UTC field on terminal receipts."""
+    files = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if path.name in ("receipt.json", "return-receipt.json", "apply.result", "migrate.result", "rollback.result"):
+            if b'"eventAt":' in raw:
+                row = json.loads(raw)
+                expected = historical_result(row)
+                if "eventAt" in row and "eventAt" not in expected:
+                    field = b'"eventAt":' + json.dumps(row["eventAt"]).encode() + b','
+                    raw = raw.replace(field, b"", 1)
+                    if json.loads(raw) != expected:
+                        raise AssertionError("Unexpected eventAt location")
+        files[path.relative_to(root)] = raw
+    return files
+
+
+def parity(value):
+    """Split at diagnostic line numbers without parsing or rewriting journal bytes."""
+    if isinstance(value, (bytes, str)):
+        raw = value.encode() if isinstance(value, str) else value
+        return type(value), _LOCATION.split(raw)
+    if isinstance(value, dict):
+        return {key: parity(item) if isinstance(key, Path) or key in ("reason", "rollbackReason", "releaseReason") else item
+                for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(map(parity, value))
+    return value
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -292,7 +340,7 @@ class ProcessFiles:
         os.close(fd)
 
 
-class NoDeltaParity(unittest.TestCase):
+class ReleaseReferences(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         reference = cls.load_reference(REFERENCE, "dep58lf_reference")
@@ -305,6 +353,7 @@ class NoDeltaParity(unittest.TestCase):
 
     @classmethod
     def load_reference(cls, revision, namespace):
+        namespace += "_" + cls.__name__
         tmp = cls.enterClassContext(tempfile.TemporaryDirectory())
         try:
             archive = subprocess.check_output(["git", "archive", "--format=zip", revision, "tools/module_release",
@@ -313,13 +362,13 @@ class NoDeltaParity(unittest.TestCase):
                                                "tools/privileged_executor/mandate.py", "tools/privileged_executor/store.py",
                                                "tools/privileged_executor/module_operation.py",
                                                "tools/privileged_executor/module_receipt.py"],
-                                              cwd=fixture.ROOT, stderr=subprocess.PIPE)
+                                              cwd=fixture.ROOT, timeout=60, stderr=subprocess.PIPE)
         except subprocess.CalledProcessError:
             if revision != REFERENCE or "CI" in os.environ:
                 raise
-            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=fixture.ROOT)
+            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=fixture.ROOT, timeout=60)
             if shallow.strip() == b"true" and subprocess.run(
-                    ["git", "cat-file", "-e", revision], cwd=fixture.ROOT, stderr=subprocess.DEVNULL).returncode:
+                    ["git", "cat-file", "-e", revision], cwd=fixture.ROOT, timeout=60, stderr=subprocess.DEVNULL).returncode:
                 raise unittest.SkipTest(f"Shallow checkout lacks reference release {revision}") from None
             raise
         root = Path(tmp) / namespace
@@ -342,6 +391,52 @@ class NoDeltaParity(unittest.TestCase):
                 reference_executor = importlib.import_module(executor + ".module_operation")
         return SimpleNamespace(root=root, store=reference_store, executor=reference_executor,
                                mandate=reference_mandate, modules=(operation, recovery, return_operation))
+
+
+class NoDeltaParity(ReleaseReferences):
+    def test_terminal_clock_is_not_part_of_recovery(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        stamp = operation.plan(p, rt)["planSha256"]
+        with patch.object(operation, "unlock_module"):
+            result = operation.apply(p, stamp, rt)
+        self.assertEqual(result["status"], "READY")
+        self.assertIn("eventAt", result)
+        path = Path(p["journal"]) / stamp / "receipt.json"
+        approved = recovery.proposal(p, rt)
+        for date in (None, "2026-01-01T00:00:00+00:00"):
+            row = historical_result(result)
+            if date:
+                row["eventAt"] = date
+            path.write_bytes(mandate.canonical(row))
+            self.assertEqual(recovery.proposal(p, rt), approved)
+        path.write_bytes(mandate.canonical(dict(result, readyHttp=503)))
+        self.assertNotEqual(recovery.proposal(p, rt), approved)
+        path.write_bytes(mandate.canonical(dict(result, eventAt="invalid")))
+        with self.assertRaisesRegex(operation.Held, "MODULE_RECEIPT_DRIFT"):
+            recovery.proposal(p, rt)
+        path.write_bytes(mandate.canonical(result))
+        self.assertEqual(recovery.resume(p, rt, approved), result)
+
+    def test_an_unpublished_receipt_leaves_no_event_time(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        stamp, publish = operation.plan(p, rt)["planSha256"], operation.record
+
+        def lost(root, name, data):
+            if name == "receipt.json":
+                raise OSError(5, "simulated write failure")
+            return publish(root, name, data)
+
+        with patch.object(operation, "record", lost):
+            result = operation.apply(p, stamp, rt)
+        self.assertEqual(result["status"], "HELD")
+        self.assertNotIn("eventAt", result)
+        self.assertEqual(operation.receipt_identity(result), result)
 
     def complete_release(self, modules, case, rt, stamp, interrupted):
         op, rec, ret = modules
@@ -407,12 +502,11 @@ class NoDeltaParity(unittest.TestCase):
             self.assertEqual(len(rt.creates), 1)
             return {"plan": json.dumps(planned).encode(), "inspect": json.dumps(case.rt.docs).encode(),
                     "CREATE": rt.creates[0], "planSha256": stamp.encode(), "Docker calls": rt.calls,
-                    "journal": {f.relative_to(journal): f.read_bytes()
-                                for f in journal.rglob("*") if f.is_file()}}
+                    "journal": historical_journal(journal)}
         finally:
             shutil.rmtree(journal)
 
-    def compare(self, mode, interrupted=False, exercise=None, *, rollback_diagnostic=None):
+    def compare(self, mode, interrupted=False, exercise=None):
         case = mcp.Release()
         self.addCleanup(case.doCleanups)
         case.setUp()
@@ -420,6 +514,7 @@ class NoDeltaParity(unittest.TestCase):
         case.p["journal"] = str(case.root / "journal")
         blob, baseline_db = case.rt.blob, case.db
         self.assertNotIn("configDelta", case.p)
+        self.assertNotIn("generation", case.p)
         results = []
         for modules in (self.reference, (operation, recovery, return_operation)):
             case.db = copy.deepcopy(baseline_db)
@@ -430,15 +525,13 @@ class NoDeltaParity(unittest.TestCase):
             self.assertEqual(case.p["migration"]["mode"], mode)
             results.append(self.run_release(modules, case, interrupted, exercise))
         expected, actual = results
-        if rollback_diagnostic:
-            path = Path(expected["planSha256"].decode()) / "receipt.json"
-            receipt = expected["journal"][path]
-            old, new = (b'"rollbackReason":' + json.dumps(reason).encode() for reason in rollback_diagnostic)
-            self.assertEqual(receipt.count(old), 1)
-            expected["journal"][path] = receipt.replace(old, new)
+        self.assertEqual(expected.keys(), actual.keys())
         for key in expected:
             with self.subTest(field=key):
-                self.assertEqual(expected[key], actual[key])
+                if key == "journal":
+                    self.assertEqual(parity(expected[key]), parity(actual[key]))
+                else:
+                    self.assertEqual(expected[key], actual[key])
 
     def test_DEP_58Q_10_legacy_flyway_bytes(self):
         self.compare_legacy_flyway_bytes()
@@ -466,8 +559,8 @@ class NoDeltaParity(unittest.TestCase):
                         ready = op.migrate(p, plan["planSha256"], stage["migrationSha256"], rt)
                     returned = ret.run(p, plan["planSha256"], rt)
                 self.assertEqual((ready["status"], returned["status"]), ("READY", "ROLLED_BACK"))
-                results.append((rt.calls, rt.creates, json.dumps([plan, stage, ready, returned, rt.engine.docs]).encode(),
-                                {f.relative_to(journal): f.read_bytes() for f in journal.rglob("*") if f.is_file()}))
+                results.append((rt.calls, rt.creates, json.dumps([plan, stage, historical_result(ready),
+                                historical_result(returned), rt.engine.docs]).encode(), historical_journal(journal)))
                 del history[1:]
                 shutil.rmtree(journal)
             self.assertEqual(*results)
@@ -496,8 +589,8 @@ class NoDeltaParity(unittest.TestCase):
                     returned = install.rollback(p, plan["planSha256"], rt)
                 self.assertEqual(ready["status"], "READY", ready)
                 self.assertEqual(returned["status"], "ROLLED_BACK", returned)
-                results.append((rt.calls, rt.creates, json.dumps([plan, ready, returned, engine.docs]).encode(),
-                                {f.relative_to(journal): f.read_bytes() for f in journal.rglob("*") if f.is_file()}))
+                results.append((rt.calls, rt.creates, json.dumps([plan, historical_result(ready),
+                                historical_result(returned), engine.docs]).encode(), historical_journal(journal)))
                 shutil.rmtree(journal)
             self.assertEqual(*results)
 
@@ -518,7 +611,8 @@ class NoDeltaParity(unittest.TestCase):
                     outcomes.append(f"{type(error).__name__}@{Path(last.filename).name}:{last.lineno}")
                     raise
             self.assertEqual(missing.exception.args, ("migration",))
-        self.assertEqual(outcomes, ["KeyError@mandate.py:46", "KeyError@mandate.py:81"])
+        self.assertEqual(outcomes[0], "KeyError@mandate.py:46")
+        self.assertEqual(*(parity("A2_EVIDENCE_UNPROVEN/" + diagnostic) for diagnostic in outcomes))
 
     def compare_legacy_none_denial_and_public_annotation(self):
         case = fixture.ReleaseTest()
@@ -551,7 +645,7 @@ class NoDeltaParity(unittest.TestCase):
             source = Path(directory) / "dep58q_design"
             archive = subprocess.check_output(["git", "archive", "--format=zip", "c8851aba", "tools/module_release",
                                                ".github/scripts/module-release.py", ".github/scripts/release_review.py"],
-                                              cwd=fixture.ROOT)
+                                              cwd=fixture.ROOT, timeout=60)
             with zipfile.ZipFile(io.BytesIO(archive)) as files:
                 files.extractall(source)
             with patch.object(sys, "path", [directory, *sys.path]):
@@ -568,13 +662,24 @@ class NoDeltaParity(unittest.TestCase):
     def test_DEP_58LF_05_none(self):
         self.compare("none", interrupted=False)
 
+    def check_operator_line(self, result):
+        # D-239 appends a human explanation. Preserve byte parity for the
+        # complete original protocol line, exit code, stdout and lock counts.
+        from tools.module_release import messages
+        (exit_code, out, err), locks, dispatches = result
+        protocol, explanation = err.splitlines(keepends=True)
+        code = "INSTALLATION_LOCK_UNAVAILABLE" if "/BlockingIOError@" in protocol else protocol.rstrip()
+        self.assertEqual(explanation, messages.describe(code) + "\n")
+        return (exit_code, out, protocol), locks, dispatches
+
     def test_DEP_58LJ_04_busy_lock_public_error_matches_release(self):
         profile = json.loads(fixture.PROFILE.with_name("mcp.example.json").read_bytes())
         self.assertNotIn("configDelta", profile)
         reference = executor_with_busy_lock(self.reference_root, self.reference_mandate, profile)
         actual = executor_with_busy_lock(fixture.ROOT, mandate, profile)
         self.assertEqual(reference, ((1, "", "A2_EVIDENCE_UNPROVEN/BlockingIOError@ouf-a2-executor:54\n"), 1, 1))
-        self.assertEqual(actual, reference)
+        # D-155: a busy lock is a wait that resumes by itself, no longer a failed release.
+        self.assertEqual(actual, ((75, "A2_LOCK_BUSY\n", ""), 1, 1))
 
     def test_DEP_58LL_03_apply_without_review_request_matches_release(self):
         case = mcp.Release()
@@ -582,7 +687,8 @@ class NoDeltaParity(unittest.TestCase):
         case.setUp()
         req = dict(case.req, phase="apply", digest="a" * 64)
         outcomes = []
-        for name, executor in (("release", self.reference_executor), ("candidate", module_operation)):
+        for name, executor in (("release", self.reference_executor), ("integrated", self.integrated.executor),
+                               ("candidate", module_operation)):
             root = case.root / name
             root.mkdir()
             with patch.object(executor.operation, "Docker", return_value=case.rt):
@@ -594,15 +700,16 @@ class NoDeltaParity(unittest.TestCase):
             outcomes.append((str(held.exception), receipt))
         self.assertEqual(json.loads(outcomes[0][1])["reason"],
                          "RELEASE_IO_OR_INPUT_ERROR/KeyError@module_operation.py:186")
+        self.assertEqual(parity(outcomes[2]), parity(outcomes[1]))
+        # Also retain the older pre-lastClaim contract and its reviewed additions.
         expected = json.loads(outcomes[0][1])
-        expected["reason"] = "RELEASE_IO_OR_INPUT_ERROR/KeyError@module_operation.py:229"
         expected["lastClaim"] = "none"
-        message = outcomes[0][0].replace("module_operation.py:186", "module_operation.py:229")
+        message = outcomes[0][0]
         for role, row in expected["residual"].items():
             if isinstance(row, dict):
                 message = message.replace(f"{role}={row['state']}({row['cid']})",
                                           f"{role}={row['state']}({row['cid']},nets={row['networks']})")
-        self.assertEqual(outcomes[1], (message + " claim=none", mandate.canonical(expected)))
+        self.assertEqual(parity(outcomes[1]), parity((message + " claim=none", mandate.canonical(expected))))
 
     def test_DEP_58LL_04_executor_dispatch_error_matches_release(self):
         outcomes = []
@@ -618,19 +725,18 @@ class NoDeltaParity(unittest.TestCase):
                 else:
                     self.fail("missing dispatch error")
         self.assertEqual(outcomes[0], "A2_EVIDENCE_UNPROVEN/OSError@ouf-a2-executor:33")
-        self.assertEqual(outcomes[1], outcomes[0])
+        self.assertEqual(parity(outcomes[1]), parity(outcomes[0]))
 
     def test_DEP_58LL_05_malformed_profile_retains_release_diagnostic(self):
         expected = self.reference[0].plan(None, runtime=object())
         self.assertEqual(expected["reason"], "RELEASE_IO_OR_INPUT_ERROR/TypeError@contract.py:87")
-        self.assertEqual(operation.plan(None, runtime=object()),
-                         dict(expected, reason="RELEASE_IO_OR_INPUT_ERROR/TypeError@contract.py:89"))
+        self.assertEqual(parity(operation.plan(None, runtime=object())), parity(expected))
 
     def test_DEP_58LN_01_transport_transient_read_without_token(self):
         path = fixture.PROFILE.with_name("mcp.example.json")
         profile = path.read_text(encoding="utf-8")
         self.assertNotIn("configDelta", json.loads(profile))
-        for package in ("dep58lf_reference.tools.module_release", "tools.module_release"):
+        for package in (self.reference[0].__package__, "tools.module_release"):
             with self.subTest(package=package), ExitStack() as stack:
                 enter = stack.enter_context
                 enter(patch.dict(os.environ))
@@ -665,9 +771,9 @@ class NoDeltaParity(unittest.TestCase):
                     self.assertEqual(cli.wait(timeout=10), 0)
                 except subprocess.TimeoutExpired:
                     cli.kill()
-                    cli.communicate()
+                    cli.communicate(timeout=10)
                     self.fail("transport --help waited for EOF")
-                outputs.append(cli.communicate())
+                outputs.append(cli.communicate(timeout=10))
         self.assertIn(b"--module", outputs[0][0])
         self.assertEqual(outputs[0][1], b"")
         self.assertEqual(outputs[1], outputs[0])
@@ -746,7 +852,114 @@ class NoDeltaParity(unittest.TestCase):
         self.assertEqual(json.loads(actual.stdout), {"status": "HELD", "reason": "INVALID_DELTA"})
         self.assertNotIn(marker.encode(), actual.stdout)
 
+    def test_DEP_58LO_03_resume_installed_journal_after_create(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        p.pop("fingerprintKeyFile")
+        self.assertNotIn("generation", p)
+        self.assertNotIn("configDelta", p)
+        installed, previous_recovery, _ = self.integrated.modules
+        stamp = installed.plan(p, rt)["planSha256"]
+        with patch.object(rt, "start", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            installed.apply(p, stamp, rt)
+        approved = previous_recovery.proposal(p, rt)
+        self.assertEqual(approved, recovery.proposal(p, rt))
+        result = recovery.resume(p, rt, approved)
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(operation.read(Path(p["journal"]) / stamp, "receipt.json"), result)
+        for event in ("create", "gate:" + fixture.NEW[0], "signal:" + fixture.NEW[0]):
+            self.assertEqual(rt.events.count(event), 1, rt.events)
+        events = list(rt.events)
+        with self.assertRaisesRegex(operation.Held, "^LOCK_OWNER_UNPROVEN$"):
+            recovery.resume(p, rt, approved)
+        self.assertEqual(rt.events, events)
+
+    def test_DEP_58LO_03_resume_installed_after_signal(self):
+        import test_module_install as first
+        from tools.module_release import install_operation
+
+        case = first.InstallTest()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        package = self.reference[0].__package__
+        installed = importlib.import_module(package + ".install_operation")
+        spec = importlib.import_module(package + ".frame_spec")
+        with patch.object(spec, "bind_facts", return_value=({}, {"ino": 42})):
+            stamp = installed.plan(case.p, case.rt)["planSha256"]
+            case.rt.cut = "after-signal"
+            with self.assertRaises(first.Interruption):
+                installed.apply(case.p, stamp, case.rt)
+        root = case.root / stamp
+        claim = (root / "signal.json").read_bytes()
+        case.rt.cut = None
+        result = install_operation.apply(case.p, stamp, case.rt)
+        self.assertEqual(result["status"], "READY", result)
+        self.assertEqual(case.rt.events.count("create"), 1)
+        self.assertEqual(case.rt.events.count("signal:" + fixture.OLD[0]), 1)
+        self.assertEqual((root / "signal.json").read_bytes(), claim)
+        self.assertFalse((root / "signal-sent.json").exists())
+        self.assertFalse((root / "signal-prepared.json").exists())
+
+    def test_DEP_58LO_03_terminal_receipt_binds_original_diagnostic(self):
+        case = mcp.Release()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        p, rt = case.p, case.rt
+        p.pop("fingerprintKeyFile")
+        installed, previous_recovery, _ = self.integrated.modules
+        stamp = installed.plan(p, rt)["planSha256"]
+        rt.fault = "readiness"
+        start = rt.start
+
+        def lost_response(cid):
+            start(cid)
+            if cid == fixture.OLD:
+                raise OSError("lost response")
+
+        with patch.object(rt, "start", lost_response):
+            result = installed.apply(p, stamp, rt)
+        self.assertEqual(result["rollback"], "HELD")
+        receipt = Path(p["journal"]) / stamp / "receipt.json"
+        original = receipt.read_bytes()
+        approved = previous_recovery.proposal(p, rt)
+        self.assertEqual(approved, recovery.proposal(p, rt))
+        self.assertEqual(approved["journal"]["receipt.json"], operation.digest(result))
+        events = list(rt.events)
+        with self.assertRaisesRegex(operation.Held, "^TERMINAL_HELD_REQUIRES_OWNER$"):
+            recovery.resume(p, rt, approved)
+        self.assertEqual(receipt.read_bytes(), original)
+        # Comparison is tolerant of moves. Approval of an existing journal is exact.
+        changed = dict(result, rollbackReason=result["rollbackReason"].rsplit(":", 1)[0] + ":99999")
+        self.assertEqual(parity(result), parity(changed))
+        receipt.write_bytes(mandate.canonical(changed))
+        with self.assertRaisesRegex(operation.Held, "^RECOVERY_PLAN_CHANGED$"):
+            recovery.resume(p, rt, approved)
+        self.assertEqual(rt.events, events)
+
+    def test_DEP_58LO_03_only_reason_lines_are_volatile(self):
+        row = b'{"reason":"RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:411","count":411}'
+        self.assertEqual(parity(row), parity(row.replace(b':411"', b':432"')))
+        nested = row.replace(b"RELEASE_IO", b"FLYWAY_OUTCOME_UNCONFIRMED/RELEASE_IO")
+        self.assertEqual(parity(nested), parity(nested.replace(b':411"', b':432"')))
+        self.assertNotEqual(parity(nested), parity(row))
+        self.assertNotEqual(parity(nested), parity(nested.replace(b"operation.py", b"flyway.py")))
+        self.assertNotEqual(parity(nested), parity(nested.replace(b"411}", b"432}")))
+        for old, new in ((b"OSError", b"KeyError"), (b"operation.py", b"contract.py"),
+                         (b"411}", b"432}"), (b":411", b":bad"), (b",", b", ")):
+            self.assertNotEqual(parity(row), parity(row.replace(old, new)))
+        other = row.replace(b"reason", b"note")
+        self.assertNotEqual(parity(other), parity(other.replace(b"411", b"432", 1)))
+        release = row.replace(b"reason", b"releaseReason")
+        self.assertEqual(parity(release), parity(release.replace(b':411"', b':432"')))
+        self.assertNotEqual(parity(release), parity(release.replace(b"OSError", b"KeyError")))
+
     def test_DEP_58LO_03_changed_hunks_preserve_release_lines(self):
+        # Last reviewed snapshot before 962 and the transition to byte parity in 708.
+        # Compare Git blobs (also on CRLF checkouts). The tests below exercise the
+        # current checkout against the original executor, including all fault paths.
+        snapshot = "36e34b96"
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=fixture.ROOT)
 
@@ -761,7 +974,7 @@ class NoDeltaParity(unittest.TestCase):
         names = ("diff", "--no-renames", "--name-only", "-z")
         t2_paths = git(*names, "--diff-filter=AMT", INTEGRATED_REFERENCE, T2_SOURCE_REFERENCE, *scope)
         self.assertTrue(t2_paths)
-        later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, *scope)
+        later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, snapshot, *scope)
         paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
         # A file reverted byte-for-byte to T2 still needs its later baseline check.
         references = dict.fromkeys(G3_DRIVER_SOURCE_PATHS, G3_DRIVER_SOURCE_REFERENCE)
@@ -786,7 +999,7 @@ class NoDeltaParity(unittest.TestCase):
             with self.subTest(path=path, reference=reference):
                 original = git("show", f"{reference}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                           "--unified=0", reference, "--", path)
+                           "--unified=0", reference, snapshot, "--", path)
                 if reference == RUNNER_SOURCE_REFERENCE:
                     self.assertEqual(diff, b"", path)
                 self.assertNotIn(b"Binary files ", diff)
@@ -799,7 +1012,7 @@ class NoDeltaParity(unittest.TestCase):
                         continue
                     self.assertEqual((removed, old), (0, len(original.splitlines())), hunk[0])
                     self.assertTrue(path.endswith(".py") and library_module(original) and
-                                    library_module((fixture.ROOT / path).read_bytes()), hunk[0])
+                                    library_module(git("show", f"{snapshot}:{path}")), hunk[0])
 
     def test_DEP_58LM_02_executor_preserves_malformed_request_errors(self):
         marker = "private-executor-delta"
@@ -818,7 +1031,9 @@ class NoDeltaParity(unittest.TestCase):
                             result = executor_with_busy_lock(root, policy, profile, raw_request=raw)
                         for guard in guards:
                             guard.assert_not_called()
-                        self.assertEqual(result, ((1, "", diagnostic + "\n"), 0, 0))
+                        if root == fixture.ROOT:
+                            result = self.check_operator_line(result)
+                        self.assertEqual(parity(result), parity(((1, "", diagnostic + "\n"), 0, 0)))
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux flock")
     def test_DEP_58LM_04_malformed_request_releases_shared_lock_on_exit(self):
@@ -834,6 +1049,8 @@ class NoDeltaParity(unittest.TestCase):
             fd = os.open(directory, os.O_DIRECTORY)
             result = executor_with_busy_lock(root, policy, {"configDelta": "private-lock-delta"},
                                              raw_request=b" " * 8194, installation_fd=fd)
+            if root == fixture.ROOT:
+                result = self.check_operator_line(result)
             self.assertEqual(result, ((1, "", "REQUEST_LIMIT\n"), 0, 0))
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -846,7 +1063,7 @@ class NoDeltaParity(unittest.TestCase):
                 child.join(10)
                 if child.is_alive():
                     child.kill()
-                    child.join()
+                    child.join(10)
                 self.assertEqual(child.exitcode, 0)
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(probe, fcntl.LOCK_UN)
@@ -856,16 +1073,6 @@ class NoDeltaParity(unittest.TestCase):
 
     def test_DEP_58LF_07_dedicated(self):
         self.compare("dedicated", interrupted=False)
-
-    def test_DEP_58QG_03_every_no_delta_file_read(self):
-        """Discover ordered reads from the pinned release, including repeated opens of one file."""
-        self.read_fault_matrix(("none", "dedicated", "spring-flyway"))
-
-    def test_DEP_58QG_03_executor_file_reads(self):
-        self.read_fault_matrix(("executor-none", "executor-dedicated", "executor-signed-none", "executor-signed-dedicated"))
-
-    def test_DEP_58QL_key_read_faults(self):
-        self.read_fault_matrix(("private-none", "private-dedicated", "private-spring-flyway", "executor-private-dedicated"))
 
     def test_DEP_58QM_09_retention_catalog_read_fault(self):
         from test_module_release_retention_032 import RetentionFixture
@@ -913,252 +1120,8 @@ class NoDeltaParity(unittest.TestCase):
                 fixture_case.call(retention.BATCH, run="4")
                 self.assertEqual(len(fixture_case.work), 2)
                 errors.append(outcomes)
-        self.assertEqual(errors[1], [f"{error} claim=release-signal.json" for error in errors[0]])
+        self.assertEqual(parity(errors[1]), parity([f"{error} claim=release-signal.json" for error in errors[0]]))
         print("I/O matrix: 4 injected reads (retention-catalog.json, admin and batch, both executors)", flush=True)
-
-    def read_fault_matrix(self, modes):
-        reference = self.integrated
-        total = 0
-        for mode in modes:
-            spring = mode.endswith("spring-flyway")
-            for interrupted in ((False,) if mode.startswith("executor-") else (False, True)):
-                for modules in (reference.modules, (operation, recovery, return_operation)):
-                    pinned = modules is reference.modules
-                    if "private" in mode and pinned:
-                        continue
-                    op, rec, ret = modules
-                    with ExitStack() as setup:
-                        import store
-                        storage = reference.store if pinned else store
-                        sync_storage = storage.sync_dir
-                        directory = Path(setup.enter_context(tempfile.TemporaryDirectory()))
-                        (directory / "descriptor").touch()
-                        jar = directory / "root/app/app.jar"
-                        jar.parent.mkdir(parents=True)
-                        if spring:
-                            import test_module_release_java as java
-                            p, initial, rows, history = setup.enter_context(java.fixture("udp", jar=jar))
-                        else:
-                            case = mcp.Release()
-                            case.setUp()
-                            setup.callback(case.doCleanups)
-                            p, initial = case.p, case.rt
-                            baseline_db = copy.deepcopy(case.db)
-                        if "private" in mode:
-                            if spring:
-                                key = directory / ".release-hmac.key"
-                                key.touch(mode=0o600)
-                                key.write_bytes(os.urandom(32))
-                                p["fingerprintKeyFile"] = str(key)
-                            initial.docs[fixture.OLD]["HostConfig"]["LogConfig"] = {
-                                "Type": "splunk", "Config": {"splunk-token": "fixture"}}
-                        proc = ProcessFiles(directory, p)
-                        docker = importlib.import_module(op.__package__ + ".docker")
-                        setup.enter_context(patch.object(docker, "Path", proc.proc_path))
-                        setup.enter_context(patch.object(docker, "os", proc))
-                        setup.enter_context(patch.object(docker.signal, "SIGUSR1", 10, create=True))
-                        setup.enter_context(patch.object(op.flyway, "os", proc))
-                        adapter = docker.Docker(p)
-                        parent = Path(p["inbox"]) / "read-matrix"
-                        p["journal"] = str(parent)
-
-                        if mode.startswith("executor-"):
-                            executor = reference.executor if pinned else module_operation
-                            policy = reference.mandate if pinned else mandate
-                            setup.enter_context(patch.dict(sys.modules, {"store": storage}))
-                            setup.enter_context(patch.dict(case.dispatch.__globals__,
-                                {"ModuleRelease": executor.ModuleRelease, "authorize": policy.authorize}))
-                            setup.enter_context(patch.object(executor, "read", storage.read))
-                            setup.enter_context(patch.object(executor, "save", storage.save))
-                            setup.enter_context(patch.object(executor, "Journal", storage.Journal))
-                            setup.enter_context(patch.object(storage, "trusted", lambda path, **kw: Path(path)))
-                            if "signed" in mode:
-                                signer = executor.module_receipt
-                                public = directory / "receipt-public.der"
-                                der = signer.ED25519_SPKI + bytes(range(32))
-                                public.write_bytes(der)
-                                private = directory / "receipt-private"
-                                private.touch()
-                                p["receiptSigning"] = {"publicKey": {"path": str(public), "sha256": fixture.sha(der)},
-                                                       "privateKey": str(private)}
-                                setup.enter_context(patch.object(signer, "trusted", storage.trusted))
-                                # Only OpenSSL is doubled. Key bindings, key reads, signature publication
-                                # and verification use the signer shipped by each release.
-                                def openssl(command, **kwargs):
-                                    output = der if command[1] == "pkey" else bytes(64) if "-sign" in command else b""
-                                    return subprocess.CompletedProcess(command, 0, stdout=output)
-                                setup.enter_context(patch.object(signer.subprocess, "run", openssl))
-                            setup.enter_context(patch.object(storage, "sync_dir", sync_storage))
-                            if os.name != "posix":
-                                setup.enter_context(patch.object(os, "O_DIRECTORY", 1 << 28, create=True))
-                            case.root = parent
-
-                        def replay(fault):
-                            parent.mkdir()
-                            engine = copy.deepcopy(initial)
-                            if spring:
-                                del history[1:]
-                                send = engine.signal
-                                def launch(cid):
-                                    send(cid)
-                                    if cid == fixture.NEW:
-                                        history.append(rows[1])
-                                engine.signal = launch
-                            else:
-                                case.rt, case.db = engine, copy.deepcopy(baseline_db)
-                                if mode.endswith("dedicated"):
-                                    case.dedicated()
-                            def process(doc, gated):
-                                proc.state = "gated" if doc["Id"] in engine.gates else "running"
-                                return adapter.process(doc, gated)
-                            engine.process = process
-                            events = []
-                            phase = "plan"
-                            def visit(kind, name):
-                                # Names containing content digests differ between temporary installations.
-                                name = re.sub(r"[a-f0-9]{64}", "digest", str(name))
-                                # Each release uses its own versioned administrative journal name.
-                                if mode.startswith("executor-") and name == executor.retention.ADMIN + ".start.json":
-                                    name = "mcp-retention-admin.start.json"
-                                events.append((phase, kind, name))
-                                if len(events) == fault:
-                                    raise OSError("injected")
-                            fd_open, zip_open = os.open, zipfile.ZipFile.open
-                            read_bytes = Path.read_bytes
-                            in_read_bytes = False
-                            def bytes_read(path):
-                                nonlocal in_read_bytes
-                                visit("read_bytes", path.name)
-                                in_read_bytes = True
-                                try:
-                                    return read_bytes(path)
-                                finally:
-                                    in_read_bytes = False
-                            def traced_open(original):
-                                def opened(path, mode="r", *args, **kwargs):
-                                    if not in_read_bytes and "r" in mode and not isinstance(path, int):
-                                        visit("open", Path(path).name)
-                                    return original(path, mode, *args, **kwargs)
-                                return opened
-                            def fd_read(path, flags, *args, **kwargs):
-                                if not flags & (os.O_WRONLY | os.O_CREAT):
-                                    visit("os.open", Path(path).name)
-                                if os.name != "posix" and flags == getattr(os, "O_DIRECTORY", None):
-                                    return fd_open(directory / "descriptor", os.O_RDONLY)
-                                return fd_open(path, flags, *args, **kwargs)
-                            def member_read(archive, name, mode="r", *args, **kwargs):
-                                if mode == "r":
-                                    visit("member", getattr(name, "filename", name))
-                                return zip_open(archive, name, mode, *args, **kwargs)
-
-                            try:
-                                with (patch.object(builtins, "open", traced_open(builtins.open)),
-                                      patch.object(io, "open", traced_open(io.open)),
-                                      patch.object(Path, "read_bytes", bytes_read), patch.object(os, "open", fd_read),
-                                      patch.object(zipfile.ZipFile, "open", member_read), patch.object(os, "fsync")):
-                                    if mode.startswith("executor-"):
-                                        case.req["run"] = "1"
-                                        case.approvals.clear()
-                                        with patch.object(executor.operation, "Docker", return_value=engine), \
-                                             patch.object(executor.return_operation, "Docker", return_value=engine):
-                                            result = case.call("plan", policy.intent(dict(case.req, phase="plan")), approved=False)
-                                            phase = "apply"
-                                            stamp = result["digest"]
-                                            result = case.call(phase, stamp)
-                                            if result["status"] == "GATED":
-                                                phase = "migrate"
-                                                result = case.call(phase, result["digest"])
-                                            if "signed" in mode:
-                                                phase = "verify"
-                                                release = executor.ModuleRelease(case.cfg, case.root, case.req)
-                                                release.previous_release()
-                                            # The previous READY release can own a completed retention worker.
-                                            for worker in executor.retention.COMMAND:
-                                                (parent / stamp / (worker + ".start.json")).write_text(json.dumps({"cid": "d" * 64}))
-                                            phase = "return"
-                                            result = case.call("rollback", stamp, run="2")
-                                    else:
-                                        result = op.plan(p, engine)
-                                    if result["status"] == "PLANNED":
-                                        stamp = result["planSha256"]
-                                        phase = "apply"
-                                        if interrupted:
-                                            try:
-                                                with patch.object(engine, "start", side_effect=KeyboardInterrupt):
-                                                    result = op.apply(p, stamp, engine)
-                                            except KeyboardInterrupt:
-                                                phase = "recovery-plan"
-                                                approved = rec.proposal(p, engine)
-                                                phase = "resume"
-                                                result = rec.resume(p, engine, approved)
-                                        else:
-                                            result = op.apply(p, stamp, engine)
-                                        if result["status"] == "GATED":
-                                            phase = "migrate"
-                                            result = op.migrate(p, stamp, result["migrationSha256"], engine)
-                                        if result["status"] == "READY":
-                                            phase = "return"
-                                            if interrupted and mode != "dedicated":
-                                                deliver = engine.signal
-                                                def lost_signal(cid):
-                                                    deliver(cid)
-                                                    raise KeyboardInterrupt
-                                                try:
-                                                    with patch.object(engine, "signal", lost_signal):
-                                                        result = ret.run(p, stamp, engine)
-                                                except KeyboardInterrupt:
-                                                    phase = "resume-return"
-                                                    result = ret.run(p, stamp, engine, recover=True)
-                                            else:
-                                                result = ret.run(p, stamp, engine)
-                            except Exception as exc:
-                                if mode.startswith("executor-") and isinstance(exc, (executor.Held, policy.Held)):
-                                    result = {"status": "HELD", "reason": str(exc)}
-                                else:
-                                    result = {"status": "raised", "reason": op.reason(exc)}
-                            finally:
-                                shutil.rmtree(parent)
-                            return events, {k: result[k] for k in ("status", "reason", "rollbackReason") if k in result}
-
-                        trace, outcome = replay(None)
-                        if "private" in mode:
-                            indices = [i for i, (_, kind, name) in enumerate(trace, 1)
-                                       if kind == "os.open" and name == ".release-hmac.key"]
-                            self.assertTrue(indices, outcome)
-                            self.assertIn("return", {phase for phase, _, _ in trace}, outcome)
-                            for i in indices:
-                                with self.subTest(mode=mode, interrupted=interrupted, occurrence=i):
-                                    reached, actual = replay(i)
-                                    self.assertEqual(trace[:i], reached[:i])
-                                    self.assertIn("FINGERPRINT_KEY_UNAVAILABLE", str(actual))
-                            total += len(indices)
-                        elif pinned:
-                            self.assertIn(outcome["status"], ("ROLLED_BACK", "HELD"))
-                            self.assertIn("return", {row[0] for row in trace}, (outcome, trace[-20:]))
-                            opens = {(kind, name) for _, kind, name in trace}
-                            self.assertTrue({("open", "status"), ("read_bytes", "cmdline")} <= opens, opens)
-                            if spring:
-                                self.assertIn(("os.open", "app.jar"), opens)
-                            if mode.startswith("executor-"):
-                                for worker in executor.retention.COMMAND:
-                                    worker = "mcp-retention-admin" if worker == executor.retention.ADMIN else worker
-                                    self.assertIn(("return", "read_bytes", worker + ".start.json"), trace)
-                            if "signed" in mode:
-                                signing = "migrate" if mode.endswith("dedicated") else "apply"
-                                for phase in (signing, "verify"):
-                                    self.assertIn((phase, "read_bytes", public.name), trace)
-                            expected_trace = trace
-                            expected = [replay(i)[1] for i in range(1, len(trace) + 1)]
-                        else:
-                            self.assertEqual(trace, expected_trace)
-                            for i, (event, expected_outcome) in enumerate(zip(trace, expected), 1):
-                                with self.subTest(mode=mode, interrupted=interrupted, occurrence=i, read=event):
-                                    reached, actual = replay(i)
-                                    self.assertEqual(reached[:i], trace[:i])
-                                    self.assertEqual(actual, expected_outcome)
-                            total += len(trace)
-                            print("I/O", mode, "resume" if interrupted else "apply", len(trace), flush=True)
-        print("I/O matrix:", total, "injected reads", flush=True)
 
     def test_DEP_58QM_01_predecessor_receipt_uses_issuing_release(self):
         case = fixture.ReleaseTest()
@@ -1306,7 +1269,6 @@ class NoDeltaParity(unittest.TestCase):
 
     def test_DEP_58QE_05_mcp_return_plan_io_location(self):
         historical = "RELEASE_IO_OR_INPUT_ERROR/OSError@return_operation.py:40"
-        integrated = "RELEASE_IO_OR_INPUT_ERROR/OSError@return_operation.py:93"
 
         def exercise(op, rec, case, rt, stamp):
             import importlib
@@ -1319,8 +1281,7 @@ class NoDeltaParity(unittest.TestCase):
                 return read(path)
             with patch.object(Path, "read_bytes", fail):
                 result = ret.run(case.p, stamp, rt)
-            self.assertEqual((result["status"], result["reason"]),
-                             ("HELD", historical if op is self.reference[0] else integrated))
+            self.assertEqual(parity((result["status"], result["reason"])), parity(("HELD", historical)))
         self.compare("none", exercise=exercise)
 
         case = mcp.Release()
@@ -1333,9 +1294,13 @@ class NoDeltaParity(unittest.TestCase):
             if path == Path(case.p["journal"]) / stamp / "plan.json":
                 raise OSError("fixture")
             return read(path)
-        with patch.object(Path, "read_bytes", fail_plan), self.assertRaisesRegex(mandate.Held, re.escape(integrated)):
+        with patch.object(Path, "read_bytes", fail_plan), self.assertRaises(mandate.Held) as held:
             case.call("rollback", stamp, run="2")
-        self.assertEqual(json.loads((case.root / "2" / "rollback.result").read_bytes()),
+        receipt = json.loads((case.root / "2" / "rollback.result").read_bytes())
+        integrated = receipt["reason"]
+        self.assertIn(integrated, str(held.exception))
+        self.assertEqual(parity(integrated), parity(historical))
+        self.assertEqual(receipt,
                          {"status": "HELD", "planSha256": stamp, "reason": integrated})
 
     def test_DEP_58QI_01_allowed_migration_bytes_and_digest(self):
@@ -1377,7 +1342,7 @@ class NoDeltaParity(unittest.TestCase):
                 result = op.apply(case.p, stamp, rt)
             self.assertEqual((result["status"], result["rollback"], result["restoredCid"]),
                              ("HELD", "ROLLED_BACK", fixture.OLD))
-            self.assertEqual(result["reason"], "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:139")
+            self.assertEqual(parity(result["reason"]), parity("RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:139"))
             self.assertEqual(op.read(Path(case.p["journal"]) / stamp, "receipt.json"), result)
 
         for mode in ("none", "dedicated"):
@@ -1430,9 +1395,378 @@ class NoDeltaParity(unittest.TestCase):
 
         for started in (False, True):
             with self.subTest(started=started):
-                self.compare("none", exercise=exercise, rollback_diagnostic=(
-                    "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:392",
-                    "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:411"))
+                self.compare("none", exercise=exercise)
+
+
+class ReadGroups(unittest.TestCase):
+    """Check that the split CI runners still exercise both complete historical matrices."""
+
+    def modes(self, runners):
+        calls = []
+        for runner in runners:
+            case = runner()
+            with patch.object(case, "read_fault_matrix", side_effect=calls.extend):
+                case.test_DEP_58QG_03_file_reads()
+        return tuple(calls)
+
+    def test_DEP_58QG_03_every_no_delta_file_read(self):
+        self.assertEqual(self.modes((ReadNone, ReadDedicated, ReadFlyway)), ("none", "dedicated", "spring-flyway"))
+
+    def test_DEP_58QG_03_executor_file_reads(self):
+        self.assertEqual(self.modes((ReadExecutorNone, ReadExecutorDedicated, ReadSignedNone, ReadSignedDedicated)),
+                         ("executor-none", "executor-dedicated", "executor-signed-none", "executor-signed-dedicated"))
+
+
+class ReadFaults(ReleaseReferences):
+    def read_fault_matrix(self, modes):
+        reference = self.integrated
+        total = 0
+        for mode in modes:
+            spring = mode.endswith("spring-flyway")
+            for interrupted in ((False,) if mode.startswith("executor-") else (False, True)):
+                import store
+                sync_storage = store.sync_dir
+                # Both releases must see identical paths, keys and archive bytes.
+                shared = self.enterContext(ExitStack())
+                directory = Path(shared.enter_context(tempfile.TemporaryDirectory()))
+                (directory / "descriptor").touch()
+                jar = directory / "root/app/app.jar"
+                jar.parent.mkdir(parents=True)
+                if spring:
+                    import test_module_release_java as java
+                    p, initial, rows, history = shared.enter_context(java.fixture("udp", jar=jar))
+                else:
+                    case = mcp.Release()
+                    case.setUp()
+                    shared.callback(case.doCleanups)
+                    p, initial = case.p, case.rt
+                    baseline_db = copy.deepcopy(case.db)
+                if "private" in mode:
+                    if spring:
+                        key = directory / ".release-hmac.key"
+                        key.touch(mode=0o600)
+                        key.write_bytes(os.urandom(32))
+                        p["fingerprintKeyFile"] = str(key)
+                    initial.docs[fixture.OLD]["HostConfig"]["LogConfig"] = {
+                        "Type": "splunk", "Config": {"splunk-token": "fixture"}}
+                proc = ProcessFiles(directory, p)
+                for modules in (reference.modules, (operation, recovery, return_operation)):
+                    pinned = modules is reference.modules
+                    if "private" in mode and pinned:
+                        continue
+                    op, rec, ret = modules
+                    with ExitStack() as setup:
+                        storage = reference.store if pinned else store
+                        sync_dir = storage.sync_dir if pinned else sync_storage
+                        docker = importlib.import_module(op.__package__ + ".docker")
+                        setup.enter_context(patch.object(docker, "Path", proc.proc_path))
+                        setup.enter_context(patch.object(docker, "os", proc))
+                        setup.enter_context(patch.object(docker.signal, "SIGUSR1", 10, create=True))
+                        setup.enter_context(patch.object(op.flyway, "os", proc))
+                        adapter = docker.Docker(p)
+                        parent = Path(p["inbox"]) / "read-matrix"
+                        p["journal"] = str(parent)
+
+                        if mode.startswith("executor-"):
+                            executor = reference.executor if pinned else module_operation
+                            policy = reference.mandate if pinned else mandate
+                            setup.enter_context(patch.dict(sys.modules, {"store": storage}))
+                            setup.enter_context(patch.dict(case.dispatch.__globals__,
+                                {"ModuleRelease": executor.ModuleRelease, "authorize": policy.authorize}))
+                            setup.enter_context(patch.object(executor, "read", storage.read))
+                            setup.enter_context(patch.object(executor, "save", storage.save))
+                            setup.enter_context(patch.object(executor, "Journal", storage.Journal))
+                            setup.enter_context(patch.object(storage, "trusted", lambda path, **kw: Path(path)))
+                            if "signed" in mode:
+                                signer = executor.module_receipt
+                                public = directory / "receipt-public.der"
+                                der = signer.ED25519_SPKI + bytes(range(32))
+                                public.write_bytes(der)
+                                private = directory / "receipt-private"
+                                private.touch()
+                                p["receiptSigning"] = {"publicKey": {"path": str(public), "sha256": fixture.sha(der)},
+                                                       "privateKey": str(private)}
+                                setup.enter_context(patch.object(signer, "trusted", storage.trusted))
+                                # Only OpenSSL is doubled. Key bindings, key reads, signature publication
+                                # and verification use the signer shipped by each release.
+                                def openssl(command, **kwargs):
+                                    output = der if command[1] == "pkey" else bytes(64) if "-sign" in command else b""
+                                    return subprocess.CompletedProcess(command, 0, stdout=output)
+                                setup.enter_context(patch.object(signer.subprocess, "run", openssl))
+                            setup.enter_context(patch.object(storage, "sync_dir", sync_dir))
+                            if os.name != "posix":
+                                setup.enter_context(patch.object(os, "O_DIRECTORY", 1 << 28, create=True))
+                            case.root = parent
+
+                        def replay(fault):
+                            parent.mkdir()
+                            engine = copy.deepcopy(initial)
+                            if spring:
+                                del history[1:]
+                                send = engine.signal
+                                def launch(cid):
+                                    send(cid)
+                                    if cid == fixture.NEW:
+                                        history.append(rows[1])
+                                engine.signal = launch
+                            else:
+                                case.rt, case.db = engine, copy.deepcopy(baseline_db)
+                                if mode.endswith("dedicated"):
+                                    case.dedicated()
+                            def process(doc, gated):
+                                proc.state = "gated" if doc["Id"] in engine.gates else "running"
+                                return adapter.process(doc, gated)
+                            engine.process = process
+                            events = []
+                            phase = "plan"
+                            def visit(kind, name):
+                                name = str(name)
+                                # Each release uses its own versioned administrative journal name.
+                                if mode.startswith("executor-") and name == executor.retention.ADMIN + ".start.json":
+                                    name = "mcp-retention-admin.start.json"
+                                events.append((phase, kind, name))
+                                if len(events) == fault:
+                                    raise OSError("injected")
+                            fd_open, zip_open = os.open, zipfile.ZipFile.open
+                            read_bytes = Path.read_bytes
+                            in_read_bytes = False
+                            def bytes_read(path):
+                                nonlocal in_read_bytes
+                                visit("read_bytes", path.name)
+                                in_read_bytes = True
+                                try:
+                                    return read_bytes(path)
+                                finally:
+                                    in_read_bytes = False
+                            def traced_open(original):
+                                def opened(path, mode="r", *args, **kwargs):
+                                    if not in_read_bytes and "r" in mode and not isinstance(path, int):
+                                        visit("open", Path(path).name)
+                                    return original(path, mode, *args, **kwargs)
+                                return opened
+                            def fd_read(path, flags, *args, **kwargs):
+                                if not flags & (os.O_WRONLY | os.O_CREAT):
+                                    visit("os.open", Path(path).name)
+                                if os.name != "posix" and flags == getattr(os, "O_DIRECTORY", None):
+                                    return fd_open(directory / "descriptor", os.O_RDONLY)
+                                return fd_open(path, flags, *args, **kwargs)
+                            def member_read(archive, name, mode="r", *args, **kwargs):
+                                if mode == "r":
+                                    visit("member", getattr(name, "filename", name))
+                                return zip_open(archive, name, mode, *args, **kwargs)
+
+                            try:
+                                with (patch.object(builtins, "open", traced_open(builtins.open)),
+                                      patch.object(io, "open", traced_open(io.open)),
+                                      patch.object(Path, "read_bytes", bytes_read), patch.object(os, "open", fd_read),
+                                      patch.object(zipfile.ZipFile, "open", member_read), patch.object(os, "fsync")):
+                                    if mode.startswith("executor-"):
+                                        case.req["run"] = "1"
+                                        case.approvals.clear()
+                                        with patch.object(executor.operation, "Docker", return_value=engine), \
+                                             patch.object(executor.return_operation, "Docker", return_value=engine):
+                                            result = case.call("plan", policy.intent(dict(case.req, phase="plan")), approved=False)
+                                            phase = "apply"
+                                            stamp = result["digest"]
+                                            result = case.call(phase, stamp)
+                                            if result["status"] == "GATED":
+                                                phase = "migrate"
+                                                result = case.call(phase, result["digest"])
+                                            if "signed" in mode:
+                                                phase = "verify"
+                                                release = executor.ModuleRelease(case.cfg, case.root, case.req)
+                                                release.previous_release()
+                                            # The previous READY release can own a completed retention worker.
+                                            # Seed both historical worker names identically in both journals.
+                                            workers = set(reference.executor.retention.COMMAND) | set(module_operation.retention.COMMAND)
+                                            for worker in workers:
+                                                (parent / stamp / (worker + ".start.json")).write_text(json.dumps({"cid": "d" * 64}))
+                                            phase = "return"
+                                            result = case.call("rollback", stamp, run="2")
+                                    else:
+                                        result = op.plan(p, engine)
+                                    if result["status"] == "PLANNED":
+                                        stamp = result["planSha256"]
+                                        phase = "apply"
+                                        if interrupted:
+                                            try:
+                                                with patch.object(engine, "start", side_effect=KeyboardInterrupt):
+                                                    result = op.apply(p, stamp, engine)
+                                            except KeyboardInterrupt:
+                                                phase = "recovery-plan"
+                                                approved = rec.proposal(p, engine)
+                                                phase = "resume"
+                                                result = rec.resume(p, engine, approved)
+                                        else:
+                                            result = op.apply(p, stamp, engine)
+                                        if result["status"] == "GATED":
+                                            phase = "migrate"
+                                            result = op.migrate(p, stamp, result["migrationSha256"], engine)
+                                        if result["status"] == "READY":
+                                            phase = "return"
+                                            if interrupted and mode != "dedicated":
+                                                deliver = engine.signal
+                                                def lost_signal(cid):
+                                                    deliver(cid)
+                                                    raise KeyboardInterrupt
+                                                try:
+                                                    with patch.object(engine, "signal", lost_signal):
+                                                        result = ret.run(p, stamp, engine)
+                                                except KeyboardInterrupt:
+                                                    phase = "resume-return"
+                                                    result = ret.run(p, stamp, engine, recover=True)
+                                            else:
+                                                result = ret.run(p, stamp, engine)
+                            except Exception as exc:
+                                if mode.startswith("executor-") and isinstance(exc, (executor.Held, policy.Held)):
+                                    result = {"status": "HELD", "reason": str(exc)}
+                                else:
+                                    result = {"status": "raised", "reason": op.reason(exc)}
+                            try:
+                                journal = historical_journal(parent)
+                                return events, (historical_result(result), journal, engine.events)
+                            finally:
+                                shutil.rmtree(parent)
+
+                        trace, outcome = replay(None)
+                        if "private" in mode:
+                            indices = [i for i, (_, kind, name) in enumerate(trace, 1)
+                                       if kind == "os.open" and name == ".release-hmac.key"]
+                            self.assertTrue(indices, outcome)
+                            self.assertIn("return", {phase for phase, _, _ in trace}, outcome)
+                            for i in indices:
+                                with self.subTest(mode=mode, interrupted=interrupted, occurrence=i):
+                                    reached, actual = replay(i)
+                                    self.assertEqual(trace[:i], reached[:i])
+                                    self.assertIn("FINGERPRINT_KEY_UNAVAILABLE", str(actual[0]))
+                            total += len(indices)
+                        elif pinned:
+                            self.assertIn(outcome[0]["status"], ("ROLLED_BACK", "HELD"))
+                            self.assertIn("return", {row[0] for row in trace}, (outcome, trace[-20:]))
+                            opens = {(kind, name) for _, kind, name in trace}
+                            self.assertTrue({("open", "status"), ("read_bytes", "cmdline")} <= opens, opens)
+                            if spring:
+                                self.assertIn(("os.open", "app.jar"), opens)
+                            if mode.startswith("executor-"):
+                                for worker in executor.retention.COMMAND:
+                                    worker = "mcp-retention-admin" if worker == executor.retention.ADMIN else worker
+                                    self.assertIn(("return", "read_bytes", worker + ".start.json"), trace)
+                            if "signed" in mode:
+                                signing = "migrate" if mode.endswith("dedicated") else "apply"
+                                for phase in (signing, "verify"):
+                                    self.assertIn((phase, "read_bytes", public.name), trace)
+                            expected_trace = trace
+                            print("I/O reference", mode, "resume" if interrupted else "apply", len(trace), flush=True)
+                            expected_success = outcome
+                            expected = [replay(i) for i in range(1, len(trace) + 1)]
+                        else:
+                            # Keep the frozen oracle and move only the pointer sync past
+                            # the five key reads and the signature directory sync.
+                            order = list(range(len(expected_trace)))
+                            if mode.startswith("executor-") and os.name != "posix":
+                                # plan.review now uses operation.confirm (POSIX-only fsync).
+                                self.assertEqual(expected_trace[3], ("plan", "os.open", "1"))
+                                order.remove(3)
+                            pointer = signature = None
+                            if "signed" in mode:
+                                key_read = (signing, "read_bytes", public.name)
+                                signature = expected_trace.index(("verify", "read_bytes", "module-mcp.ready")) - 2
+                                pointer = signature - 6
+                                self.assertEqual(expected_trace[pointer:signature],
+                                                 [(signing, "os.open", parent.name)] + [key_read] * 5)
+                                self.assertEqual(expected_trace[signature][:2], (signing, "os.open"))
+                                order.remove(pointer)
+                                order.insert(order.index(signature) + 1, pointer)
+                            self.assertEqual(trace, [expected_trace[n] for n in order])
+                            self.assertEqual(parity(outcome), parity(expected_success))
+                            for i, n in enumerate(order, 1):
+                                event = trace[i-1]
+                                expected_events, expected_outcome = expected[n]
+                                with self.subTest(mode=mode, interrupted=interrupted, occurrence=i, read=event):
+                                    if "signed" in mode and event[1:] == ("read_bytes", public.name):
+                                        # Wait and retry only this read, even after the native result.
+                                        with patch.object(module_operation.history.time, "sleep") as pause:
+                                            reached, actual = replay(i)
+                                        pause.assert_called_once()
+                                        self.assertGreater(pause.call_args.args[0], 0)
+                                        self.assertEqual(reached, trace[:i] + trace[i-1:])
+                                        self.assertEqual(parity(actual), parity(expected_success))
+                                        continue
+                                    reached, actual = replay(i)
+                                    self.assertEqual(reached[:i], trace[:i])
+                                    tail = list(expected_events[n+1:])
+                                    if "signed" in mode:
+                                        # A caught read fault signs later: the same single move applies.
+                                        block = [(signing, "os.open", parent.name)] + [key_read] * 5
+                                        for at in range(len(tail) - 6):
+                                            if tail[at:at+6] == block and tail[at+6][:2] == (signing, "os.open"):
+                                                tail[at:at+7] = [*tail[at+1:at+7], tail[at]]
+                                                break
+                                    self.assertEqual(reached[i:], tail)
+                                    if mode.startswith("executor-") and n == 3:
+                                        # POSIX plan.review sync moved from store.save to
+                                        # operation.confirm. Only this diagnostic changes owner.
+                                        self.assertEqual(event, ("plan", "os.open", "1"))
+                                        result, files, effects = expected_outcome
+                                        old = "OSError@store.py:"
+                                        new = "OSError@operation.py:"
+                                        self.assertIn(old, result["reason"])
+                                        review = Path("1/plan.held")
+                                        files[review] = files[review].replace(old.encode(), new.encode())
+                                        expected_outcome = dict(result, reason=result["reason"].replace(old,new)), files, effects
+                                    if n in (signature, pointer):
+                                        files = expected_outcome[1]
+                                        tip = Path("module-mcp.ready")
+                                        if n == signature:
+                                            del files[tip]
+                                        else:
+                                            sig = Path(expected_trace[signature][2]) / "receipt.ed25519"
+                                            files[sig] = expected_success[1][sig]
+                                    self.assertEqual(parity(actual), parity(expected_outcome))
+                            total += len(trace)
+                            print("I/O", mode, "resume" if interrupted else "apply", len(trace), flush=True)
+                shared.close()
+        print("I/O matrix:", total, "injected reads", flush=True)
+
+
+class ReadNone(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("none",))
+
+
+class ReadDedicated(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("dedicated",))
+
+
+class ReadFlyway(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("spring-flyway",))
+
+
+class ReadExecutorNone(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("executor-none",))
+
+
+class ReadExecutorDedicated(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("executor-dedicated",))
+
+
+class ReadSignedNone(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("executor-signed-none",))
+
+
+class ReadSignedDedicated(ReadFaults):
+    def test_DEP_58QG_03_file_reads(self):
+        self.read_fault_matrix(("executor-signed-dedicated",))
+
+
+class ReadPrivate(ReadFaults):
+    def test_DEP_58QL_key_read_faults(self):
+        self.read_fault_matrix(("private-none", "private-dedicated", "private-spring-flyway", "executor-private-dedicated"))
 
 
 class WithoutDelta(unittest.TestCase):

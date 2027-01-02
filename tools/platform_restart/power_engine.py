@@ -7,6 +7,7 @@ import stat
 import subprocess
 import time
 
+from ..module_release import messages
 from . import controller, identity
 from .docker import Docker, GateHeld
 from .profile import HEX, Held, canonical, name, require, safe_path, sha, validate_gate
@@ -300,10 +301,11 @@ class PowerController(controller.Controller):
 
     def local_failure(self, step, exc):
         reason = exc.detail if isinstance(exc, GateHeld) else str(exc)
+        public = reason + " — " + messages.describe(reason) if reason in messages.CATALOG else reason
         if isinstance(exc, (GateHeld, identity.ReleaseError)):
             # Do not probe a gate that belongs to a release or repeat an uncertain signal.
             self.held.add(step["containerName"])
-            return reason
+            return public
         if not isinstance(exc, Unavailable) and reason not in {
                 "DOCKER_COMMAND_FAILED", "DOCKER_TIMEOUT", "LEVEL_TIMEOUT", "READINESS_TIMEOUT",
                 "READINESS_NOT_UP", "RUNNING_GENERATION_UNVERIFIED", "HANDLER_NOT_ARMED"}:
@@ -315,7 +317,7 @@ class PowerController(controller.Controller):
             self.check_process(current)
         else:
             self.processes.pop(label, None)
-        return reason
+        return public
 
     def recheck(self, steps, failures, report):
         self.cycle.say("Ripeto le sonde e verifico i processi")
@@ -489,7 +491,7 @@ class PowerController(controller.Controller):
         self.cycle.say(f"Apro il cancello di {step['containerName']} una sola volta")
         super().signal_gate(step, generation, deadline, event)
 
-    def level(self, action, steps, report, generations, gate_deadlines, started):
+    def level(self, action, steps, report, generations, gate_deadlines):
         step = steps[0].copy()
         row = step["observation"]
         cycle, label = self.cycle, row["name"]
@@ -508,15 +510,10 @@ class PowerController(controller.Controller):
                     if left <= 0:
                         raise Unavailable("pubblicazioni in /run mancanti, verificare " + ", ".join(missing))
                     self.sleep(min(2, left))
-            proof = cycle.state["java"].get(row["cid"])
-            if proof:
-                started.add((row["cid"], proof))
-        super().level(action, [step], report, generations, gate_deadlines, started)
+        super().level(action, [step], report, generations, gate_deadlines)
         self.processes.update(generations)
         if action == "start":
             cycle.state.setdefault("seen", {})[row["cid"]] = self.processes[label][0]
-        for cid, since in started:
-            cycle.state["java"][cid] = since
         cycle.state["last"] = label
         cycle.save()
         cycle.say(f"{label} verificato in {self.clock()-start:.1f} s")

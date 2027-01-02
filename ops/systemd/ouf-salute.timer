@@ -1,0 +1,10 @@
+[Unit]
+Description=Controllo periodico del sito OUF
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
