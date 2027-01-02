@@ -88,6 +88,8 @@ jobs:
             python3-yaml python3-jsonschema python3-requests
       - name: Contratti offline
         timeout-minutes: 4
+        env:
+          OUF_QEMU_MEMORIA_MIB: ""  # the engine is simulated here
         run: |
           set -euo pipefail
           printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_produzione_locale integration/test_aggiornamenti_macchina \
