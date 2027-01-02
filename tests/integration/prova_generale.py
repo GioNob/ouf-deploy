@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from types import SimpleNamespace
 import zipfile
 
@@ -2521,7 +2522,6 @@ def position(exc):
         for line in str(exc).splitlines():
             print("Motivo", line, flush=True)
         return
-    import traceback
     frames = traceback.extract_tb(exc.__traceback__)
     from tools.collaudo.report import Drift
     if isinstance(exc, Drift):

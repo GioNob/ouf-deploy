@@ -75,6 +75,7 @@ jobs:
             test_live_egress
             test_module_resume
             test_prove_in_ci
+            test_nomi_definiti
             test_risposte_installatore
             test_salute_soccorso
             test_storage_cold_plan_impact
