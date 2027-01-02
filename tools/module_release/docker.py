@@ -24,8 +24,8 @@ import http.client, sys
 conn = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=2)
 conn.request('GET', sys.argv[2])
 response = conn.getresponse()
-body = response.read(int(sys.argv[3])+1)
-if len(body) > int(sys.argv[3]):
+body = response.read(65537)
+if len(body) > 65536:
     sys.exit(1)
 sys.stdout.buffer.write(str(response.status).encode() + b'\\n' + body)
 """
@@ -48,8 +48,8 @@ with socket.create_connection((tls['address'], port), timeout=2) as raw:
         conn.sock = secured
         conn.request('GET', sys.argv[2])
         response = conn.getresponse()
-        body = response.read(int(sys.argv[3])+1)
-        if len(body) > int(sys.argv[3]):
+        body = response.read(65537)
+        if len(body) > 65536:
             sys.exit(1)
         sys.stdout.buffer.write(str(response.status).encode() + b'\\n' + body)
 """
@@ -218,7 +218,7 @@ class Docker:
             time.sleep(1)
         raise Held("MIGRATION_TIMEOUT")
 
-    def probe(self, doc, path=None, limit=65536):
+    def probe(self, doc, path=None):
         r = self.p["readiness"]
         program = PROBE
         options = {}
@@ -228,7 +228,7 @@ class Docker:
             # and peer coordinates cross stdin; OpenSSL opens the files locally.
             options["input"] = json.dumps(r["tls"]).encode("ascii")
         args = [self.p["nsenter"], "--target", str(doc["State"]["Pid"]), "--net", sys.executable,
-                "-I", "-S", "-B", "-c", program, str(r["port"]), path or r["path"], str(limit)]
+                "-I", "-S", "-B", "-c", program, str(r["port"]), path or r["path"]]
         try:
             run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options)
         except subprocess.TimeoutExpired:

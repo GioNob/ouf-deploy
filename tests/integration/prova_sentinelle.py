@@ -4,6 +4,7 @@ import re
 import time
 import traceback
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -395,12 +396,17 @@ class Pilot(path.Pilot):
 
     def metrics(self):
         self.audit.read("metriche", lambda: self.lab.docker("stats", "--no-stream", "--format", "{{json .}}"))
+        # The metrics of a used site outgrow the page that the installer accepts from a health check.
+        from tools.module_release import docker
+        wide = {k: getattr(docker,k).replace("65537",str(2**22+1)).replace("65536",str(2**22))
+                for k in ("PROBE","TLS_PROBE")}
         for name in self.lab.MODULES:
             try:
                 plan = load(self.root/"live"/(name+".json"))
                 rt = self.lab.instance.Docker(plan)
                 path = {"mcp":"/metrics","udp":"/actuator/metrics"}.get(name,"/actuator/prometheus")
-                status, body = rt.probe(rt.inspect(plan["container"]), path, limit=1<<22)  # It grows with use.
+                with patch.multiple(docker, **wide):
+                    status, body = rt.probe(rt.inspect(plan["container"]), path)
                 if status != 200 or not body or (b"\n" not in body and name != "udp"):
                     self.audit.issue("metriche")
                 if body:
