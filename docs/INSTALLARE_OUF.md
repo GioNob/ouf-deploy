@@ -498,7 +498,7 @@ Senza ricevuta, `prova` lascia il percorso applicativo incompleto (3). Anche la 
 {"distinta":"<64 cifre esadecimali>","practiceRef":"<UUID pratica>","publicationRef":"<pubblicazione>","lotId":"<UUID lotto>","sequenceNo":1,"visibleHash":"sha256:<64 cifre esadecimali>"}
 ```
 
-Ripeti il collaudo con il file. Verifica la pratica visibile senza incidenti in Onboarding, l’esito e il lotto promosso in UDP e la stabilità della pratica. Se manca ancora la visibilità ripeti la lettura (75). Una discordanza dà 2. Il confronto non certifica il contenuto della conversazione né le singole decisioni umane.
+Ripeti il collaudo con il file. Verifica la pratica visibile senza incidenti in Onboarding, l’esito e il lotto promosso in UDP e la stabilità della pratica. Se manca ancora la visibilità ripeti la lettura (75). Una discordanza dà 2. `visibleHash` è l'impronta mostrata ai lettori: cambia con chi può vedere i dati, quindi se ne controlla la forma e non si confronta con la chiave interna di UDP. Il confronto non certifica il contenuto della conversazione né le singole decisioni umane.
 
 ```sh
 python3 -I -B scripts/ouf-collaudo prova "$SITO" --ricevuta-percorso "$RICEVUTA" --json

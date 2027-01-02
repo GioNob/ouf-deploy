@@ -105,7 +105,10 @@ def application(report, path, src=None):
             valid = False
         expect(valid, "ricevuta non valida o distinta diversa")
         observed = src.application(proof["practiceRef"])
-        expect(proof == observed, "ricevuta diversa dalla pratica o dal lotto UDP")
+        # Readers receive a visibleHash that also follows who may see the data. UDP never shows the key of its rows
+        # (LotServing.Generation), so the two differ on a healthy site. The other fields already identify the lot.
+        expect(all(proof[k] == observed[k] for k in proof if k != "visibleHash"),
+               "ricevuta diversa dalla pratica o dal lotto UDP")
         report.pins["lotto"] = digest(observed)
         report.add(8, "pratica visibile e pubblicazione del lotto UDP", OK)
 

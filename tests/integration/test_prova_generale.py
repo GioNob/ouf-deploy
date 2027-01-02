@@ -3080,9 +3080,16 @@ with bench.observe(host,"apertura"):
         pause.assert_called_once()
         self.assertEqual((report.result()["codice"],len(report.rows)),(0,1))
         src.application.side_effect = None
-        src.application.return_value = dict(receipt, sequenceNo=2)
+        # What the chat shows is never the key of the rows in UDP: a healthy site differs there.
+        src.application.return_value = dict(receipt, visibleHash="sha256:"+"b"*64)
         lab.verify_application(self.root, report, src, receipt)
-        self.assertEqual(report.result()["codice"],2)
+        self.assertEqual(report.result()["codice"],0)
+        for field, other in dict(sequenceNo=2, lotId=practice, publicationRef="altra", distinta="c"*64).items():
+            with self.subTest(field=field):
+                report = Report("percorso")
+                src.application.return_value = dict(receipt, **{field:other})
+                lab.verify_application(self.root, report, src, receipt)
+                self.assertEqual(report.result()["codice"],2)
         # A red must name its check and cause in the public log.
         with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
             lab.audit_result(report.result())
