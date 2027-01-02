@@ -2077,3 +2077,11 @@ selezione esplicita e controlli di macchina, supporto e sito. Verificati offline
 delle incoerenze, la persona amministratrice, gli ingressi Caddy e il ciclo con motore simulato.
 Rettifica sulle copie del task 1456. Senza runner, salute installa il profilo con destinatario age.
 Restano da provare nel guest installazione, accesso THS, riavvii, stacco e collaudo.
+
+## 2 gennaio 2027 - Task 1472, ricerca esterna sul banco QEMU
+
+Il banco porta nel guest i due programmi di prova con cloud-init. Il catalogo parte alla comparsa di
+`/srv/ouf-lab/inbox/sito.json` e a ogni avvio. Il ponte del banco evita la sovrapposizione con il suo DNS.
+La prova offline copre modello, consegna simulata, guardie del laboratorio e conservazione del checkpoint.
+Per importare il kit v2 usare il clone pulito della sua revisione. Restano da verificare su Debian la porta
+privata, l'attesa, la scelta dalla scheda e la pubblicazione della proposta sintetica.
