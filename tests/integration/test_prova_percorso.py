@@ -769,6 +769,24 @@ class PathTest(unittest.TestCase):
                              ["first","second"])
         self.assertEqual(self.resume.call_count,2)
 
+    def test_restart_waits_for_the_periodic_maintenance_and_gives_up_in_the_end(self):
+        for busy, fails in ((2,False), (1000,True)):
+            with self.subTest(busy=busy):
+                p = self.restart_fixture()
+                self.rt.inspect.side_effect = [self.doc("second","3"),self.doc("second","4"),self.doc("second","4")]
+                self.resume.side_effect = [BlockingIOError()]*busy+[None]
+                clock = [0.0]
+                def sleep(seconds):
+                    clock[0] += seconds
+                with patch.object(pilot.time,"sleep",sleep), patch.object(pilot.time,"monotonic",lambda: clock[0]):
+                    if fails:
+                        with self.assertRaises(BlockingIOError):
+                            pilot.restart_service(p,p.root,p.lab,"mcp",["first","second"])
+                        self.assertLess(clock[0],130)
+                    else:
+                        pilot.restart_service(p,p.root,p.lab,"mcp",["first","second"])
+                        self.assertEqual(self.resume.call_count,3)
+
     def test_udp_pause_reopens_gate_even_after_wait(self):
         import contextlib
         import json

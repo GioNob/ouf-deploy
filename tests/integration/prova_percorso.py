@@ -1984,7 +1984,16 @@ def installed_module(folder, name, doc):
 def resume_module(batch, name, rt, before):
     from scripts.a5.services import A2
     from tools.site_profile import recovery
-    recovery.resume_modules(batch, A2/"state", roles={name})
+    # On a real machine the periodic maintenance holds the same lock for a few seconds.
+    end = time.monotonic()+120
+    while True:
+        try:
+            recovery.resume_modules(batch, A2/"state", roles={name})
+            break
+        except BlockingIOError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(2)
     current = rt.inspect(batch["modules"][name]["container"])
     require(current["Id"] == before[0] and current["State"]["Running"]
             and current["State"]["StartedAt"] != before[1], "Riavvio")
