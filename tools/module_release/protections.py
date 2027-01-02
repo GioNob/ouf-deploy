@@ -76,6 +76,9 @@ def normalized(actual):
     result = dict(actual)
     if result.get("SecurityOpt") == ["no-new-privileges:true"]:
         result["SecurityOpt"] = ["no-new-privileges"]
+    # The Docker CLI adds the prefix, the Engine API keeps the name as it was sent.
+    if result.get("CapAdd"):
+        result["CapAdd"] = sorted(name.removeprefix("CAP_") for name in result["CapAdd"])
     return result
 
 

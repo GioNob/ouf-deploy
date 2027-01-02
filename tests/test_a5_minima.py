@@ -31,6 +31,13 @@ class Baseline(TestCase):
             with self.assertRaises(contract.Held):
                 protections.check_cli(role, args+["--cap-add=SYS_ADMIN"])
             protections.verify(role, size, dict(spec, SecurityOpt=["no-new-privileges:true"]))
+            # A container created by the Docker CLI: same permissions, prefixed names.
+            named = dict(spec, CapAdd=["CAP_"+name for name in spec.get("CapAdd", ())] or None)
+            protections.verify(role, size, named)
+            minima.compare(role, named)
+            for extra in ("SYS_ADMIN", "CAP_SYS_ADMIN", "CAP_CAP_NET_BIND_SERVICE"):
+                with self.assertRaises(contract.Held):
+                    protections.verify(role, size, dict(spec, CapAdd=[*spec.get("CapAdd", ()), extra]))
             for key, wrong in dict(SecurityOpt=[], CapDrop=[], CapAdd=["SYS_ADMIN"], Privileged=True,
                                    MemorySwap=-1, PidsLimit=513, LogConfig={"Type":"none"}).items():
                 with self.subTest(role=role, key=key), self.assertRaises(ValueError):
