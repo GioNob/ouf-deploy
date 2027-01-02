@@ -562,6 +562,47 @@ class Readers(unittest.TestCase):
                     storage=dict(names=["store"], authority="ca"), ca=dict(files=[dict(path="ca.pem")]))
         self.table = dict(rows=rows, inventory=dict(docker=dict(udp=dict(port=9443))))
 
+    def test_people_use_caddy_and_a_broken_edge_cannot_pass(self):
+        from io import BytesIO
+        from urllib3 import HTTPResponse
+
+        src = self.src
+        src.site["access"]["clients"] = {}
+        src.site["iamPort"] = 443
+        (self.root/"servizi").mkdir()
+        src.iam_environment().write_text("KC_BOOTSTRAP_ADMIN_USERNAME=lab")
+        direct = src.people({}, quick())
+        self.addCleanup(direct.http.close)
+        for origin in (direct.public, direct.issuer):
+            self.assertIs(direct.http.get_adapter(origin+"/"), direct.http.adapters["https://"])
+
+        src.site["recovery"] = dict(caddy={})
+        (self.root/"servizi/caddy.json").write_text(json.dumps(dict(address="192.0.2.10",
+            tls=dict(profilo="catena-fornita", api="api.test", iam="id.test"))))
+        with patch("ssl.get_default_verify_paths", return_value=SimpleNamespace(cafile="system.pem")):
+            person = src.people({}, quick())
+        self.addCleanup(person.http.close)
+        for url in (person.iam+"/admin/", person.iam+"/realms/master/", person.iam+"/realms/r2/",
+                    person.internal+"/"):
+            self.assertIs(person.http.get_adapter(url), person.http.adapters["https://"])
+        self.assertEqual(person.http.verify, str(self.root/"ca.pem"))
+
+        for url, name in ((person.public+"/login/oauth2/code/ouf-ths", "api.test"),
+                          (person.issuer+"/protocol/openid-connect/auth", "id.test")):
+            report = Report("prova")
+            adapter = person.http.get_adapter(url)
+            with patch.object(adapter, "cert_verify") as verify, patch("urllib3.HTTPSConnectionPool.urlopen",
+                    autospec=True, return_value=HTTPResponse(status=502, body=BytesIO(), preload_content=False)) as send:
+                with report.reading(1, "login"):
+                    person.send(url)
+                    report.add(1, "login", OK)
+            self.assertEqual(report.result()["codice"], 75)
+            pool = send.call_args.args[0]
+            self.assertEqual((pool.host, pool.port, pool.assert_hostname), ("192.0.2.10", 443, name))
+            self.assertEqual(pool.conn_kw["server_hostname"], name)
+            self.assertEqual(send.call_args.kwargs["headers"]["Host"], name)
+            self.assertEqual(verify.call_args.args[2], "system.pem")
+
     def test_both_caddy_listeners_required(self):
         wide = ipaddress.ip_address("192.0.2.1")
         seen = {("tcp", wide, 80)}
