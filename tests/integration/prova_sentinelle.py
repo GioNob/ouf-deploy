@@ -406,7 +406,11 @@ class Pilot(path.Pilot):
                 rt = self.lab.instance.Docker(plan)
                 path = {"mcp":"/metrics","udp":"/actuator/metrics"}.get(name,"/actuator/prometheus")
                 with patch.multiple(docker, **wide):
-                    status, body = rt.probe(rt.inspect(plan["container"]), path)
+                    for _ in range(3):
+                        # The first page after a pause takes longer than the two seconds of a health check.
+                        status, body = rt.probe(rt.inspect(plan["container"]), path)
+                        if status is not None:
+                            break
                 if status != 200 or not body or (b"\n" not in body and name != "udp"):
                     self.audit.issue("metriche")
                 if body:

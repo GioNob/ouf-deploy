@@ -214,6 +214,19 @@ class IntegrationTests(unittest.TestCase):
         p.logs.assert_called_once()
         p.public_check.assert_called_once()
 
+    def test_a_silent_metrics_page_is_read_again_and_a_wrong_one_is_not(self):
+        for answers, expected in (([(None,b"")]*2+[(200,b"a 1\nb 2\n")],0), ([(500,b"no\n")],1), ([(None,b"")]*3,1)):
+            with self.subTest(answers=answers):
+                p = self.pilot()
+                p.root, p.audit = Path("absent"), Mock()
+                runtime = Mock()
+                runtime.probe.side_effect = list(answers)
+                p.lab = SimpleNamespace(MODULES=("onboarding",),docker=Mock(),
+                                        instance=SimpleNamespace(Docker=lambda plan: runtime))
+                with patch.object(check,"load",return_value=dict(container="c")):
+                    p.metrics()
+                self.assertEqual((runtime.probe.call_count,p.audit.issue.call_count),(len(answers),expected))
+
     def test_restricted_even_on_human_counts(self):
         p = self.pilot()
         p.sample = check.Sample("csv",restricted=True)
