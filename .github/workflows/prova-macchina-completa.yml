@@ -49,6 +49,7 @@ jobs:
       PY: /usr/bin/python3
       # La stessa memoria del server vero, che basta al sito completo.
       RAM: 16384
+      OUF_QEMU_MEMORIA_MIB: 13312
       DISCO: 96
       PRONTO: 1200
     steps:
@@ -73,7 +74,7 @@ jobs:
           df -h "$RUNNER_TEMP" /tmp
           test "$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)" -ge 14336
           disponibili=$(awk '/^(MemAvailable|SwapFree):/{n+=$2} END{print int(n/1024)}' /proc/meminfo)
-          extra=$((RAM + 2048 - disponibili))
+          extra=$((RAM + 5120 - disponibili))
           if (( extra > 0 )); then
             sudo install -m 600 /dev/null "$RUNNER_TEMP/riserva"
             sudo fallocate -l "${extra}M" "$RUNNER_TEMP/riserva"
