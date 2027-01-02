@@ -73,6 +73,26 @@ class Delivery(unittest.TestCase):
         self.assertEqual(banco.s["destinations"], "ammesse")
 
 
+class OpenPage(unittest.TestCase):
+    def test_page_follows_a_new_sign_in(self):
+        """The same page stays open for more than ten minutes, while the journey signs in again."""
+        class Person:
+            renew, asked = 600, 0
+            due = False
+            def login(self):
+                if self.due: self.renew, self.due = 1200, False
+            def form_token(self, ref):
+                self.asked += 1
+                return dict(csrfHeader="X-CSRF-TOKEN",csrfToken="nuova")
+        who, headers = Person(), {"x-csrf-token":"vecchia","accept":"application/json"}
+        cat.renew_form(who,"scheda",headers,600)
+        self.assertEqual((headers["x-csrf-token"],who.asked),("vecchia",0))
+        who.due = True
+        cat.renew_form(who,"scheda",headers,600)
+        self.assertEqual(headers,{"x-csrf-token":"nuova","accept":"application/json"})
+        self.assertEqual(who.asked,1)
+
+
 class Bench(unittest.TestCase):
     def test_existing_models(self):
         normal = model()

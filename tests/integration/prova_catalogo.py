@@ -563,6 +563,17 @@ def shown(pilot, page, target, ordinal, detail, seconds=600):
         page.wait_for_timeout(1000*max(5,delay))  # Unlike sleep, it serves the routes of the page.
 
 
+def renew_form(pilot, ref, headers, opened):
+    """The journey signs in again every ten minutes. The open page then needs the key of the new session, as after a reload."""
+    pilot.login()
+    if pilot.renew == opened:
+        return
+    token = pilot.form_token(ref)
+    name = token["csrfHeader"].lower()
+    for key in [k for k in headers if k.lower()==name]:
+        headers[key] = token["csrfToken"]
+
+
 def tell_delivery(root, lab, analysis):
     """Explain a late proposal with states and codes only. It never fails the journey."""
     try:
@@ -660,6 +671,8 @@ def review(pilot, ref, card, scenarios, lab, since):
                 decision_page(view_for_decision,visible,cmd)
                 item["decision"] = cmd
             pilot.remember()
+        if req.method=="POST":
+            renew_form(pilot,ref,headers,opened)
         res = pilot.ths.send(req.url,req.method,headers=headers,data=req.post_data_buffer,expected=range(400,600))
         if res.status_code >= 400:
             try: code = re.fullmatch("[A-Z0-9_]{1,80}",str(res.json().get("code")))[0]
@@ -689,6 +702,8 @@ def review(pilot, ref, card, scenarios, lab, since):
         plan = pilot.get(plan_path) if progress.get("plan") else None
         pending = plan is None or approval_pending(plan,progress["plan"])
         opening = plan["replacementChallengeId"] if plan and plan["state"]=="DONE" else ref
+        pilot.login()
+        opened = pilot.renew
         page.goto(pilot.base+REVIEW+"?challenge="+str(UUID(opening)))
         def area(n, window=page):
             return window.locator('[aria-labelledby="column-'+str(n)+'"] .discovery-offer')
