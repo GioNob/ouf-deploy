@@ -93,6 +93,11 @@ WARNINGS = re.compile(r'"?(CSV_PUBLISHED_LINK_LOST|CSV_PROPOSAL_WAITING|csv work
 STEPS = re.compile(r"(?<![A-Z_])(CSV_(?:RUN_RESPONSE|RUN_HELD|RUN_REQUEST_REFUSED|REFUSAL)"
                    r"(?: (?:phase|stage|service|recipient|operation|status|code|reason)=[A-Za-z0-9_/]{1,60}(?![^\s\"]))+)")
 
+# A Go panic closes the connection and the caller sees only a 502. Keep its kind and our own source lines.
+PANICS = re.compile(r"panic serving \S+ (runtime error: [a-z ]{3,60})|/(internal/[a-z_/]{1,60}\.go:\d{1,5})")
+# The access log of the gateway: a closed list of public routes and the two statuses.
+ACCESS = re.compile(r'"(?:GET|POST) (/mcp|/trusted-human/onboarding)[^"]*" (5\d\d) ')
+
 
 def refusals(lines):
     found = Counter()
@@ -169,6 +174,8 @@ def safe_logs(lines, role=None):
                 checks=[" ".join(filter(None, row)) for row in CHECK.findall(lines)][-10:],
                 warnings=dict(Counter(" ".join(row) for row in WARNINGS.findall(lines))),
                 steps=dict(Counter(STEPS.findall(lines))),
+                panics=dict(Counter(a or b for a, b in PANICS.findall(lines)).most_common(12)) if "panic serving" in lines else {},
+                access=dict(Counter(" ".join(row) for row in ACCESS.findall(lines))),
                 retries=dict(Counter(" ".join(row) for row in RETRIES.findall(lines))))
 
 

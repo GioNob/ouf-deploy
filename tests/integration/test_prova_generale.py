@@ -2085,6 +2085,13 @@ class Rehearsal(unittest.TestCase):
                                                      code="MCP_BATCH_MANDATE_INSTALLATION_FAILED"))
         self.assertNotIn("PRIVATE", str(logs))
         self.assertIsNone(ci.safe_logs(line, "gateway")["startupFailure"])
+        fault = "\n".join(["2027/01/02 03:10:47 http: panic serving 10.89.0.9:4100: runtime error: index out of range [3]",
+                           "\t/src/internal/analysis/csv_live.go:77 +0x1f PRIVATE"])
+        self.assertEqual(ci.safe_logs(fault, "mcp")["panics"],
+                         {"runtime error: index out of range ":1,"internal/analysis/csv_live.go:77":1})
+        self.assertEqual(ci.safe_logs(fault.replace("panic serving","PRIVATE"), "mcp")["panics"], {})
+        self.assertEqual(ci.safe_logs('10.0.0.1 - - [x] host "POST /mcp HTTP/1.1" 502 157 0.001 "PRIVATE"', "gateway")["access"],
+                         {"/mcp 502":1})
         self.assertIsNone(ci.safe_logs(line.replace("failed", "failed PRIVATE"), "mcp")["startupFailure"])
 
     def test_every_catalogue_wait_has_a_published_name(self):

@@ -716,7 +716,10 @@ class Pilot:
                     frame = frame.tb_next
                 print("Posizione", os.path.basename(frame.tb_frame.f_code.co_filename), frame.tb_lineno,
                       "TimeoutError", flush=True)
-                print("Motivo Attesa servizio", operation.__name__ if hasattr(operation,"__name__") else "richiesta", flush=True)
+                # Only the status and a declared code. Never the text of the reply.
+                known = re.fullmatch(r"HTTP \d{3}( [A-Z][A-Z0-9_]{1,79})?|HTTP_CONNECTION_FAILED", str(exc))
+                print("Motivo Attesa servizio", operation.__name__ if hasattr(operation,"__name__") else "richiesta",
+                      *([known[0]] if known else []), flush=True)
                 self.pause(max(delay, authorization_step.delay(getattr(exc, "retry_after", None), time.time())))
                 delay = min(30, 2*delay)
 

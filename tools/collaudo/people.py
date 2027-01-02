@@ -101,8 +101,7 @@ class Session:
         try:
             step.http_result(r.status_code, r.headers.get("Retry-After"))
         except TimeoutError as error:
-            if 400 <= r.status_code < 500:
-                error.args = (refusal(r),)
+            error.args = (refusal(r),)
             raise
         if r.status_code in accept or r.status_code == 409 and url.startswith(self.internal+step.CARDS):
             return r
