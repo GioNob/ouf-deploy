@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from test_site_access import synthetic
@@ -401,6 +401,28 @@ class Delivery(unittest.TestCase):
             row["preserved"] = False
             with self.assertRaises(ValueError):
                 host.compile(host.live)
+
+    def test_the_build_starts_only_after_onboarding_confirmed_the_catalogue(self):
+        from scripts.a5 import services
+        row = self.observation()
+        delivery = dict(policy=self.policy, frame="frame", destinationSha256="callback", phase="BASE")
+        created = dict(ontopia=delivery, receipts=dict(semantic=dict(status="CREATED")))
+        host = services.Host.__new__(services.Host)
+        host.root = host.work = self.root
+        host.created, host.live = self.root/"created", self.root/"live"
+        host.cfg, host.site = dict(semanticService="semantic"), dict(tenant="tenant")
+        host.state, host.local = dict(done={}, pending="catalogo"), False
+        build = Mock(return_value=dict(ontopia=dict(phase="ACKED")))
+        with patch.object(services, "load", return_value=created), patch("scripts.a5.lettura.service"), patch("scripts.a5.endpoints.Services"), \
+                patch.object(services, "install_executor", return_value="pin"), \
+                patch.object(check, "query", return_value=row), patch.object(host, "compile", build):
+            row["live"].update(state="BLOCKED", last_error="HTTP_403")
+            with self.assertRaisesRegex(TimeoutError, "ACK Onboarding"):
+                host.reconcile("catalogo", None)
+            build.assert_not_called()
+            row["live"]["state"] = "ACKED"
+            self.assertEqual(host.reconcile("catalogo", None), "pin")
+            build.assert_called_once_with(host.live)
 
     def test_weekly_human_head_keeps_release_indices_and_acks_its_own_event(self):
         row = self.observation()

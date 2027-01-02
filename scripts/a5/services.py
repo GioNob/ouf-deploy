@@ -1104,7 +1104,13 @@ class Host:
             return evidence.start(service, load(self.created/"d213.json"), expected)
         if step == "catalogo":
             from scripts.a5 import lettura
-            with lettura.service(self.root, load(self.created/"d213.json"), "semantic", self.cfg["semanticService"]):
+            created = load(self.created/"d213.json")
+            with lettura.service(self.root, created, "semantic", self.cfg["semanticService"]):
+                if not (self.work/"live.files").exists():
+                    # The build takes minutes and asks this last. An early answer must not throw it away.
+                    from tools.site_profile import ontopia_check
+                    ontopia_check.publication(dict(self.site, bootstrapReceipts=created["receipts"]),
+                                              self.cfg["semanticService"], created["ontopia"])
                 batch = self.compile(self.live)
             if batch["ontopia"]["phase"] != "ACKED":
                 raise TimeoutError
