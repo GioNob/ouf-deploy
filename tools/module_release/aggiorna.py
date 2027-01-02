@@ -158,6 +158,9 @@ def check_signing_folder(folder, generation):
     from scripts.a5.ripristina import host
     roots = host.backup_paths(generation, health=True)
     require(not any(folder.is_relative_to(root) for root in roots), "SIGNATURE_BACKUP_ROOT")
+    # ProtectHome and PrivateTmp hide these from the boot unit, which verifies the receipt with the public key.
+    require(not any(folder.is_relative_to(root) for root in ("/root","/home","/run","/tmp","/var/tmp")),
+            "SIGNATURE_BOOT_HIDDEN")
 
 
 def signing(folder, generation):
@@ -335,6 +338,10 @@ def main(argv=None):
         if str(exc) == "SIGNATURE_BACKUP_ROOT":
             print(diagnostics.notice("SIGNATURE_BACKUP_ROOT",args.action,"firma",
                   "scegliere una directory privata esterna alle radici della copia"),file=sys.stderr)
+        elif str(exc) == "SIGNATURE_BOOT_HIDDEN":
+            print(diagnostics.notice("SIGNATURE_BOOT_HIDDEN",args.action,"firma",
+                  "scegliere una directory stabile come /opt/ouf-firma, fuori da /root, /home, /run e /tmp"),
+                  file=sys.stderr)
         elif args.action == "riallinea":
             print(diagnostics.notice("A5_DISTRIBUTOR",args.action,"a2Base.json",
                   "verificare consegna, checkout, profilo installato e rotte"),file=sys.stderr)

@@ -770,6 +770,8 @@ class Controller:
                 report["residual"] = error.residue
             if isinstance(error, GateHeld):
                 report["gateReason"] = error.detail
+            # journal_error keeps only our own frame and a safe file name.
+            report.update({k:v for k,v in vars(error).items() if k in ("refused", "missing")})
         except (ValueError, OSError):
             report["reason"] = "OBSERVATION_OR_IO_FAILED"
         finally:

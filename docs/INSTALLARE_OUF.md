@@ -678,7 +678,7 @@ Controlla origine, tentativo, commit, albero e immagine in `verificato.json`. Tr
 
 ### Prepara il profilo e approva il cambio
 
-Da root sul server imposta `RICEVUTA` al file trasferito, `PIN_CI` all'impronta custodita, `USCITA` a una directory nuova per il rilascio e `FIRMA` alla directory privata delle chiavi del custode. Usa percorsi assoluti esterni al clone e modo 0700. Conferma `--schema-invariato` solo dopo aver verificato compatibilità e possibilità di ritorno.
+Da root sul server imposta `RICEVUTA` al file trasferito, `PIN_CI` all'impronta custodita, `USCITA` a una directory nuova per il rilascio e `FIRMA` alla directory privata delle chiavi del custode, per esempio `/opt/ouf-firma`. Conservala: a ogni accensione il server rilegge da lì la chiave pubblica. Con `SIGNATURE_BOOT_HIDDEN` la cartella è in `/root`, `/home`, `/run` o `/tmp`, che l'avvio non può leggere: scegline un'altra. Usa percorsi assoluti esterni al clone e modo 0700. Conferma `--schema-invariato` solo dopo aver verificato compatibilità e possibilità di ritorno.
 
 ```sh
 cd "$CODICE"

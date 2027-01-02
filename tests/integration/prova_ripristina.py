@@ -747,6 +747,7 @@ class Interruzioni(unittest.TestCase):
             for path in (media,code,site):
                 (stage/path.relative_to(path.anchor)).mkdir(parents=True)
             (stage/media.relative_to(media.anchor)/"macchina.json").write_text(json.dumps(machine))
+            (stage/media.relative_to(media.anchor)/"servizi.json").write_text("{}")
         def prepare(cfg, expected, journal):
             for key in ("packages","accounts"):
                 journal.step(key,lambda: None)

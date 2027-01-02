@@ -404,6 +404,9 @@ group("Aggiornamento del distributore", "configurazione del sito cambiata",
 group("Firma", "la chiave privata finirebbe nelle copie di sicurezza",
       "scegliere una directory protetta fuori dalle radici di backup",
       "SIGNATURE_BACKUP_ROOT")
+group("Firma", "all'accensione il server non potrebbe leggere la chiave pubblica",
+      "scegliere una directory stabile fuori da /root, /home, /run e /tmp",
+      "SIGNATURE_BOOT_HIDDEN")
 
 group("APISIX", "risposta amministrativa diversa da quella prevista",
       "verificare le risorse pubblicate e la generazione attiva",

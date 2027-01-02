@@ -314,6 +314,14 @@ class Operazioni(unittest.TestCase):
         for folder in ("/srv/demo/keys","/opt/demo-media/keys","/var/lib/ouf-platform/keys"):
             with self.assertRaisesRegex(kit.contract.Held,"SIGNATURE_BACKUP_ROOT"):
                 aggiorna.check_signing_folder(Path(folder), "demo")
+        # The boot unit cannot read these: the site would stay off after the first restart.
+        unit = (kit.REPO/"ops/vps/systemd/ouf-platform-start.service").read_text(encoding="utf8")
+        self.assertIn("ProtectHome=yes",unit)
+        self.assertIn("PrivateTmp=yes",unit)
+        for folder in ("/root/rilascio/firma","/home/custode/firma","/run/user/0/firma","/tmp/firma","/var/tmp/firma"):
+            with self.assertRaisesRegex(kit.contract.Held,"SIGNATURE_BOOT_HIDDEN"):
+                aggiorna.check_signing_folder(Path(folder), "demo")
+        aggiorna.check_signing_folder(Path("/opt/ouf-firma"), "demo")
 
     def test_errore_artefatto(self):
         out = io.StringIO()
