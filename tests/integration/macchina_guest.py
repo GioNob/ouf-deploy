@@ -20,6 +20,9 @@ BOOT = Path("/proc/sys/kernel/random/boot_id")
 PROFILE = Path("/opt/ouf-platform/profile.json")
 LAB = Path("/var/lib/prova977")
 CUSTODIAN = "mario_rossi"
+PUBLIC_DNS = "1.1.1.1"
+RESUME = Path("/var/lib/ouf-riaccensione.json")
+READY = Path("/opt/ouf-lab-media/macchina.pronta")
 SUPPLIED = dict(profilo="catena-fornita", catena="/var/lib/prova977/tls/catena.pem",
                 chiave="/var/lib/prova977/tls/chiave.pem")
 ANCHOR = Path("/usr/local/share/ca-certificates/ouf-banco.crt")
@@ -177,14 +180,14 @@ def require_qemu():
             and run("systemd-detect-virt", "--vm") in ("kvm", "qemu"))
 
 
-def machine_session(identity, pin):
+def machine_session(identity, pin, *, actions=False):
     cfg = read(MEDIA/"macchina.json")
     params = read(MEDIA/"ingressi/parametri.json")
     require(uuid.UUID(identity).version == 4 and uuid.UUID(
         Path("/sys/class/dmi/id/product_uuid").read_text().strip()).hex == identity
         and Path("/var/lib/cloud/data/instance-id").read_text().strip() == identity
         and hashlib.sha256((MEDIA/"SHA256SUMS").read_bytes()).hexdigest() == pin
-        and params["runner"] is False
+        and params["runner"] is actions
         and cfg["dnsName"] == os.uname().nodename and cfg["dnsName"].endswith(".test"))
     return cfg, params
 
@@ -194,13 +197,41 @@ def lab_session(identity, pin):
     require(params["ambiente"] == params["custode"] == "laboratorio")
 
 
+def actions_site(cfg, params, media):
+    services = read(media/"servizi.json")
+    a2 = read(media/"ingressi/a2Base.json")
+    routes = read(media/"ingressi/routes.json")
+    gen = params["generation"]
+    deploy = params["deploy"]
+    label = "label-"+gen
+    require(params["runner"] is True and params["ambiente"] == "produzione"
+            and params["custode"] == cfg["custodian"] == CUSTODIAN
+            and gen == "ouf-lab" and cfg["paths"]["root"] == "/srv/"+gen
+            and cfg["runnerAccount"] == params["runnerAccount"] == a2["runner"] == "ouf_runner"
+            and params["liveCatalog"]["resolver"] == PUBLIC_DNS
+            and params["liveCatalog"]["uplink"] == "ens3"
+            and all(a2[k] == v for k, v in deploy.items())
+            and a2["environment"] == "ouf-vps-privileged" and a2["runnerName"] == gen+"-a2"
+            and routes["repository"] == deploy["repository"]
+            and routes["deployCommit"] == a2["commit"] == read(media/"raccolta.json")["commit"]
+            and len(routes["hosts"]) == 1 and routes["hosts"][0]["label"] == label
+            and routes["hosts"][0]["runnerSha256"] == hashlib.sha256(a2["runnerName"].encode()).hexdigest()
+            and services["runner"] == dict(archive="/opt/ouf-lab-media/runner.tgz",
+                tokenFile="/srv/ouf-lab/runner.token", label=label, unit=gen+"-runner.service"))
+    production_bindings(cfg, params, services)
+
+
 def production_site(cfg, params, services):
     runner = services["runner"]
     require(params["runner"] is False and runner["mode"] == "locale"
             and params["ambiente"] == runner["ambiente"] == "produzione"
             and params["custode"] == runner["custode"] == cfg["custodian"] == CUSTODIAN
-            and runner["windowHours"] == params["windowHours"]
-            and all(cfg[k] == params[k] for k in ("generation", "runnerAccount"))
+            and runner["windowHours"] == params["windowHours"])
+    production_bindings(cfg, params, services)
+
+
+def production_bindings(cfg, params, services):
+    require(all(cfg[k] == params[k] for k in ("generation", "runnerAccount"))
             and cfg["networks"][cfg["network"]] == params["subnet"]
             and cfg["iamKind"] == params["iamKind"] == "keycloak-ouf"
             and services["iam"] == dict(admin=params["admin"], callback=params["callback"],
@@ -283,6 +314,118 @@ def custody():
         os.replace(partial, chosen)
         os.sync()
     return Path(chosen.read_text())
+
+
+def public_dns():
+    if shutil.which("resolvectl") and not sp.run(["resolvectl", "dns", "ens3", PUBLIC_DNS], timeout=10).returncode:
+        return
+    Path("/etc/resolv.conf").write_text("nameserver "+PUBLIC_DNS+"\n")
+
+
+def iam_witness(root, state=Path("/opt/ouf-a2/state"), machine=Path("/etc/machine-id")):
+    active = state/"d213-active"
+    run_id = read(active)["run"]
+    require(re.fullmatch("[1-9][0-9]{0,19}", run_id))
+    parent = state/run_id
+    created = root/"servizi/created"
+    batch = read(created/"d213.json")
+    result = read(parent/"bootstrap.result")
+    require(read(parent/"approvals") == ["apply"] and batch["status"] == "CREATED"
+            and batch["instanceReceipt"] == result["instanceReceipt"] == read(parent/"apply.result")["instanceReceipt"]
+            and batch["receipts"] == result["bootstrapReceipts"]
+            and set(batch["receipts"]) == {"onboarding", "ingestion", "semantic", "udp", "mcp"}
+            and all(row["status"] == "CREATED" for row in batch["receipts"].values())
+            and read(state.parent/"profile.json") == read(created/"a2.json"))
+    files = (machine, active, parent/"plan", parent/"approvals", parent/"apply.result",
+             parent/"bootstrap.result", created/"d213.json", created/"a2.json")
+    return hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in files)).hexdigest()
+
+
+def observe_iam(root):
+    # L'installatore è di systemd. Il canale resta aperto fino al SIGKILL di QEMU.
+    deadline = time.monotonic()+6600
+    print("ARMATO", flush=True)
+    while time.monotonic() < deadline:
+        if effect(root, "iam"):
+            print("TAGLIO", flush=True)
+            time.sleep(120)
+            return 2
+        time.sleep(.05)
+    return 75
+
+
+def actions_progress(root, folder, pin, phase):
+    journal = root/"journal/servizi.json"
+    if RESUME.exists():
+        row = read(RESUME)
+        require(row["phase"] == "INSTALL" and row["folder"] == str(folder) and row["pin"] == pin
+                and row["machine"] == hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()
+                and row["revision"] == read(MEDIA/"raccolta.json")["commit"]
+                and run("systemctl", "is-enabled", "ouf-salvataggio-ripresa.service") == "enabled")
+        if phase == "iam":
+            state = read(journal)
+            require(state["pending"] == "iam" and "banche" in state["done"]
+                    and not (root/"servizi/iam.sha256").exists())
+            return observe_iam(root)
+        state = run("systemctl", "show", "-p", "ActiveState", "--value", "ouf-salvataggio-ripresa.service")
+        require(state in ("active", "activating", "reloading"))
+        return 75
+    if journal.exists() or READY.exists():
+        state = read(journal)
+        require(phase == "-" and READY.read_text() == pin and state["pending"] is None
+                and "salute" in state["done"])
+        return 0
+    require(phase == "-")
+    lab_dns(read(MEDIA/"macchina.json"))
+    with LOG.open("ab") as log:
+        proc = sp.run(["sh", "installa.sh"], cwd=folder, stdin=sp.DEVNULL, stdout=log,
+                      stderr=sp.STDOUT, timeout=9300, env=dict(os.environ, PYTHONUNBUFFERED="1"))
+    return proc.returncode if proc.returncode in (0, 75) else 2
+
+
+def actions_guest(action, phase, root, identity, pin):
+    require(phase in ("-", "iam") and identity != "-")
+    os.umask(0o077)
+    require_qemu()
+    mount()
+    cfg, params = machine_session(identity, pin, actions=True)
+    actions_site(cfg, params, MEDIA)
+    require(str(root) == cfg["paths"]["root"])
+    LAB.mkdir(mode=0o700, exist_ok=True)
+    if action == "riscontro-iam":
+        require(READY.read_text() == pin and run("systemctl", "is-enabled",
+                                               "ouf-salvataggio-ripresa.service") == "enabled")
+        print(iam_witness(root))
+        return 0
+    if action == "prepara-azioni":
+        require(not RESUME.exists() and not READY.exists() and phase == "-")
+        require(shutil.disk_usage("/").free >= 20 << 30 and
+                os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >= 14 << 30)
+        require(any(a["local"] == "10.0.2.15" and a["prefixlen"] == 24
+                    for i in json.loads(run("ip", "-j", "-4", "addr", "show", "dev", "ens3"))
+                    for a in i["addr_info"]))
+        sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
+               cwd=MEDIA, stdout=sp.DEVNULL, check=True, timeout=600)
+        prepare_chain()
+        public_dns()
+        folder = custody()
+    else:
+        require(action == "installa")
+        folder = Path((LAB/"consegna").read_text())
+    require(folder.parent == Path("/root") and folder.name.startswith("consegna.")
+            and hashlib.sha256((folder/"SHA256SUMS").read_bytes()).hexdigest() == pin)
+    if action == "prepara-azioni":
+        sp.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"],
+               cwd=folder, stdout=sp.DEVNULL, check=True, timeout=600)
+        return 0
+    # Un collegamento caduto può lasciare vivo il primo sh, prima che A5 armi systemd.
+    import fcntl
+    with (LAB/"avvio.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        return actions_progress(root, folder, pin, phase)
 
 
 def install(small, phase, prepare=False, identity="-", pin="-", variant="laboratorio", custody_mode="manuale"):
@@ -516,11 +659,18 @@ def release_register(code):
     return json.loads(run(sys.executable, "-I", "-B", code/"scripts/ouf-rilasci", "--json"))
 
 
-def probe_user(root, site, cfg, installed):
+def probe_user(root, site, cfg, installed, actions=False):
     from prova_iam import Lab
 
     class User(Lab):
         def read(self, role):
+            if actions and role.startswith("user-"):
+                require(role == "user-amministratore")
+                private = LAB/role
+                info = private.lstat()
+                require(private.is_file() and not private.is_symlink() and info.st_uid == 0
+                        and info.st_nlink == 1 and info.st_mode & 0o777 == 0o600)
+                return private.read_text(encoding="utf-8")
             if role.startswith("user-"):
                 return (root/"servizi"/role).read_text()
             return super().read(role)
@@ -558,7 +708,7 @@ def catalog_ack(batch, result, research):
         require(result == f"ACKED|{delivery['catalogHash']}|{delivery['epoch']}|{delivery['publicationSetId']}")
 
 
-def site_checks(root, targets=None, research=False):
+def site_checks(root, targets=None, research=False, actions=False):
     # Report the failing probe by its stable number, never its raw exception.
     point = 22
     user = None
@@ -574,7 +724,7 @@ def site_checks(root, targets=None, research=False):
             from tools.collaudo.readers import Installed
             installed = Installed(root)
             cfg = read(MEDIA/"servizi.json")
-            user = probe_user(root, site, cfg, installed)
+            user = probe_user(root, site, cfg, installed, actions)
             lab.site_access.live(site, root, edge=user if "tls" in cfg else None)
             from tools.cert_autorenew import runtime
             from tools.storage import generation
@@ -673,7 +823,7 @@ def refused(exc, code):
     return code
 
 
-def check(small, restart, root, nonce, updating=False, research=False):
+def check(small, restart, root, nonce, updating=False, research=False, actions=False):
     # Codici chiusi per la diagnosi. Non esportare stdout dei servizi.
     try:
         # systemd leaves "starting" only in an instant with no job at all. Ten token renewals
@@ -698,7 +848,7 @@ def check(small, restart, root, nonce, updating=False, research=False):
         if small:
             web()
         else:
-            catalogs = site_checks(root, targets, research)
+            catalogs = site_checks(root, targets, research, actions)
     except ProbeFailure as exc:
         return refused(exc.__context__ or exc, exc.args[0])
     except Exception as exc:
@@ -937,7 +1087,7 @@ def diagnostic_file(path):
         return {}
 
 
-def diagnose(root):
+def diagnose(root, actions=False):
     lines = []
     try:
         with LOG.open("rb") as stream:
@@ -945,6 +1095,9 @@ def diagnose(root):
             lines = stream.read().decode(errors="replace").splitlines()
     except OSError:
         pass
+    if actions:
+        lines += observation("journalctl", "-b", "-n", "100", "-o", "cat", "--no-pager",
+                             "-u", "ouf-salvataggio-ripresa.service").splitlines()
     try:
         lines += CHECK.read_text().splitlines()
     except OSError:
@@ -1000,6 +1153,9 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     require(boot == current)
     if action in ("reboot", "poweroff"):
         run("systemctl", action)
+    elif variant == "prova-actions" and action in ("prepara-azioni", "installa", "riscontro-iam"):
+        require(mode == "completa" and custody_mode == "manuale")
+        return actions_guest(action, phase, Path(path), identity, pin)
     elif action in ("installa", "prepara"):
         return install(small, phase, action == "prepara", identity, pin, variant, custody_mode)
     elif action == "scrivi":
@@ -1026,7 +1182,7 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
                 releases.next_release(root, code, nonce, lambda: writes(False, nonce, repeat=True))
             print("OK")
     elif action == "diagnosi":
-        diagnose(Path(path))
+        diagnose(Path(path), variant == "prova-actions")
     elif action == "collaudo":
         require(not small)
         root = Path(path)
@@ -1046,7 +1202,8 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
     elif action == "verifica":
         if not small:
             mount()
-        return check(small, restart == "si", Path(path), nonce, phase == "aggiornata", variant == "ricerca-esterna")
+        return check(small, restart == "si", Path(path), nonce, phase == "aggiornata",
+                     variant == "ricerca-esterna", variant == "prova-actions")
     else:
         return 2
     return 0
@@ -1055,6 +1212,8 @@ def main(action, mode, boot, phase, path, nonce, restart, identity="-", pin="-",
 if __name__ == "__main__":
     if sys.argv[1:] == ["ora"]:
         serve_time()
+    elif sys.argv[1:] == ["resolver"]:
+        public_dns()
     elif sys.argv[1:] == ["dns"]:
         serve_dns()
     else:
