@@ -603,6 +603,17 @@ class Readers(unittest.TestCase):
             self.assertEqual(send.call_args.kwargs["headers"]["Host"], name)
             self.assertEqual(verify.call_args.args[2], "system.pem")
 
+    def test_a_renewal_under_way_is_read_again(self):
+        from tools.collaudo.checks import settled
+        busy, done = ("udp/policy", False, "", "REQUESTING"), ("udp/policy", True, "", "READY")
+        reads, pauses = [[busy], [busy], [done]], []
+        self.assertEqual(settled(lambda: iter(reads.pop(0)), "REQUESTING", pauses.append), [done])
+        self.assertEqual(pauses, [5, 5])
+        # One that never ends stays a wait, and the check goes on.
+        pauses.clear()
+        self.assertEqual(settled(lambda: iter([busy]), "REQUESTING", pauses.append), [busy])
+        self.assertEqual(len(pauses), 4)
+
     def test_both_caddy_listeners_required(self):
         wide = ipaddress.ip_address("192.0.2.1")
         seen = {("tcp", wide, 80)}

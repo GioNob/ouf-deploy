@@ -225,6 +225,15 @@ def tls(src, report):
                            "rete o pubblicazione diversa, verificare la topologia del sito")
 
 
+def settled(read, requesting, pause=time.sleep):
+    """A renewal under way is a moment of ordinary work. Look again before reporting a wait."""
+    for left in range(4, -1, -1):
+        rows = list(read())
+        if not left or all(row[3] != requesting for row in rows):
+            return rows
+        pause(5)
+
+
 def tokens(src, report):
     names = sorted(n for n in src.files if re.fullmatch(r"tokens-[a-z0-9-]+\.json", n))
     expect(names, "produttori assenti, verificare la distinta")
@@ -247,7 +256,8 @@ def tokens(src, report):
             if "generation" in profile:
                 from tools.site_profile import renewal_state as renewal
                 with report.reading(5, "stato rinnovi"):
-                    for title, healthy, detail, state in renewal.summaries(profile, name, with_state=True):
+                    for title, healthy, detail, state in settled(
+                            lambda: renewal.summaries(profile, name, with_state=True), renewal.REQUESTING):
                         outcome = OK if healthy else UNKNOWN
                         if state in (renewal.REQUESTING, renewal.WAITING):
                             detail = WAIT + " · " + detail
