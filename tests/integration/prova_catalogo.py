@@ -563,6 +563,26 @@ def shown(pilot, page, target, ordinal, detail, seconds=600):
         page.wait_for_timeout(1000*max(5,delay))  # Unlike sleep, it serves the routes of the page.
 
 
+def tell_delivery(root, lab, analysis):
+    """Explain a late proposal with states and codes only. It never fails the journey."""
+    try:
+        key = re.fullmatch("[0-9a-f]{64}",analysis)[0]
+        rows = lab.lab_query(root,"mcp",f"""
+            WITH h AS (SELECT revision, command_key::text k, checkpoint c FROM ouf_mcp.csv_row_revision
+                        WHERE analysis_id='{key}' ORDER BY revision DESC LIMIT 1)
+            SELECT concat_ws(' ', 'proposta', revision, c->>'State', 'invii', c->>'Dispatches', 'aperto', c->>'DispatchOpen',
+                   'attesa', c->>'ServiceWait', 'rifiuti', c->>'Unexplained', 'guasti', c->>'ConsecutiveFailures',
+                   'riprende', c->>'Due', 'rinvia', c->>'ResendAt', c->>'OwnerCause', c->>'Reasons', c#>>'{{Continuation,next,reasonCode}}') FROM h
+            UNION ALL (SELECT concat_ws(' ', 'tentativo', a.state, a.dispatch_state, a.owner_status, a.owner_code, a.admitted_at)
+              FROM h JOIN ouf_mcp.tool_attempt a ON a.idempotency_key=k OR a.idempotency_key LIKE '%:'||k
+             ORDER BY a.admitted_at DESC LIMIT 4)
+        """)
+        for row in rows.splitlines():
+            print("Motivo Invio", row, flush=True)
+    except Exception as error:
+        print("Motivo Invio non leggibile", type(error).__name__, flush=True)
+
+
 def review(pilot, ref, card, scenarios, lab, since):
     """Drive the installed page. Every resource goes through the same verified Lab session."""
     # The rehearsal runs Python isolated: PYTHONPATH is ignored, so name the folder here.
@@ -802,9 +822,13 @@ def review(pilot, ref, card, scenarios, lab, since):
                 publish.click()
             result = approved.value.json()
             require(result["choice"]=="APPROVED" and result["hash"]==plan["hash"],"Pubblicazione non decisa")
+        patience = time.time()+300
         while True:
             done = pilot.get(plan_path)
             require(not approval_pending(done,progress["plan"]),"Pubblicazione non decisa")
+            if time.time() > patience:
+                tell_delivery(root,lab,pilot.analysis)
+                patience = time.time()+120
             if done["state"]=="DONE":
                 break
             # The page moves the publication, the open chat sends the refreshed proposal.
