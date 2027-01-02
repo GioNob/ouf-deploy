@@ -698,7 +698,7 @@ class Pilot:
 
     def retry(self, operation):
         from tools.site_profile import authorization_step
-        delay = 5
+        delay, conflict = 5, None
         while True:
             self.pause(0)
             try:
@@ -720,6 +720,12 @@ class Pilot:
                 known = re.fullmatch(r"HTTP \d{3}( [A-Z][A-Z0-9_]{1,79})?|HTTP_CONNECTION_FAILED", str(exc))
                 print("Motivo Attesa servizio", operation.__name__ if hasattr(operation,"__name__") else "richiesta",
                       *([known[0]] if known else []), flush=True)
+                # A request overtaken by another change is refused forever: say so, instead of using up the whole run.
+                if known and known[0].startswith(("HTTP 409","HTTP 412")):
+                    conflict = conflict or time.monotonic()
+                    require(time.monotonic()-conflict < 1200, "Richiesta superata: "+known[0])
+                else:
+                    conflict = None
                 self.pause(max(delay, authorization_step.delay(getattr(exc, "retry_after", None), time.time())))
                 delay = min(30, 2*delay)
 

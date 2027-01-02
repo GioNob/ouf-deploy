@@ -591,6 +591,19 @@ class PathTest(unittest.TestCase):
         self.assertEqual(upload.kwargs["headers"]["X-Content-SHA256"],p.sample.digest)
         self.assertNotIn("X-Confirmed-CSV",upload.kwargs["headers"])
 
+    def test_the_same_conflict_does_not_use_up_the_whole_run(self):
+        for refusal, error in (("HTTP 409 CSV_TERM_CONTEXT_CHANGED",ValueError),("HTTP 503",TimeoutError)):
+            p, now = pilot.Pilot.__new__(pilot.Pilot), [0.0]
+            def pause(delay):
+                now[0] += delay
+                if now[0] > 5000:
+                    raise TimeoutError("fine")
+            p.pause = pause
+            with patch.object(pilot.time,"monotonic",lambda: now[0]), redirect_stdout(io.StringIO()):
+                with self.assertRaises(error) as caught:
+                    p.retry(Mock(side_effect=TimeoutError(refusal)))
+            self.assertIn("409 CSV_TERM" if error is ValueError else "fine",str(caught.exception))
+
     def test_changed_term_plan_is_read_again_and_the_old_request_is_not_repeated(self):
         for refusal in ("HTTP 409 CSV_TERM_PLAN_CHANGED","HTTP 503","PRIVATE"):
             p = pilot.Pilot.__new__(pilot.Pilot)
