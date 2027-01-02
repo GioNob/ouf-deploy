@@ -577,7 +577,7 @@ def selections(card, saved=None, header=HEADER, public=PUBLIC, reuse=None, date_
             options = [opt for opt in col["options"] if (not opened or opt["openable"])
                        and (field != CITY or opt.get("vocabulary") == ontopia.CITIES)
                        and (field != DATE or opt["reader"] == date_reader)
-                       and (field != LABEL or opt["describesRecord"])]
+                       and (field != LABEL or opt["describesRecord"] and opt["propertyIri"] == LABEL_PROPERTY)]
             if field in NEW:
                 options = [opt for opt in options if opt["describesRecord"] and opt["label"] == LABELS[field]
                            and (not reuse or opt["propertyIri"] == reuse[field]["iri"])]

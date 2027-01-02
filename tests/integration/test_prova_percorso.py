@@ -899,7 +899,8 @@ class PathTest(unittest.TestCase):
         columns, terms = [], {}
         for i,field in enumerate(sample.header):
             option = dict(optionId=str(i),label=field.replace("_"," "),describesRecord=True,openable=True,
-                          vocabulary=pilot.ontopia.CITIES,reader="DATE_DMY_V1",propertyIri="urn:example:"+field)
+                          vocabulary=pilot.ontopia.CITIES,reader="DATE_DMY_V1",
+                          propertyIri=pilot.LABEL_PROPERTY if field == pilot.LABEL else "urn:example:"+field)
             options = [option]
             if field in pilot.NEW:
                 terms[field] = dict(iri=option["propertyIri"])
@@ -1354,7 +1355,7 @@ class PathTest(unittest.TestCase):
     def test_review_preserves_choices_before_resubmission(self):
         cols = []
         for n, field in enumerate(pilot.HEADER):
-            option = dict(optionId=str(n), openable=True, describesRecord=True, reader="DATE_DMY_V1",
+            option = dict(optionId=str(n), propertyIri=pilot.LABEL_PROPERTY, openable=True, describesRecord=True, reader="DATE_DMY_V1",
                           vocabulary=pilot.ontopia.CITIES)
             cols.append(dict(title=field, ordinal=n, use="VALUE" if n else "KEY", options=[option]))
         card = dict(meaningReview=dict(columns=cols))
@@ -1508,7 +1509,7 @@ class PathTest(unittest.TestCase):
         p.catalog = p.batch["ontopia"]
         columns, leaves = [], []
         for n, field in enumerate(pilot.HEADER):
-            option = dict(optionId=str(n), openable=True, describesRecord=True, reader="DATE_DMY_V1",
+            option = dict(optionId=str(n), propertyIri=pilot.LABEL_PROPERTY, openable=True, describesRecord=True, reader="DATE_DMY_V1",
                           vocabulary=pilot.ontopia.CITIES)
             columns.append(dict(title=field, ordinal=n, use="VALUE" if n else "KEY", options=[option]))
             prop = ["","fullAddress","hasCity","startTime","postCode",""][n]
