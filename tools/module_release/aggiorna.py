@@ -49,6 +49,17 @@ def read(path):
     return json.loads(path.read_bytes(),object_pairs_hook=unique)
 
 
+def stored_id(path, ids):
+    """The CI runner may name an image by its configuration. Our Docker uses the OCI manifest, as at first installation."""
+    with zipfile.ZipFile(path) as z, z.open("image.tar.gz") as archive:
+        metadata, _ = contract.image_metadata(archive, False)
+    if "index.json" not in metadata:
+        return None
+    descriptor, = json.loads(metadata["index.json"])["manifests"]
+    require(descriptor["digest"] in ids, "IMAGE_ID_CHANGED")
+    return descriptor["digest"]
+
+
 def acquire(site, module, run, artifact, pr, commit, dest):
     """Start with the approved source and GitHub IDs. Never inherit the old image or run."""
     original = site["modules"][module]["ci"]
@@ -104,6 +115,7 @@ def acquire(site, module, run, artifact, pr, commit, dest):
         contract.validate_ci(selected)
         facts = contract.package(dict(ci=selected,inbox=str(inbox)),transport=True)
         provenance.verify_tested_tree(selected,facts,get)
+        selected["imageId"] = stored_id(local,facts["verifiedImageIds"]) or selected["imageId"]
         selected.pop("runHead",None)
         if module=="mcp":
             selected["transportSha256"] = facts["transportSha256"]

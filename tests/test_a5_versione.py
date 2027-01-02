@@ -280,6 +280,10 @@ class Versione(unittest.TestCase):
         for key in ("oldImage","retainedName","failedName"):
             p.pop(key, None)
         ci = lab.package(p, Path(p["inbox"]), 234)
+        # CI names the image by its configuration. The installed Docker answers with the OCI manifest.
+        published = ci["imageId"]
+        oci, = set(kit.contract.package(dict(p,ci=ci))["verifiedImageIds"])-{published}
+        ci = dict(ci, imageId=oci)
         policy = dict(modules=dict(udp=p), d213Gateway={})
         signer = dict(privateKey=str(self.root/"key"), publicKey=dict(path=str(self.root/"pub"),sha256="b"*64))
         result = aggiorna.prepare(policy, "udp", ci, signer)
