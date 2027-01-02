@@ -17,7 +17,7 @@ import mandate
 import module_operation as executor
 import module_receipt
 import store
-from module_release import contract, operation
+from module_release import contract, history, operation
 
 
 class Cut(BaseException):
@@ -221,6 +221,31 @@ class Release(unittest.TestCase):
         self.approve("migrate", self.second)
         self.call(0)
         self.apply.assert_called_once()
+
+    def test_refusal_before_the_service_does_not_lock_the_next_release(self):
+        self.prepare()
+        self.call(75)
+        self.approve("apply", self.pin)
+        profile, lock = self.rt.p, self.tx/"udp.lock"
+        with patch.object(self.rt, "load", side_effect=contract.Held("LOADED_IMAGE_CHANGED")), \
+                patch.object(operation.reviewed, "unlock", side_effect=Cut), self.assertRaises(Cut):
+            self.call(2)
+        # Even a cut between the receipt and the unlock leaves a lock that the next plan removes.
+        self.assertTrue(lock.exists())
+        operation.reviewed.retire_untouched(profile)
+        self.assertFalse(lock.exists())
+        found = executor.reconcile_history(self.state, profile, "udp")
+        self.assertEqual((found.problems, found.states[self.pin]), ([], history.CLEAN))
+        self.assertNotIn("stop:1", self.rt.events)
+
+    def test_a_touched_service_keeps_the_lock(self):
+        self.prepare()
+        self.call(75)
+        self.approve("apply", self.pin)
+        with patch.object(self.rt, "stop", side_effect=Cut), self.assertRaises(Cut):
+            self.call(2)
+        operation.reviewed.retire_untouched(self.rt.p)
+        self.assertTrue((self.tx/"udp.lock").exists())
 
     def test_native_cuts(self):
         self.prepare()

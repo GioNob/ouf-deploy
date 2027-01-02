@@ -144,6 +144,20 @@ PollIntervalMaxSec=32
                        ["systemctl", "restart", clock.UNIT]]
 
 
+def small_cache(cloud):
+    """Services need 6 GiB and the guest fills the other 10 with file copies, which end up in the runner's swap.
+    Above 3 GiB it forgets them: free-page reporting returns the memory to the host."""
+    cloud["write_files"].append(dict(path="/etc/systemd/system/banco-memoria.service", permissions="0644", content="""[Unit]
+Description=Copie dei file del banco QEMU
+[Service]
+ExecStart=/bin/sh -c 'while sleep 15; do while read -r k v u; do if [ "$k" = Cached: ] && [ "$v" -gt 3145728 ]; then echo 1 > /proc/sys/vm/drop_caches; fi; done < /proc/meminfo; done'
+Restart=always
+[Install]
+WantedBy=multi-user.target
+"""))
+    cloud["runcmd"].append(["systemctl", "enable", "--now", "banco-memoria.service"])
+
+
 def research_catalog(cloud):
     # A5 publishes the site after installing the packages and checking out the code.
     # Keep the child in a system service, outside the short-lived SSH sessions.
@@ -225,6 +239,8 @@ class Qemu(Engine):
                 dict(path="/etc/hosts", permissions="0644", content=entries),
                 dict(path="/root/banco-guest.py", permissions="0600", content=GUEST.decode())])
             lab_clock(cloud)
+            if os.environ.get("OUF_RUNNER_MEMORIA_MIB"):
+                small_cache(cloud)
             if self.s.get("variant") == "ricerca-esterna":
                 research_catalog(cloud)
             # QEMU ricrea il processo a ogni connessione anche dopo un taglio.

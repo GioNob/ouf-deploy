@@ -661,6 +661,7 @@ class ModuleRelease:
         if phase == "plan":
             operation.confirm(path, "plan.review", {"request": req, "review": review})
             lock = Path(self.profile["journal"]) / (req["module"] + ".lock")
+            operation.reviewed.retire_untouched(self.profile)
             if lock.exists():
                 body = recovery.proposal(self.profile, self.runtime)
                 proposal = {"status": "PLANNED", "planSha256": digest(body), "plan": body}

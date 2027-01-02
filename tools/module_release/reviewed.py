@@ -6,7 +6,7 @@ import signal as signals
 import tempfile
 
 from . import operation as op
-from . import dossier, frame, resilience
+from . import dossier, frame, history, resilience
 from .docker import Docker
 from .config_delta import approval_lines, expected_after, validate_delta
 from .contract import SHA, digest, matches, require
@@ -108,6 +108,21 @@ def unlock(lock, stamp):
     cleanup(lock, stamp)
 
 
+def retire_untouched(p):
+    """A release refused before touching the service must not prevent the next, corrected one."""
+    lock = lock_path(p)
+    if not (lock / "owner.json").is_file():
+        return
+    stamp = op.read(lock, "owner.json")["planSha256"]
+    require(matches(SHA, stamp), "LOCK_OWNER_UNPROVEN")
+    root = lock.parent / stamp
+    if not (root / "receipt.json").is_file():
+        return
+    result = op.read(root, "receipt.json")
+    if result.get("status") == "HELD" and result.get("planSha256") == stamp and history.no_effect(root, result):
+        unlock(lock, stamp)
+
+
 def apply(p, stamp, runtime, previous, defer):
     result = {"operation": "module-release", "status": "HELD", "planSha256": stamp}
     try:
@@ -150,6 +165,8 @@ def apply(p, stamp, runtime, previous, defer):
         publish_result(rt, root, result)
         if result["status"] == "READY" or result.get("rollback") == "ROLLED_BACK":
             unlock(lock, stamp)
+        else:
+            retire_untouched(p)
     except Exception as exc:
         result.update(status="HELD", reason=op.reason(exc))
     return result

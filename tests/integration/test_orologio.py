@@ -246,6 +246,9 @@ class Banco(unittest.TestCase):
         self.assertIn("NTP=127.0.0.2", "".join(files.values()))
         self.assertIn("Restart=always", "".join(files.values()))
         self.assertIn(["systemctl", "enable", "--now", "banco-ora.service"], cloud["runcmd"])
+        motors.small_cache(cloud)
+        self.assertEqual(cloud["write_files"][-1]["path"], "/etc/systemd/system/banco-memoria.service")
+        self.assertEqual(cloud["runcmd"][-1], ["systemctl", "enable", "--now", "banco-memoria.service"])
 
     def test_host_refuses_unsynced_and_reads_each_request(self):
         from tools.analysis_mandate_deploy import clock

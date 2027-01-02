@@ -505,6 +505,7 @@ def no_effect(root, result):
     # Only errors known to precede the first service mutation. Absence of
     # a receipt, a free lock or an unrecognised reason is never sufficient.
     return (result.get("reason") in {"ARTIFACT_CHANGED", "PRE_STOP_DRIFT", "CREATE_REQUEST_CHANGED",
+                                     "LOADED_IMAGE_CHANGED", "LOADED_IMAGE_INCOMPLETE",
                                      "PLAN_CHANGED", "MIGRATION_ROLLBACK_BLOCKED"}
             and not result.get("successorCid") and result.get("rollback") in (None, "BLOCKED")
             and all(p.name in {"plan.json", "receipt.json", "baseline.private.json",
