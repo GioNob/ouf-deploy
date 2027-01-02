@@ -2092,6 +2092,9 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(ci.safe_logs(fault.replace("panic serving","PRIVATE"), "mcp")["panics"], {})
         self.assertEqual(ci.safe_logs('10.0.0.1 - - [x] host "POST /mcp HTTP/1.1" 502 157 0.001 "PRIVATE"', "gateway")["access"],
                          {"/mcp 502":1})
+        row = '10.0.0.1 - - [x] host "GET /api/internal/v2/files/5e0c-PRIVATE/PRIVATE?q=PRIVATE HTTP/1.1" 401 251 0.001 "PRIVATE"'
+        self.assertEqual(ci.safe_logs("\n".join([row,row,row.replace(" 401 "," 200 ")]), "gateway")["access"],
+                         {"/api/internal/v2/files/*/* 401":2})
         self.assertIsNone(ci.safe_logs(line.replace("failed", "failed PRIVATE"), "mcp")["startupFailure"])
 
     def test_every_catalogue_wait_has_a_published_name(self):
