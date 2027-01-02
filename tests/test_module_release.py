@@ -989,3 +989,38 @@ class TransportProvenanceTest(unittest.TestCase):
         with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
             select(self.ci, 15, 17, self.api, artifact_prefix="unused")
         self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+
+class SharedTag(unittest.TestCase):
+    """Every MCP image is called ouf-mcp:ci, so the tag names the predecessor until the load."""
+    NEW, OLD = "sha256:" + "b" * 64, "sha256:" + "a" * 64
+
+    def runtime(self, present, arrives=None):
+        rt = docker.Docker(dict(ci=dict(imageId=self.NEW, repository="GioNob/x"), dockerSocket="x"))
+        rt.tag, rt.loads = self.OLD, 0
+
+        def api(method, path, body=None, *, archive=None, missing=False):
+            if method == "POST":
+                rt.loads += 1
+                rt.tag = arrives or self.NEW
+                present.add(rt.tag)
+                return None
+            identity = rt.tag if "ouf-mcp" in path else self.NEW
+            return dict(Id=identity, Architecture="amd64", Config=dict(Labels={})) if identity in present else None
+        rt.api = api
+        return rt
+
+    def load(self, rt):
+        with patch.object(docker, "verify_labels"):
+            rt.load(object(), dict(imageTag="ouf-mcp:ci", testedCommit="c" * 40), guard=lambda: None)
+
+    def test_predecessor_with_the_same_tag(self):
+        rt = self.runtime({self.OLD})
+        self.load(rt)
+        self.load(rt)
+        self.assertEqual(rt.loads, 1)
+
+    def test_another_image_in_the_archive(self):
+        rt = self.runtime({self.OLD}, arrives="sha256:" + "d" * 64)
+        with self.assertRaisesRegex(Held, "LOADED_IMAGE_CHANGED"):
+            self.load(rt)

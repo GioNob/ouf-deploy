@@ -74,7 +74,7 @@ class SemanticArtifact(unittest.TestCase):
         self.assertIn(result["ci"]["imageId"], result["verifiedImageIds"])
         self.assertEqual(result["newMigrations"], ["V13__adoption.sql"])
         self.assertEqual(result["migrations"], ["V12__previous.sql", "V13__adoption.sql"])
-        self.assertEqual(self.engine.call_count, 4)
+        self.assertEqual(self.engine.call_count, 3)
         self.assertTrue((self.journal.path / "load-image.receipt").exists())
 
     def test_ci_membership_and_tested_tree_before_load(self):
@@ -141,16 +141,16 @@ class SemanticArtifact(unittest.TestCase):
             return inspect(method, path, **kwargs) if path == image_path else None
         self.engine.side_effect = by_id
         self.assertEqual(self.run_plan(), image)
-        self.assertEqual(self.engine.call_count, 2)
+        self.assertEqual(self.engine.call_count, 1)
 
     def test_untagged_image_still_requires_labels(self):
-        self.engine.side_effect = [None, dict(Id=self.spec["ci"]["imageId"], Config=dict(Labels={}))]
+        self.engine.side_effect = [dict(Id=self.spec["ci"]["imageId"], Config=dict(Labels={}))]
         with self.assertRaisesRegex(Held, "IMAGE_LABELS_CHANGED"):
             self.run_plan()
         self.assertTrue(all(c.args[0] == "GET" for c in self.engine.call_args_list))
 
     def test_loaded_image_drift(self):
-        self.engine.side_effect = [None, None, None, {"Id": "sha256:" + "9"*64, "Config": {"Labels": {}}}]
+        self.engine.side_effect = [None, None, {"Id": "sha256:" + "9"*64, "Config": {"Labels": {}}}]
         with self.assertRaisesRegex(Held, "LOADED_IMAGE_CHANGED"):
             self.run_plan()
         self.assertFalse((self.journal.path / "load-image.receipt").exists())

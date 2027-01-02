@@ -134,10 +134,9 @@ class Docker:
     def load(self, archive, package, *, guard=None):
         from .operation import before_effect
         path = "/images/" + quote(package["imageTag"], safe="") + "/json"
-        image = self.api("GET", path, missing=True)
         ci = self.p["ci"]
-        if image is None:
-            image = self.api("GET", "/images/" + quote(ci["imageId"], safe="") + "/json", missing=True)
+        # A fixed tag still names the predecessor: only the ID tells whether this image is present.
+        image = self.api("GET", "/images/" + quote(ci["imageId"], safe="") + "/json", missing=True)
         # An image with missing content still has its ID, but no architecture. Loading it again repairs it.
         if image is None or image.get("Architecture") == "":
             (guard or before_effect)()
