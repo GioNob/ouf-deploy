@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -815,6 +816,38 @@ def verify_site(root, data, *, restoring=True):
     campione.compare(data["witnesses"], campione.measure(root, data["sample"]))
 
 
+def verify_public(root, machine, services):
+    settings = services.get("tls", {})
+    if settings.get("profilo") != "catena-fornita":
+        return
+    from scripts.a5 import caddy
+    try:
+        leaf = caddy.active_leaf(root/"servizi/caddy/attivo.pem")
+    except (OSError, ValueError):
+        raise Held("RESTORE_TLS_PAIR") from None
+    address = machine["address"].split("/")[0]
+    names = [settings["api"]]
+    if machine["iamKind"] == "keycloak-ouf":
+        names.append(settings["iam"])
+    for name in names:
+        try:
+            caddy.check_peer(address, name, expected=leaf)
+        except ssl.SSLCertVerificationError as error:
+            code = getattr(error, "verify_code", None)
+            if code == 10:
+                raise Held("RESTORE_TLS_EXPIRED") from None
+            if code == 62:
+                raise Held("RESTORE_TLS_NAME") from None
+            raise Held("RESTORE_TLS_CHAIN") from None
+        except ssl.SSLError:
+            raise Held("RESTORE_TLS_CHAIN") from None
+        except ValueError:
+            raise Held("RESTORE_TLS_DIFFERENT") from None
+    warning = caddy.renewal_warning(settings)
+    if warning:
+        print(warning, file=sys.stderr, flush=True)
+
+
 def prepare_machine(machine, expected, journal):
     host = m.Host(machine)
     state = dict(done={}, pending="pacchetti")
@@ -1076,6 +1109,7 @@ def restore(data, tar, pin, schedule, *, arm=None):
     require(release_generation() == data["catalogue"]["generation"], "GENERATION_CHANGED")
     journal.step("schedule", lambda: schedule(data["backup"]))
     def publish():
+        verify_public(root, machine, read_json(paths[0]/"servizi.json"))
         command("systemctl","enable",*data["enabled"])
         ingress(root, False)
         os.sync()

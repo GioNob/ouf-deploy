@@ -53,6 +53,32 @@ class Session:
         require(any(url.startswith(origin+"/") for origin in (self.iam, self.public, self.internal)),
                 "Destinazione estranea")
 
+    def mount_edge(self, origin, peer, *, anchor=None):
+        """Keep the URL and cookies public while connecting to the installed listener."""
+        import ssl
+        from requests.adapters import HTTPAdapter
+
+        target = urlsplit(origin)
+        require(target.scheme == "https" and target.hostname == peer.host and
+                (target.port or 443) == peer.port, "Ingresso pubblico discordante")
+        ca = anchor or peer.ca or ssl.get_default_verify_paths().cafile
+
+        class Edge(HTTPAdapter):
+            def send(self, request, **kwargs):
+                request.headers["Host"] = target.netloc
+                kwargs["verify"] = str(ca) if ca else True
+                return super().send(request, **kwargs)
+
+            def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+                return self.get_connection(request.url, proxies)
+
+            def get_connection(self, url, proxies=None):
+                require(not proxies and url.startswith(origin+"/"), "Destinazione estranea")
+                return self.poolmanager.connection_from_host(peer.address, peer.port, scheme="https",
+                    pool_kwargs=dict(server_hostname=peer.host, assert_hostname=peer.host))
+
+        self.http.mount(origin+"/", Edge())
+
     observe = None  # A test may look at every response, refusals included.
 
     def send(self, url, method="GET", accept=(), *, expected=(), **kwargs):
@@ -170,6 +196,9 @@ class People(Session):
         except FileNotFoundError:
             raise NotImplementedError from None
         super().__init__(src.base, src.site, admin=env["KC_BOOTSTRAP_ADMIN_USERNAME"])
+        if "caddy" in src.site.get("recovery", {}):
+            self.mount_edge(self.public, src.ingress("public"))
+            self.mount_edge(self.issuer, src.ingress("iam"))
         self.plan, self.patience = plan, patience
         self.passwords, self.tokens, self.issued = {}, {}, []
 

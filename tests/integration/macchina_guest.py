@@ -522,30 +522,11 @@ def probe_user(root, site, cfg, installed):
     if "tls" in cfg:
         # /etc/hosts è riservato ai servizi interni, anche dopo l'apertura.
         # Solo le origini pubbliche passano dal bordo. Master, admin e mTLS restano privati.
-        from requests.adapters import HTTPAdapter
-        from urllib.parse import urlsplit
-
-        class Edge(HTTPAdapter):
-            def send(self, request, **kwargs):
-                request.headers["Host"] = urlsplit(request.url).hostname
-                kwargs["verify"] = str(ANCHOR)
-                return super().send(request, **kwargs)
-
-            def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
-                return self.get_connection(request.url, proxies)
-
-            def get_connection(self, url, proxies=None):
-                target = urlsplit(url)
-                name = target.hostname
-                require(not proxies and name in (site["domain"], site["iamHost"]) and target.port is None)
-                return self.poolmanager.connection_from_host("10.0.2.15", 443, scheme="https",
-                    pool_kwargs=dict(server_hostname=name, assert_hostname=name))
-
         for role, origin, name in (("public", user.public, site["domain"]), ("iam", user.issuer, site["iamHost"])):
             peer = installed.ingress(role)
             require((peer.address, peer.port, peer.host) == ("10.0.2.15", 443, name)
                     and origin == "https://"+name+("/realms/"+site["realm"] if role == "iam" else ""))
-            user.http.mount(origin+"/", Edge())
+            user.mount_edge(origin, peer, anchor=ANCHOR)
     return user
 
 

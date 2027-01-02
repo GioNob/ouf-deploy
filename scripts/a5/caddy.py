@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.a5 import tls_pubblico as tls
-from scripts.a5.machine import require, seed, private_directory, Stop
+from scripts.a5.machine import require, seed, private_directory, Stop, RESTORE
 from tools.module_release.contract import digest
 from tools.site_profile import foundation
 
@@ -82,9 +82,30 @@ def dns_ready(settings, address):
     return True
 
 
-def check_peer(address, name, cafile=None):
+def active_leaf(path):
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(path, password=b"")
+    leaf, end, _ = path.read_bytes().partition(b"-----END CERTIFICATE-----")
+    return ssl.PEM_cert_to_DER_cert((leaf+end).decode("ascii"))
+
+
+def renewal_warning(settings):
+    try:
+        if all(Path(settings[key]).is_file() for key in ("catena", "chiave")):
+            return ""
+    except OSError:
+        pass
+    return ("Avviso rinnovo TLS. Ripristinare i file originali dell’ente prima del rinnovo. "
+            "Catena attesa in "+settings["catena"])
+
+
+def check_peer(address, name, cafile=None, *, expected=None):
     with socket.create_connection((address, 443), 5) as raw:
-        with ssl.create_default_context(cafile=cafile).wrap_socket(raw, server_hostname=name) as peer:
+        context = ssl.create_default_context(cafile=cafile)
+        if expected is not None:
+            context.hostname_checks_common_name = False
+        with context.wrap_socket(raw, server_hostname=name) as peer:
+            if expected is not None and peer.getpeercert(binary_form=True) != expected:
+                raise ValueError("Certificato servito diverso")
             chain = peer.get_verified_chain()
             # Debian 13 Python 3.13, include intermediate expiry in D-216.
             until = []
@@ -127,8 +148,13 @@ def update(root, cfg, state, now, docker):
     # Commit only a verified pair. A durable marker also covers a power loss between
     # replacement and reload. Never restart Caddy to poll ACME.
     changes = {directory/"ca.pem": (root/"ca.pem").read_bytes(), active: (directory/"pronto").read_bytes()}
+    expected = None
     if not acme:
-        changes[directory/"attivo.pem"] = supplied(settings)
+        pair = directory/"attivo.pem"
+        state["warning"] = renewal_warning(settings)
+        # Preserve the copied pair until the restore has checked and published it.
+        if not state["warning"] and not (RESTORE.exists() and not seed.private_record(RESTORE)["finished"]):
+            changes[pair] = supplied(settings)
     pending = root/"journal/caddy-reload"
     if any(path.read_bytes() != raw for path, raw in changes.items()):
         atom(pending, b"1")
@@ -138,6 +164,8 @@ def update(root, cfg, state, now, docker):
         docker("exec", cid, "/usr/bin/caddy", "reload", "--address", SOCKET, "--force",
                "--config", "/etc/ouf/Caddyfile", "--adapter", "caddyfile")
         pending.unlink()
+    if not acme:
+        expected = active_leaf(pair)
     state.setdefault("until", {})
     for key in ("api", "iam"):
         try:
@@ -145,7 +173,7 @@ def update(root, cfg, state, now, docker):
                 peer = cfg["externalIam"]
                 state["until"][key] = check_peer(peer["host"], peer["host"], peer["chain"])
             else:
-                state["until"][key] = check_peer(address, settings[key])
+                state["until"][key] = check_peer(address, settings[key], expected=expected)
         except ssl.SSLCertVerificationError:
             return "catena non riconosciuta dal sistema, nome o scadenza non validi"
         except OSError:
@@ -159,7 +187,7 @@ def monitor(root):
     cfg = seed.private_record(root/"servizi/caddy.json")
     target = root/"journal"/STATUS
     old = json.loads(target.read_bytes()) if target.exists() else {}
-    state = dict(old, automatic=cfg["tls"]["profilo"] == "acme", completedAt=datetime.now(timezone.utc).isoformat())
+    state = dict(old, automatic=cfg["tls"]["profilo"] == "acme")
 
     def docker(*args):
         p = subprocess.run(["docker", "--host", "unix://"+cfg["socket"], *args],
@@ -170,10 +198,13 @@ def monitor(root):
     except (OSError, ValueError, Stop, subprocess.SubprocessError):
         message = ("verificare DNS, Caddy e collegamento" if state["automatic"] else
                    "controllare file, chiave, nomi, validità e catena prima della sostituzione")
-    state.update(phase="in attesa" if message else "attivo", reason=message)
+    state.update(phase="in attesa" if message else "attivo", reason=message,
+                 completedAt=datetime.now(timezone.utc).isoformat())
     atom(target, json.dumps(state, sort_keys=True).encode())
     if message != old.get("reason"):
         print("TLS pubblico", state["phase"], message, flush=True)
+    if state.get("warning") and state["warning"] != old.get("warning"):
+        print(state["warning"], flush=True)
 
 
 def start(service, expected):
@@ -239,7 +270,7 @@ def start(service, expected):
         cfg["externalIam"] = dict(host=service.s["iamHost"], chain=service.a["certificates"]["iam"]["chain"])
     foundation.put(service.work/"caddy.json", seed.canonical(cfg))
     install_units({
-        UNITS/(UNIT+".service"): ("[Unit]\nAfter=docker.service\n[Service]\nType=oneshot\nUMask=0077\n"
+        UNITS/(UNIT+".service"): ("[Unit]\nAfter=docker.service ouf-platform-start.service\n[Service]\nType=oneshot\nUMask=0077\n"
             "NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\n"
             f"ReadWritePaths={directory} {service.root}/journal\n"
             f"ExecStart={sys.executable} -I -B {REPO}/scripts/a5/caddy.py {service.root}\n").encode(),

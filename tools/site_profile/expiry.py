@@ -292,7 +292,32 @@ def monitor(profile, directory, outcomes):
     return 75 if pending else 0
 
 
-def summary(path, now, rows=()):
+def refresh_public(data, root, now):
+    """Update only the displayed Internet rows, keeping the general observation time."""
+    items = data["items"]
+    if not (root/"servizi/caddy.json").exists():
+        return
+    checked = instant(data["checkedAt"])
+    try:
+        status = fresh(root/"journal/tls-pubblico.json", now)
+        if status.get("warning"):
+            data["renewalWarning"] = status["warning"]
+        if instant(status["completedAt"]) < checked:
+            return
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        status = {}
+    for role, impact in (("api", "public"), ("iam", "iam")):
+        row = items.setdefault("internet-"+role, dict(impact=IMPACT[impact]))
+        row.update(phase="in attesa", level=UNKNOWN, until=None)
+        if status.get("phase") == "attivo":
+            end = status["until"][role]
+            alerts = row.get("alerts", [7, 14, 30, 60])
+            row.update(phase="attivo", until=datetime.fromtimestamp(end, timezone.utc).isoformat(),
+                       level=threshold(end-checked, alerts), automatic=status["automatic"],
+                       owner="Caddy" if status["automatic"] else "ente")
+
+
+def summary(path, now, rows=(), *, site=None):
     """Fixed status reader for an operator or a scheduled, read-only job."""
     try:
         data = json.loads(read(path))
@@ -300,6 +325,9 @@ def summary(path, now, rows=()):
         if (not 0 <= now - instant(data["checkedAt"]) <= 36*3600
                 or not required(rows) <= items.keys()):
             raise ValueError
+        if site is not None:
+            refresh_public(data, site, now)
+            print(json.dumps(data, indent=2))
         pending = warning = False
         for key, row in items.items():
             if not re.fullmatch("[a-z][a-z0-9-]{0,62}", key):
