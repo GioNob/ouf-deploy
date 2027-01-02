@@ -63,6 +63,7 @@ class Site(unittest.TestCase):
                 (root/p.relative_to(p.anchor)).mkdir(parents=True)
             machine = dict(generation="test",iamKind="keycloak-ouf",paths=dict(root=str(target)))
             (root/media.relative_to(media.anchor)/"macchina.json").write_text(json.dumps(machine))
+            (root/media.relative_to(media.anchor)/"servizi.json").write_text("{}")
         unpack = self.use(patch.object(host.cold,"extract",side_effect=extract))
         def prepare(machine, account, log):
             log.step("accounts",lambda:None)
@@ -71,10 +72,11 @@ class Site(unittest.TestCase):
         empty = self.use(patch.object(host.attese,"recreate"))
         probe = self.use(patch.object(host.attese,"shared_probe"))
         self.use(patch.object(host,"current_boot",return_value="boot"))
-        wake = self.use(patch.object(host,"wake",side_effect=[host.IncompleteCoverage(["ouf-guardian.timer"]),None]))
+        wake = self.use(patch.object(host,"wake",side_effect=[host.IncompleteCoverage(["ouf-guardian.timer"]),None,None]))
         retry = self.use(patch.object(host,"auxiliaries"))
         check = self.use(patch.object(host,"verify_site",side_effect=[TimeoutError(),None]))
-        for error in (TimeoutError,host.IncompleteCoverage,TimeoutError):
+        public = self.use(patch.object(host,"verify_public",side_effect=[ConnectionRefusedError(),None]))
+        for error in (TimeoutError,host.IncompleteCoverage,TimeoutError,ConnectionRefusedError):
             with self.assertRaises(error):
                 host.restore(data,tar,self.pin,lambda cfg:None)
             self.assertFalse(json.loads(journal.read_text())["finished"])
@@ -83,7 +85,8 @@ class Site(unittest.TestCase):
         self.assertFalse(gate.call_args.args[1])
         self.assertEqual((unpack.call_count,activate.call_count,check.call_count),(1,2,2))
         retry.assert_called_once_with(data["enabled"],pending=["ouf-guardian.timer"])
-        self.assertEqual(wake.call_count,2)
+        self.assertEqual(wake.call_count,3)
+        self.assertEqual(public.call_count,2)
         empty.assert_called_once()
         probe.assert_called_once()
         with self.assertRaises(Held):

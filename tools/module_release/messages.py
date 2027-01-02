@@ -1519,6 +1519,16 @@ group("Ripristino del sito", "account di sistema non conformi",
 group("Ripristino del sito", "catalogo o configurazione cambiati",
       "confrontare moduli e container con la distinta del sito",
       "CATALOGUE_DRIFT CONTAINER_DRIFT MODULE_PLAN_DRIFT")
+group("Ripristino del sito", "coppia TLS pubblica assente o non valida",
+      "controllare la coppia attiva nella copia", "RESTORE_TLS_PAIR")
+group("Ripristino del sito", "certificato pubblico scaduto sulla 443",
+      "controllare l’orologio e rinnovare la catena dell’ente", "RESTORE_TLS_EXPIRED")
+group("Ripristino del sito", "nome DNS pubblico non coperto dal certificato sulla 443",
+      "verificare i nomi API e IAM nella catena dell’ente", "RESTORE_TLS_NAME")
+group("Ripristino del sito", "verifica TLS fallita sulla 443",
+      "controllare la catena servita e le autorità attendibili sulla destinazione", "RESTORE_TLS_CHAIN")
+group("Ripristino del sito", "Caddy serve sulla 443 un certificato diverso dalla copia",
+      "controllare la configurazione di Caddy e la coppia attiva", "RESTORE_TLS_DIFFERENT")
 group("Ripristino del sito", "motore Docker non dedicato",
       "verificare che il motore sia riservato al sito da ripristinare",
       "DEDICATED_ENGINE")

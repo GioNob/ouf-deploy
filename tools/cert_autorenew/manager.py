@@ -421,8 +421,8 @@ def main(argv=None):
         if getattr(args, "iniziale", False) and row["adapter"] != "internal":
             raise ValueError("Prima emissione gestita dal custode")
     if args.action == "stato":
-        print(expiry.read(root/"scadenze.json").decode())
-        return expiry.summary(root/"scadenze.json", time.time(), table["rows"])
+        return expiry.summary(root/"scadenze.json", time.time(), table["rows"],
+                              site=Path(table["inventory"]["root"]))
     root.mkdir(mode=0o700, exist_ok=True)
     if root.resolve() != root or root.stat().st_uid or root.stat().st_mode & 0o077:
         raise ValueError("Custodia del giornale non valida")

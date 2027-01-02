@@ -175,6 +175,10 @@ class Public(unittest.TestCase):
             self.assertEqual(sum(r[0] == "create" for r in actions), 1)
             self.assertEqual(sum(r[0] == "start" for r in actions), 1)
             self.assertEqual(len(units.call_args.args[0]), 2)
+            installed = units.call_args.args[0]
+            self.assertIn(b"After=docker.service ouf-platform-start.service",
+                          installed[services.UNITS/"ouf-tls-pubblico.service"])
+            self.assertNotIn(b"ouf-platform-start", installed[services.UNITS/"ouf-tls-pubblico.timer"])
             self.assertNotIn(b"issuer acme", (work/"caddy/Caddyfile").read_bytes())
 
     def test_expiry(self):
@@ -190,6 +194,108 @@ class Public(unittest.TestCase):
         self.assertEqual(rows["internet-api"]["level"], 7)
         self.assertFalse(rows["internet-api"]["automatic"])
         self.assertEqual(rows["internet-iam"]["level"], 0)
+
+    def test_restart_and_missing_originals(self):
+        config = self.base/"servizi/caddy"
+        config.mkdir(parents=True)
+        (self.base/"journal").mkdir()
+        for folder in (config, self.base):
+            (folder/"ca.pem").write_bytes(b"fixture")
+        for name in ("attivo.pem", "pronto", "Caddyfile"):
+            (config/name).write_bytes(b"fixture")
+        settings = dict(self.t, profilo="catena-fornita", catena=str(self.base/"chain"),
+                        chiave=str(self.base/"private"))
+        cfg = dict(tls=settings, address="192.0.2.10", cid="id")
+        (config.parent/"caddy.json").write_text(json.dumps(cfg))
+        state = {}
+        self.assertEqual(caddy.update(self.base, cfg, state, 0, Mock(return_value="false")), "Caddy spento")
+        now = expiry.instant("2026-01-02T00:00:00Z")
+        items = {k:dict(level=None, until="2026-05-01T00:00:00Z") for k in expiry.required(())}
+        for role in ("api", "iam"):
+            items["internet-"+role] = dict(level=expiry.UNKNOWN, phase="in attesa")
+        snapshot = self.base/"scadenze.json"
+        snapshot.write_text(json.dumps(dict(checkedAt="2026-01-01T23:59:00Z", items=items)))
+        with patch.object(caddy, "active_leaf", return_value=b"leaf"), patch.object(
+                caddy, "check_peer", return_value=now+100*86400) as peer:
+            self.assertFalse(caddy.update(self.base, cfg, state, 60, Mock(return_value="true")))
+            self.assertEqual(peer.call_count, 2)
+            Path(settings["catena"]).touch()
+            self.assertTrue(caddy.renewal_warning(settings))
+            Path(settings["chiave"]).touch()
+            with patch.object(caddy, "RESTORE", config/"attivo.pem"), \
+                    patch.object(caddy.seed, "private_record", return_value=dict(finished=False)), \
+                    patch.object(caddy, "supplied") as replace:
+                self.assertFalse(caddy.update(self.base, cfg, {}, 120, Mock(return_value="true")))
+                replace.assert_not_called()
+        state.update(phase="attivo", automatic=False, completedAt="2026-01-02T00:00:00Z")
+        status = self.base/"journal"/caddy.STATUS
+        status.write_text(json.dumps(state))
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(expiry.summary(snapshot, now, site=self.base), 0)
+            self.assertNotIn("in attesa", out.getvalue())
+            shown = json.loads(out.getvalue())
+            self.assertIn(settings["catena"], shown["renewalWarning"])
+            self.assertNotIn(settings["chiave"], shown["renewalWarning"])
+            self.assertEqual(shown["checkedAt"], "2026-01-01T23:59:00Z")
+            self.assertEqual(shown["items"]["internet-iam"]["phase"], "attivo")
+            status.write_text(json.dumps(dict(state, phase="in attesa")))
+            self.assertEqual(expiry.summary(snapshot, now, site=self.base), 75)
+            status.write_text(json.dumps(dict(state, completedAt="2026-01-01T22:00:00Z")))
+            self.assertEqual(expiry.summary(snapshot, now, site=self.base), 75)
+            self.assertIn("in attesa", snapshot.read_text())
+
+    @unittest.skipUnless(shutil.which("openssl"), "Richiede OpenSSL locale")
+    def test_active_pair(self):
+        chain, key, pair = (self.base/name for name in ("chain", "key", "attivo.pem"))
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec",
+                        "-pkeyopt", "ec_paramgen_curve:prime256v1", "-days", "2",
+                        "-subj", "/CN=api.ouf.test", "-addext", "subjectAltName=DNS:api.ouf.test,DNS:iam.ouf.test",
+                        "-keyout", key, "-out", chain], check=True, capture_output=True, timeout=10)
+        pair.write_bytes(chain.read_bytes()+key.read_bytes())
+        self.assertEqual(caddy.active_leaf(pair), ssl.PEM_cert_to_DER_cert(chain.read_text()))
+        pair.write_bytes(chain.read_bytes())
+        with self.assertRaises(ssl.SSLError):
+            caddy.active_leaf(pair)
+
+    def test_restore_supplied(self):
+        from scripts.a5 import sito_freddo as host, ripristina
+        machine = dict(address="192.0.2.10/24", iamKind="keycloak-ouf")
+        t = dict(self.t, profilo="catena-fornita", catena=str(self.base/"chain"), chiave=str(self.base/"private"))
+        with patch.object(caddy, "active_leaf", return_value=b"leaf") as leaf, \
+                patch.object(caddy, "check_peer") as peer, patch("sys.stderr", new_callable=io.StringIO) as out:
+            for services in ({}, dict(tls=dict(profilo="interno")), dict(tls=self.t)):
+                host.verify_public(self.base, machine, services)
+            leaf.assert_not_called()
+            peer.assert_not_called()
+            host.verify_public(self.base, machine, dict(tls=t))
+            self.assertEqual([c.args for c in peer.call_args_list], [("192.0.2.10", t[k]) for k in ("api","iam")])
+            self.assertTrue(all(c.kwargs == dict(expected=b"leaf") for c in peer.call_args_list))
+            self.assertIn(t["catena"], out.getvalue())
+            self.assertNotIn(t["chiave"], out.getvalue())
+            for code, reason in ((10,"EXPIRED"), (62,"NAME"), (20,"CHAIN")):
+                error = ssl.SSLCertVerificationError()
+                error.verify_code = code
+                peer.side_effect = [None, error]
+                with self.assertRaisesRegex(Held, "RESTORE_TLS_"+reason) as caught:
+                    host.verify_public(self.base, machine, dict(tls=t))
+                self.assertFalse(ripristina.waiting(caught.exception))
+            peer.side_effect = ConnectionRefusedError()
+            with self.assertRaises(ConnectionRefusedError) as caught:
+                host.verify_public(self.base, machine, dict(tls=t))
+            self.assertTrue(ripristina.waiting(caught.exception))
+
+    def test_restore_different_leaf(self):
+        from scripts.a5 import sito_freddo as host
+        t = dict(self.t, profilo="catena-fornita")
+        with patch.object(caddy, "active_leaf", return_value=b"copy"), \
+                patch.object(caddy.socket, "create_connection") as connect, \
+                patch.object(ssl, "create_default_context") as context:
+            wrap = context.return_value.wrap_socket
+            wrap.return_value.__enter__.return_value.getpeercert.return_value = b"different"
+            with self.assertRaisesRegex(Held, "RESTORE_TLS_DIFFERENT"):
+                host.verify_public(self.base, dict(address="192.0.2.10/24", iamKind="keycloak-ouf"), dict(tls=t))
+            connect.assert_called_once_with(("192.0.2.10", 443), 5)
+            self.assertEqual(wrap.call_args.kwargs["server_hostname"], t["api"])
 
     def test_chain(self):
         if not shutil.which("openssl") or not subprocess.check_output(
