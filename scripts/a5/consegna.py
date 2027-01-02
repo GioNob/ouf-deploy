@@ -37,7 +37,8 @@ SOURCES = {
                 *(["contracts/row-control-routes.schema.json"] if first_features.enabled("references") else []),
                 *("ouf-config/capabilities/"+n+".yaml" for n in authorization.GATEWAY_CAPABILITIES)],
     "mcp": ["internal/manifest/capabilities.json", "internal/manifest/codelist_doubts.json",
-            "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/operational/aggregator.go",
+            "cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go",
+            "internal/adapter/httpclient/workload.go", "internal/operational/aggregator.go",
             "internal/kernel/profile_analysis.go", "internal/kernel/kernel.go", "internal/kernel/wait.go"],
 }
 CATALOG_SOURCES = [

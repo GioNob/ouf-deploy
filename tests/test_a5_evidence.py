@@ -439,7 +439,8 @@ class Readers(unittest.TestCase):
         path.with_name("codelist_doubts.json").write_text(json.dumps(extension))
         (src/"cmd/ouf-mcp/main.go").write_text('mux.Handle("/mcp", handler)\nmainListenerTLS()\nlistenMain(ctx, srv, probes)\nNewWorkloadTokenSource(')
         (src/"internal/adapter/httpclient/clients.go").write_text(
-            'switch in.CapabilityID {\n\tcase "'+cap+'":\n\t\tendpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + in.CapabilityID\n\t}\nc.TokenSource.Token(')
+            'switch in.CapabilityID {\n\tcase "'+cap+'":\n\t\tendpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + in.CapabilityID\n\t}\ndoWorkload(req, c.Client, c.TokenSource')
+        (src/"internal/adapter/httpclient/workload.go").write_text("source.boundToken(")
         artifact = dict(capabilitiesSha256=hashlib.sha256(path.read_bytes()).hexdigest())
         plan = self.plan
         plan["scopes"] = {k:sorted(v) for k,v in ctx["scopes"].items()}

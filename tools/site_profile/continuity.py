@@ -167,9 +167,10 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
     readers = extra["readers"]
     env = {r["name"]: r["value"] for r in profiles["mcp"]["install"]["env"]}
     caps, tools = active(mcp, artifact, env)
-    main, dispatch, kernel, analysis, wait, aggregate = [
+    main, dispatch, workload, kernel, analysis, wait, aggregate = [
         (mcp/path).read_text(encoding="utf-8") for path in
-        ("cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go", "internal/kernel/kernel.go",
+        ("cmd/ouf-mcp/main.go", "internal/adapter/httpclient/clients.go",
+         "internal/adapter/httpclient/workload.go", "internal/kernel/kernel.go",
          "internal/kernel/profile_analysis.go", "internal/kernel/wait.go", "internal/operational/aggregator.go")]
     require("mainListenerTLS()" in main and "listenMain(" in main, "Server MCP senza TLS")
     handlers.update(mcp_handlers(main))
@@ -238,7 +239,8 @@ def check_tools(site, staging, mcp, artifact, handlers, profiles, extra):
             require(binding["port"] == a["statePort"] and binding.get("gatewayPort") == site["modules"][role]["port"]
                     and tls["rows"]["gateway"]["names"][0] == env["MCP_SERVER_CLIENT_NAME"]
                     and tls["rows"][role]["names"] == [p["container"]], "Identità TLS MCP")
-            require("NewWorkloadTokenSource(" in main and "c.TokenSource.Token(" in dispatch
+            require("NewWorkloadTokenSource(" in main and "doWorkload(req, c.Client, c.TokenSource" in dispatch
+                    and "source.boundToken(" in workload
                     and env["MCP_OIDC_CLIENT_SECRET_FILE"] == "/private/client"
                     and mounts["/private/client"] == site["root"]+"/mcp-client"
                     and env["MCP_OIDC_CLIENT_ID"] == clients[role] and access.POLICY in plan["scopes"][role]
