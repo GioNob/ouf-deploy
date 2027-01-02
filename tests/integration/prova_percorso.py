@@ -1319,15 +1319,19 @@ class Pilot:
                     and key["propertyIri"] == LABEL_PROPERTY, "Chiave materiale non pubblicata")
         else:
             require(key["role"] == "LOCAL_KEY", "Chiave locale cambiata")
-        require(card["meaningReview"]["settled"] and model["result"]["status"] == "PASS"
-                and card["configuration_hash"] == reply.get("configurationHash",card["configuration_hash"])
-                and leaves[self.sample.header[-1]]["action"] == "EXCLUDE"
-                and leaves[PRIVATE]["action"] != "EXCLUDE" and leaves[PRIVATE]["dataAccessLabel"] == "RESTRICTED"
-                and {k for k,v in leaves.items() if v["dataAccessLabel"] == "OPEN"} == set(self.sample.public_fields)
-                and leaves[LABEL]["target"]["propertyIri"] == LABEL_PROPERTY
-                and leaves[PRIVATE]["target"]["propertyIri"] == ontopia.ONTO+"CLV/postCode"
-                and leaves[CITY]["target"]["propertyIri"] == ontopia.ONTO+"CLV/hasCity"
-                and leaves[DATE]["reader"] == self.sample.date_reader and leaves[CITY]["codelist"], "Piano finale")
+        plan = dict(
+            settled=card["meaningReview"]["settled"] and model["result"]["status"] == "PASS",
+            hash=card["configuration_hash"] == reply.get("configurationHash",card["configuration_hash"]),
+            excluded=leaves[self.sample.header[-1]]["action"] == "EXCLUDE" and leaves[PRIVATE]["action"] != "EXCLUDE",
+            restricted=leaves[PRIVATE]["dataAccessLabel"] == "RESTRICTED",
+            open={k for k,v in leaves.items() if v["dataAccessLabel"] == "OPEN"} == set(self.sample.public_fields),
+            label=leaves[LABEL]["target"]["propertyIri"] == LABEL_PROPERTY,
+            postcode=leaves[PRIVATE]["target"]["propertyIri"] == ontopia.ONTO+"CLV/postCode",
+            city=leaves[CITY]["target"]["propertyIri"] == ontopia.ONTO+"CLV/hasCity" and bool(leaves[CITY]["codelist"]),
+            date=leaves[DATE]["reader"] == self.sample.date_reader)
+        if not all(plan.values()):
+            print("Motivo Piano finale", *(k for k,v in plan.items() if not v), flush=True)
+        require(all(plan.values()), "Piano finale")
         if self.sample.restricted:
             require(all(v["dataAccessLabel"] == "RESTRICTED" for v in leaves.values()
                         if v["action"] != "EXCLUDE"), "Accesso non riservato")

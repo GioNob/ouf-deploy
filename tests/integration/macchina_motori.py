@@ -265,11 +265,14 @@ class Qemu(Engine):
             "-drive", "file=seed.img,if=virtio,format=raw,readonly=on",
             "-drive", "file=consegna.iso,if=virtio,format=raw,readonly=on",
             "-nic", net, cwd=self.folder)
-        if limit := os.environ.get("OUF_QEMU_MEMORIA_MIB"):
+        if kept := os.environ.get("OUF_RUNNER_MEMORIA_MIB"):
             # The guest is as large as the hosted runner: the swap must take its cold pages, never the runner agent.
-            group = "/sys/fs/cgroup/ouf-qemu"
-            run("sudo", "-n", "sh", "-ec", 'mkdir -p "$1"; echo "$2" > "$1/memory.high"; echo "$3" > "$1/cgroup.procs"',
-                "sh", group, str(int(limit) << 20), (self.folder/"pid").read_text().strip())
+            # Protect the agent instead of limiting the guest, which would freeze it for whole seconds.
+            own, = [line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")]
+            run("sudo", "-n", "sh", "-ec", """mkdir -p "$1"; echo "$3" > "$1/cgroup.procs"; p=$4
+                while [ "$p" != / ]; do if [ -e "/sys/fs/cgroup$p/memory.low" ]; then
+                    echo "$2" > "/sys/fs/cgroup$p/memory.low"; fi; p=$(dirname "$p"); done""",
+                "sh", "/sys/fs/cgroup/ouf-qemu", str(int(kept) << 20), (self.folder/"pid").read_text().strip(), own)
 
     def pidfd(self):
         # Valida il processo DOPO l'apertura del pidfd. Mai kill su un PID riciclato.

@@ -49,7 +49,7 @@ jobs:
       PY: /usr/bin/python3
       # La stessa memoria del server vero, che basta al sito completo.
       RAM: 16384
-      OUF_QEMU_MEMORIA_MIB: 13312
+      OUF_RUNNER_MEMORIA_MIB: 1536
       DISCO: 96
       PRONTO: 1200
     steps:
@@ -89,7 +89,7 @@ jobs:
       - name: Contratti offline
         timeout-minutes: 4
         env:
-          OUF_QEMU_MEMORIA_MIB: ""  # the engine is simulated here
+          OUF_RUNNER_MEMORIA_MIB: ""  # the engine is simulated here
         run: |
           set -euo pipefail
           printf '%s\n' integration/test_prova_macchina integration/test_macchina_completa integration/test_produzione_locale integration/test_aggiornamenti_macchina \
@@ -189,7 +189,8 @@ jobs:
             esito=$("$PY" -I -B "$PROVA" collaudo) || rc=$?
             jq . <<< "$esito"
             if (( rc != 75 || n == 5 )); then exit "$rc"; fi
-            jq -e '[.collaudo[] | objects | .difformi] | length == 9 and all(. == 0)' <<< "$esito" >/dev/null
+            # A wait without a report is a lost connection: nothing was read, so look again.
+            jq -e '.collaudo == null or ([.collaudo[] | objects | .difformi] | length == 9 and all(. == 0))' <<< "$esito" >/dev/null
             sleep 30
           done
       - name: Due riavvii ordinati e stacco durante le scritture
