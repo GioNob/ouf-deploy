@@ -595,7 +595,14 @@ def policy_status(root):
     require(expiry.policy(read(root/"tls.json")["inventory"], time.time()) == [])
 
 
-def inventory(small, restart, root=None, *, ids_after=None):
+def launched(pid):
+    """Ticks from power on. Docker's StartedAt is wall time, and the first clock
+    synchronization of a boot moves it while the services are being started."""
+    require(pid > 0)
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def inventory(small, restart, root=None, *, ids_after=None, notices=None):
     if small:
         unit = "banco.service"
         levels = [["banco-db"], ["banco-web"]]
@@ -620,22 +627,23 @@ def inventory(small, restart, root=None, *, ids_after=None):
         # success anche quando non è mai partita.
         require(system(unit, "Result") == "success")
         require(int(system(unit, "ExecMainExitTimestampMonotonic")) > 0)
-    previous = ""
+    previous = -1
     seen = []
     for group in levels:
         times = []
         for name in group:
-            cid, alive, policy, started = run(
+            cid, alive, policy, pid = run(
                 "docker", "inspect", "-f",
-                "{{.Id}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}} {{.State.StartedAt}}",
+                "{{.Id}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}} {{.State.Pid}}",
                 name).split()
             require(alive == "true" and policy == "no" and (small or ids[name] == cid))
             seen.append(cid)
-            times.append(started.rstrip("Z"))
-        # finish valida servizi già in esecuzione. Solo un avvio a freddo
-        # deve averli lanciati in ordine di livello in questo boot.
-        if restart or small:
-            require(previous < min(times))
+            times.append(launched(int(pid)))
+        # The order of a start is history once every service answers: a notice, never
+        # a permanent refusal. The minimal bench exists to prove the order itself.
+        if (restart or small) and not previous < min(times):
+            require(not small)
+            notices.append("fuori-ordine")
         previous = max(times)
     return hashlib.sha256(" ".join(seen).encode()).hexdigest()
 
@@ -835,12 +843,13 @@ def check(small, restart, root, nonce, updating=False, research=False, actions=F
         return refused(exc, 20)
     try:
         ids = targets = None
+        notices = []
         if updating:
             require(not small and restart and re.fullmatch("[a-f0-9]{32}", nonce))
             code = release_code(root)
             import aggiornamenti_macchina as releases
             ids, targets = releases.verify(read(PROFILE), nonce, BOOT.read_text().strip(), release_register(code))
-        digest = inventory(small, restart, root, ids_after=ids)
+        digest = inventory(small, restart, root, ids_after=ids, notices=notices)
     except Exception as exc:
         return refused(exc, 21)
     try:
@@ -859,7 +868,7 @@ def check(small, restart, root, nonce, updating=False, research=False, actions=F
     except Exception as exc:
         return refused(exc, 23)
     CHECK.unlink(missing_ok=True)
-    print(digest, Path("/proc/uptime").read_text().split()[0], *([catalogs] if catalogs else []))
+    print(digest, Path("/proc/uptime").read_text().split()[0], *([catalogs] if catalogs else []), *notices[:1])
     return 0
 
 

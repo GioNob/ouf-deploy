@@ -227,6 +227,7 @@ def report(s):
                 staccoVerificato=s.get("recovered") is True,
                 destinazioniCataloghi=enum("destinations", ("attesa", "ammesse")),
                 aggiornamenti=enum("updates", ("taglio", "riavvio", "ritorno", "copia")),
+                ordineAvvio=enum("order", ("diverso",)),
                 secondiDalBoot={k: v for k, v in s.get("seconds", {}).items()
                                 if k in ("installazione", "riavvio1", "riavvio2", "stacco")
                                 and type(v) in (float, int) and math.isfinite(v) and v >= 0})
@@ -386,6 +387,8 @@ class Bench:
         while True:
             phase = "aggiornata" if s.get("event") == "aggiorna" or s.get("updates") else "-"
             code, value = self.vm.ssh("verifica", phase=phase, timeout=min(300, max(1, deadline-time.monotonic())) if s.get("synthetic") else min(timeout, 300))
+            late = code == 0 and value.endswith(" fuori-ordine")
+            value = value.removesuffix(" fuori-ordine") if late else value
             if code == 0 and s.get("variant") in ("ricerca-esterna", "prova-actions") and value.split()[2:] == ["attesa"]:
                 code = 39
             if code == 0:
@@ -408,7 +411,7 @@ class Bench:
                 label = "stacco" if recovered else ("riavvio"+str(s["reboots"]) if s["reboots"] else "installazione")
                 s["seconds"].setdefault(label, seconds)
                 self.save(state="verificata", digest=digest, destinations=states[0] if states else "-",
-                          recovered=recovered or bool(s.get("recovered")))
+                          recovered=recovered or bool(s.get("recovered")), order="diverso" if late else s.get("order", "-"))
                 return 0
             # The last try is often cut by the deadline: keep what the others found.
             reason = ERRORS.get(code, "ssh")

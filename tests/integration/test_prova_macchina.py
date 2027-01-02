@@ -59,7 +59,7 @@ class Fake:
                 self.current += 1
             return 255, ""
         if action == "verifica":
-            return self.status, self.digest+" 8.5"
+            return self.status, self.digest+" 8.5"+getattr(self, "notice", "")
         if cut and self.ack and self.status == 0:
             cut()
         return self.status, ""
@@ -92,6 +92,19 @@ class Scenario(unittest.TestCase):
         for _ in range(2):
             self.cli("riavvia")
             self.cli("verifica")
+
+    def test_start_order_is_a_notice_that_survives_in_the_report(self):
+        self.ready()
+        self.cli("installa", "--stacca-durante", "deposito")
+        self.cli("installa")
+        self.assertEqual(self.cli("verifica")["ordineAvvio"], "-")
+        self.vm.notice = " fuori-ordine"
+        self.cli("riavvia")
+        self.assertEqual(self.cli("verifica")["ordineAvvio"], "diverso")
+        self.vm.notice = ""
+        self.cli("riavvia")
+        record = self.cli("verifica")
+        self.assertEqual((record["stato"], record["ordineAvvio"]), ("verificata", "diverso"))
 
     def test_complete_reopen_each_command(self):
         self.ready()
@@ -333,9 +346,44 @@ class Probes(unittest.TestCase):
     def test_order_and_failed_units(self):
         with patch.object(guest, "run", side_effect=["running", "active", "failed.service"]):
             self.assertEqual(guest.check(True, True, None, "-"), 20)
-        states = ["active", "enabled", "success", "123", "aa true no 2026-01-02", "bb true no 2026-01-01"]
-        with patch.object(guest, "run", side_effect=states), self.assertRaises(ValueError):
-            guest.inventory(True, True)
+        for second, ordered in ((400, True), (200, False), (300, False)):
+            states = ["active", "enabled", "success", "123", "aa true no 71", "bb true no 72"]
+            with self.subTest(second=second), patch.object(guest, "run", side_effect=states), \
+                    patch.object(guest, "launched", side_effect=lambda pid: {71:300, 72:second}[pid]):
+                if ordered:
+                    self.assertEqual(len(guest.inventory(True, True)), 64)
+                else:
+                    with self.assertRaises(ValueError):
+                        guest.inventory(True, True)
+
+    def test_a_working_site_is_not_refused_for_the_order_of_its_start(self):
+        # Every other requirement still refuses: only the order becomes a notice.
+        profile = dict(generation=dict(active=dict(a="aa", b="bb")))
+        for alive, refused in (("true", False), ("false", True)):
+            answers = ["enabled","active"]*2+["","enabled","enabled","success","123",
+                                              "aa true no 71", f"bb {alive} no 72"]
+            notices = []
+            with self.subTest(alive=alive), patch.object(guest, "run", side_effect=answers), \
+                    patch.object(guest.sp, "run", return_value=Mock(returncode=0, stdout=b"")), \
+                    patch.object(guest, "certificate_status"), patch.object(guest, "policy_status"), \
+                    patch.object(guest, "read", return_value=profile), \
+                    patch.object(guest, "expected_levels", return_value=[["a"],["b"]]), \
+                    patch.object(guest, "launched", side_effect=lambda pid: {71:300, 72:200}[pid]):
+                if refused:
+                    with self.assertRaises(ValueError):
+                        guest.inventory(False, True, self, notices=notices)
+                else:
+                    guest.inventory(False, True, self, notices=notices)
+                    self.assertEqual(notices, ["fuori-ordine"])
+
+    def test_start_order_ignores_a_clock_moved_during_the_boot(self):
+        # Measured on 2027-01-02: first synchronization -0.71 s between two levels.
+        # Wall times said 12:27:19.489 and then 12:27:19.243 on a healthy site.
+        line = "{} (a b) c) S " + " ".join(["0"]*18) + " {} 0 0"
+        with patch.object(guest.Path, "read_text", lambda path: line.format(path.parent.name, {"71":1650,"72":1700}[path.parent.name])):
+            self.assertLess(guest.launched(71), guest.launched(72))
+        with self.assertRaises(ValueError):
+            guest.launched(0)
 
     def test_failed_check_names_its_point(self):
         with tempfile.TemporaryDirectory() as folder:
