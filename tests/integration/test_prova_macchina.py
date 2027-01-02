@@ -337,6 +337,20 @@ class Probes(unittest.TestCase):
         with patch.object(guest, "run", side_effect=states), self.assertRaises(ValueError):
             guest.inventory(True, True)
 
+    def test_failed_check_names_its_point(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, point = Path(folder, "log"), Path(folder, "controllo")
+            log.write_text("Fase salute\n")
+            with patch.object(guest, "CHECK", point), patch.object(guest, "LOG", log), \
+                 patch.object(guest.Path, "is_relative_to", return_value=True):
+                with patch.object(guest, "run", side_effect=["running", "active", "", "inactive"]):
+                    self.assertEqual(guest.check(False, True, None, "-"), 21)
+                self.assertRegex(point.read_text(), r"^Posizione macchina_guest[.]py [0-9]+ ValueError$")
+                output = io.StringIO()
+                with patch.object(guest, "service_diagnosis", return_value={}), redirect_stdout(output):
+                    guest.diagnose(Path(folder))
+            self.assertEqual(json.loads(output.getvalue())["log"], ["fase:salute", point.read_text()])
+
     def test_ssh_does_not_infer_crash_from_eof(self):
         vm = motors.Qemu(Path("."), dict(id="1"*32, port=2222, mode="minima", root="-", reboots=0))
         cut = Mock()

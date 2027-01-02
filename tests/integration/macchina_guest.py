@@ -48,6 +48,7 @@ def mount():
 
 
 LOG = LAB/"installazione.log"
+CHECK = Path("/run/prova977-controllo")
 
 
 def dns_answer(cfg, query):
@@ -662,6 +663,15 @@ def release_code(root):
     return code
 
 
+def refused(exc, code):
+    """Keep where the check stopped, so that the diagnosis can name it."""
+    try:
+        CHECK.write_text(failure(exc))
+    except OSError:
+        pass
+    return code
+
+
 def check(small, restart, root, nonce, updating=False, research=False):
     # Codici chiusi per la diagnosi. Non esportare stdout dei servizi.
     try:
@@ -670,8 +680,8 @@ def check(small, restart, root, nonce, updating=False, research=False):
         require(run("systemctl", "show", "--property=SystemState", "--value") in ("running", "starting")
                 and run("systemctl", "is-active", "multi-user.target") == "active")
         require(not run("systemctl", "--failed", "--no-legend", "--plain", "--no-pager"))
-    except Exception:
-        return 20
+    except Exception as exc:
+        return refused(exc, 20)
     try:
         ids = targets = None
         if updating:
@@ -680,23 +690,24 @@ def check(small, restart, root, nonce, updating=False, research=False):
             import aggiornamenti_macchina as releases
             ids, targets = releases.verify(read(PROFILE), nonce, BOOT.read_text().strip(), release_register(code))
         digest = inventory(small, restart, root, ids_after=ids)
-    except Exception:
-        return 21
+    except Exception as exc:
+        return refused(exc, 21)
     try:
         catalogs = None
         if small:
             web()
         else:
             catalogs = site_checks(root, targets, research)
-    except ProbeFailure as failure:
-        return failure.args[0]
-    except Exception:
-        return 22
+    except ProbeFailure as exc:
+        return refused(exc.__context__, exc.args[0])
+    except Exception as exc:
+        return refused(exc, 22)
     try:
         query = "SELECT 1;" if nonce == "-" else f"SELECT n FROM prova_{nonce} ORDER BY n;"
         require(run(*sql(small), data=query) == ("1" if nonce == "-" else "0"))
-    except Exception:
-        return 23
+    except Exception as exc:
+        return refused(exc, 23)
+    CHECK.unlink(missing_ok=True)
     print(digest, Path("/proc/uptime").read_text().split()[0], *([catalogs] if catalogs else []))
     return 0
 
@@ -925,6 +936,10 @@ def diagnose(root):
         with LOG.open("rb") as stream:
             stream.seek(max(0, LOG.stat().st_size-65536))
             lines = stream.read().decode(errors="replace").splitlines()
+    except OSError:
+        pass
+    try:
+        lines += CHECK.read_text().splitlines()
     except OSError:
         pass
     data = diagnostics(lines)
