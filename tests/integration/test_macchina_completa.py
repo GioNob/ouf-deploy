@@ -105,6 +105,15 @@ class Lab(unittest.TestCase):
         poisoned = raw.replace("failed", "PRIVATE").replace(end, "PRIVATE").replace("DOCKER_TIMEOUT", "PRIVATE")
         self.assertNotIn("PRIVATE", json.dumps(bench.diagnosis(poisoned)))
 
+    def test_silent_restart_reaches_the_diagnosis(self):
+        profile, state = self.work/"profile.json", self.work/"guardian.json"
+        profile.write_text(json.dumps(dict(generation=dict(roles=dict(udp="private-udp", iam="private-iam")))))
+        state.write_text(json.dumps(dict(services={"private-udp":dict(count=1), "private-iam":dict(count=0)})))
+        with patch.object(guest, "PROFILE", profile), patch.object(guest, "GUARDIAN", state), \
+             patch.object(guest, "observation", return_value=""):
+            data = guest.service_diagnosis()
+        self.assertEqual(data["guardiano"], [dict(role="udp", reason="SERVICE_RESTARTED")])
+
     def test_synthetic_dns_serves_the_uplink_outside_the_guest_resolver(self):
         cfg = dict(dnsName="vm.test", domain="api.test", iamHost="iam.test", address="10.0.2.15/24")
         seed = machine.seed

@@ -49,6 +49,7 @@ def mount():
 
 LOG = LAB/"installazione.log"
 CHECK = Path("/run/prova977-controllo")
+GUARDIAN = Path("/var/lib/ouf-platform/receipts/guardian.json")
 
 
 def dns_answer(cfg, query):
@@ -832,7 +833,7 @@ RESTART_CODES = set("""
     HANDLER_NOT_ARMED GATE_VERIFICATION_TIMEOUT PROCESS_UNAVAILABLE GATE_OBSERVATION_FAILED
     RUNNING_GENERATION_UNVERIFIED PID1_COMMAND_MISMATCH PID1_UNVERIFIED GATE_START_NOT_OWNED
     GENERATION_CHANGED UNEXPECTED_GATE_RELEASE SIGNAL_UNCONFIRMED FIRST_START_REQUIRES_UPGRADE_OWNER
-    CONTAINER_MISMATCH IMAGE_MISMATCH LAUNCH_CONFIG_MISMATCH
+    CONTAINER_MISMATCH IMAGE_MISMATCH LAUNCH_CONFIG_MISMATCH SERVICE_RESTARTED
 """.split())
 RESIDUES = set(("executor-lock module-lock gateway-head gateway-status cid generation arming restarting gate "
                 "ready-pointer install-pointer install-return unpublished-plan stage.json receipt.json "
@@ -907,6 +908,12 @@ def service_diagnosis():
                 if entry.get("status") == "SUCCEEDED":
                     entry = dict(reason="SUCCEEDED")
                 entries.append(entry)
+    # A successful recovery leaves no journal line, only this counter.
+    roles = {name:role for role,name in
+             (diagnostic_file(PROFILE).get("generation") or {}).get("roles", {}).items()}
+    for name, row in (diagnostic_file(GUARDIAN).get("services") or {}).items():
+        if row.get("count"):
+            data["guardiano"].append(dict(role=roles.get(name), reason="SERVICE_RESTARTED"))
     return closed_diagnosis(data)
 
 
