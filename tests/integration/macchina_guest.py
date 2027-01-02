@@ -699,7 +699,7 @@ def check(small, restart, root, nonce, updating=False, research=False):
         else:
             catalogs = site_checks(root, targets, research)
     except ProbeFailure as exc:
-        return refused(exc.__context__, exc.args[0])
+        return refused(exc.__context__ or exc, exc.args[0])
     except Exception as exc:
         return refused(exc, 22)
     try:
