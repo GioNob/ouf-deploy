@@ -15,9 +15,10 @@ for port in sys.argv[2:]:
     with socket.socket() as sock:
         sock.settimeout(2)
         code = sock.connect_ex((sys.argv[1], int(port)))
-        if code not in (0, errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH):
+        silent = code in (errno.EAGAIN, errno.ETIMEDOUT)
+        if not silent and code not in (0, errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH):
             sys.exit(75)
-        results.append(code == 0)
+        results.append(None if silent else code == 0)
 print(json.dumps(results))
 """
 
@@ -122,6 +123,11 @@ def check(src, cfg):
         return False
     for role in sorted(services.keys() - {"storage"}):
         result = connect(frames[role][1], ip, [port, *inside])
+        if role in CLIENTS and None in result:
+            raise TimeoutError
+        # Docker drops the packets of a container with an outside network, like Caddy, instead of refusing them.
+        # The same address answers the two clients in this same check, so silence here is a closed door.
+        result = [bool(open_) for open_ in result]
         if result != [role in CLIENTS, False, False, False]:
             return refuse(f"da {role} porte raggiungibili {result}, attese solo per chi usa il deposito")
     # A stopped server or a replacement namespace never counts as a rejection.

@@ -59,6 +59,29 @@ class Network(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.check()
 
+    def test_silence_is_a_refusal_only_for_who_must_not_enter(self):
+        answers = lambda silent: lambda pid,*args: ([None]*4 if pid in silent else [pid in self.clients, False, False, False])
+        self.probe.side_effect = answers({self.frames["mcp"][1]})
+        self.assertTrue(self.check())
+        # A client that gets no answer proves nothing: read again later.
+        self.probe.side_effect = answers({self.frames["udp"][1]})
+        with self.assertRaises(TimeoutError):
+            self.check()
+
+    def test_probe_tells_silence_from_an_answer(self):
+        import errno, io
+        from contextlib import redirect_stdout
+        codes = [0, errno.ECONNREFUSED, errno.EAGAIN, errno.ETIMEDOUT, errno.ENETUNREACH]
+        with patch("socket.socket") as socket, patch("sys.argv", ["probe", "192.0.2.1", *"12345"]), \
+                redirect_stdout(io.StringIO()) as out:
+            socket.return_value.__enter__.return_value.connect_ex.side_effect = codes
+            exec(network.PROBE, {})
+            self.assertEqual(json.loads(out.getvalue()), [True, False, None, None, False])
+            socket.return_value.__enter__.return_value.connect_ex.side_effect = [errno.EACCES]
+            with self.assertRaises(SystemExit) as caught:
+                exec(network.PROBE, {})
+            self.assertEqual(caught.exception.code, 75)
+
     def test_only_declared_public_bindings_are_allowed(self):
         from scripts.a5.tls_pubblico import firewall
         self.src.site["recovery"] = dict(caddy=dict(name="test-caddy"))
