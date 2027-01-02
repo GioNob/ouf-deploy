@@ -1018,7 +1018,14 @@ def verify_application(root, report, src, receipt):
     path = root/"ricevuta-percorso.json"
     save(path, receipt)
     report.pins["distinta"] = contract.digest(src.batch)
-    application(report, path, src)
+    for left in reversed(range(12)):
+        before = len(report.rows)
+        application(report, path, src)
+        if report.result()["codice"] != 75 or not left:
+            return
+        # A database still busy with the last list answers later. Keep only the last reading.
+        del report.rows[before:]
+        time.sleep(10)
 
 
 def check(root, site, label, ca):
@@ -2476,7 +2483,7 @@ def main():
             import prova_percorso
             verified_authority(root, site, initial=args.initial_ca)
             from tools.collaudo import checks as audit
-            from tools.collaudo.report import Report, display
+            from tools.collaudo.report import Report
             report = Report("percorso")
             from prova_iam import Lab
             from tools.collaudo.readers import Installed
@@ -2502,9 +2509,7 @@ def main():
                             lab=sys.modules[__name__] if first_features.live_catalog(site) else None)
                 audit.human(report, lot)
                 verify_application(root, report, src, receipt)
-            doc = report.result()
-            display(doc)
-            require(doc["codice"] == 0, "Verificare il percorso umano")
+            audit_result(report.result())
             print("Fine", contract.digest(load(root/"live/d213.json")), report.pins["lotto"], flush=True)
 
 

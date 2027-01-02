@@ -3073,9 +3073,20 @@ with bench.observe(host,"apertura"):
         lab.verify_application(self.root, report, src, receipt)
         self.assertEqual(report.result()["codice"],0)
         src.application.assert_called_once_with(practice)
+        report = Report("percorso")
+        src.application.side_effect = [TimeoutError, receipt]
+        with patch.object(lab.time,"sleep") as pause:
+            lab.verify_application(self.root, report, src, receipt)
+        pause.assert_called_once()
+        self.assertEqual((report.result()["codice"],len(report.rows)),(0,1))
+        src.application.side_effect = None
         src.application.return_value = dict(receipt, sequenceNo=2)
         lab.verify_application(self.root, report, src, receipt)
         self.assertEqual(report.result()["codice"],2)
+        # A red must name its check and cause in the public log.
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+            lab.audit_result(report.result())
+        self.assertIn("Motivo collaudo Percorso umano ricevuta applicativa",out.getvalue())
 
     def test_spegnimento(self):
         self.enterContext(patch.object(lab,"docker",side_effect=["a"*64,""]))
