@@ -7,7 +7,7 @@ import subprocess
 import time
 
 
-def dispatch_when_free(wire):
+def dispatch_when_free(wire, *, deadline=None, check=False):
     delay = 5
     while True:
         out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
@@ -15,9 +15,15 @@ def dispatch_when_free(wire):
         if not out.returncode:
             return json.loads(out.stdout)
         if out.returncode != 75 or out.stdout.strip() != b"A2_LOCK_BUSY":
+            if check:
+                out.check_returncode()
             raise SystemExit(out.returncode)
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            raise SystemExit(75)
         print(f"Esecutore A2 occupato, nuovo tentativo tra {delay} s", flush=True)
         time.sleep(delay)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SystemExit(75)
         delay = min(60, delay * 2)
 
 

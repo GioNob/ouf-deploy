@@ -31,6 +31,7 @@ jobs:
             test_file_cohort_runc_diagnosis
             test_module_install
             test_release_approval
+            test_actions_dispatch
             test_rilascio_locale
             test_semantic_t2_activation_runbook
             test_storage_cold_stop_proposal

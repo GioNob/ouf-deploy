@@ -71,6 +71,7 @@ jobs:
         run: |
           if ! git sparse-checkout disable ||
              [[ ! -f .github/scripts/gateway-release.py ||
+                ! -f .github/scripts/release_review.py ||
                 ! -f tools/module_release/profile_options.py ||
                 ! -f tools/privileged_executor/gateway_policy.py ]]; then
             echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2

@@ -4,12 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / d) for d in ("tools/privileged_executor", "tools")]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_review import approval
+from release_review import approval, dispatch_when_free
 from gateway_policy import ID, KINDS, MAX_CHANGE_PATHS, match
 from mandate import hex64, intent, validate
 
@@ -163,15 +162,13 @@ def main():
         deadline = time.monotonic() + 35 * 60
         delays = iter((5, 10))
         while True:
-            response = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
-                                      input=wire, stdout=subprocess.PIPE, check=True)
-            result = json.loads(response.stdout)
+            result = dispatch_when_free(wire, deadline=deadline, check=True)
             if result["status"] != "RETRY":
                 break
             if result["digest"] != req["digest"]:
                 raise ValueError
-            delay = (5 if time.monotonic() + 5 < deadline else 0) if "opening" in req else next(delays, 0)
-            if not delay:
+            delay = 5 if "opening" in req else next(delays, 0)
+            if not delay or time.monotonic() + delay >= deadline:
                 with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
                     print("RETRY Gateway", req["phase"], req["digest"], "Re-run failed jobs", file=out)
                 raise SystemExit(75)

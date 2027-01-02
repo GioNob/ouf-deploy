@@ -417,7 +417,7 @@ class Pipeline(unittest.TestCase):
         def save(path, data):
             path.write_text(json.dumps(data), encoding="utf-8")
             return path
-        a2 = save(folder/"a2.json", {})
+        a2 = save(folder/"a2.json", dict(repository="fixture/deploy", branch="main"))
         auth = dict(f.plan, iamAfterAccess=dict(additions=[]))
         path = save(folder/"authorization.json", auth)
         batch["access"]["files"][path.name] = operations.ontopia.file_hash(path)

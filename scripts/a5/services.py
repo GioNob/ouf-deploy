@@ -919,7 +919,7 @@ class Host:
         if (upcoming.get("workflow") or "").endswith(".yml"):
             if upcoming.get("inputs") and not upcoming.get("run"):
                 from tools.site_profile.operations import dispatch
-                print("Comando per il responsabile autorizzato", dispatch(upcoming))
+                print("Comando per il responsabile autorizzato", dispatch(upcoming, self.a2))
             self.register()
         raise TimeoutError
 

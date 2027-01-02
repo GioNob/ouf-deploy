@@ -26,18 +26,27 @@ CHECK = (CLI + 'preflight ' + BASE + ' --site "$SITE" --inbox "$INBOX" --approve
          '--space "$DEST" "$BYTES" --origin "$OBSERVED" --site-sha "$SITE_SHA" --a2-sha "$A2_SHA"')
 
 
-def dispatch(row):
+def repository(profile):
+    return " -R " + (shlex.quote(profile["repository"]) if profile is not None else '"${REPO:?}"')
+
+
+def workflow(name, profile):
+    branch = shlex.quote(profile["branch"]) if profile is not None else '"${RIF:?}"'
+    return "gh workflow run " + name + repository(profile) + " --ref " + branch
+
+
+def dispatch(row, profile=None):
     if row["done"]:
         return CLI + "receipt " + BASE
     args = row["inputs"]
     require(args is not None, "Coordinate workflow mancanti")
     if "run" in row:
-        return "gh run view " + row["run"]
+        return "gh run view " + row["run"] + repository(profile)
     def field(key, value):
         if (key, value) in (("until", "$END"), ("window_run", "$WINDOW_RUN")):
             return key + '="${' + value[1:] + ':?}"'
         return shlex.quote(key + "=" + (str(value).lower() if isinstance(value, bool) else str(value)))
-    return "gh workflow run " + row["workflow"] + "".join(" -f " + field(k, v) for k, v in args.items())
+    return workflow(row["workflow"], profile) + "".join(" -f " + field(k, v) for k, v in args.items())
 
 
 class SizeError(ValueError):
@@ -72,6 +81,7 @@ def counts(schedule):
 
 def plan(batch, state, routes=None, folder=None):
     flow = window.window(batch, state, routes=routes)
+    profile = load(folder/"a2.json") if folder and (folder/"a2.json").is_file() else None
     steps = flow["steps"]
     modules = {s["step"]: s for s in steps}
     gateway = modules["Gateway AVVIO"]
@@ -104,7 +114,7 @@ def plan(batch, state, routes=None, folder=None):
     add("responsabile", "Controllare la distinta e la revisione A2 prima del voto al passo 6", [CLI+"plan "+BASE+' --routes "$ROUTES"'],
         "Revisione protetta e piano verificati", "Revisione e digest", "Sospendere il rilascio", again)
     add("custode", "Consegnare ZIP, SQL, profili e mirror",
-        ["gh workflow run "+flow["transportWorkflow"]+' -f site_sha256="${SITE_SHA:?}"',
+        [workflow(flow["transportWorkflow"], profile)+' -f site_sha256="${SITE_SHA:?}"',
          'python3 -B -m tools.site_profile.ontopia "$SNAPSHOT" --stage "$SITE" "$POLICY"', CHECK],
         "Manifest, SQL e mirror verificati", "Pin inbox e manifest", "Conservare il deposito isolato",
         "Riconfrontare il deposito, mai sovrascrivere un pin.")
@@ -122,7 +132,7 @@ def plan(batch, state, routes=None, folder=None):
         ['python3 -B -m tools.storage.generation prepare "$BATCH/storage.json"', 'ouf-certificati stato'],
         "READY, PUT/GET e diniego incrociato", "Journal storage e scadenze",
         "Isolare il nuovo volume, ripristinare i binding precedenti", "Stesso profilo e journal di generazione.")
-    add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0])],
+    add("DBA", "Creare PostgreSQL 17 separato", [dispatch(steps[0], profile)],
         "READY, CID e sistema distinti", "apply.result", "Conservare istanza e volume isolati", retry,
         "GitHub, distinta per PostgreSQL separato, cinque banche vuote e installazioni di Onboarding, UDP, "
         "Ingestion, Semantic e MCP, deposito e Gateway AVVIO con fotografia APISIX. Conservare i vecchi dati. "
@@ -147,19 +157,19 @@ def plan(batch, state, routes=None, folder=None):
         add("gestore", "Verificare l'assenza di predecessori", [status],
             "Istanza e volumi nuovi", "Ricevuta istanza", isolate, again)
     add("gestore moduli", "Installare Onboarding chiuso, differire gli altri a 13–15",
-        [dispatch(modules["onboarding"])], "READY e storia SQL esatta", "apply.result", isolate, retry)
+        [dispatch(modules["onboarding"], profile)], "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore Gateway", "Abilitare Gateway AVVIO e percorso amministrativo",
-        [dispatch(gateway)] if gateway["inputs"] else [status], "API HUMAN, login e permessi THS, politica attiva e scambi interni verificati. MCP e dati pubblici chiusi",
+        [dispatch(gateway, profile)] if gateway["inputs"] else [status], "API HUMAN, login e permessi THS, politica attiva e scambi interni verificati. MCP e dati pubblici chiusi",
         "gateway.apply.result", isolate, retry, "GitHub release, impronta gateway.plan" if gateway["approvals"] else None)
     add("amministratore", "Registrare capacità e pubblicare il bundle iniziale",
         [AUTH, AUTH+' --active "$ACTIVE"'], "ACTIVE verificata e scope temporaneo rimosso",
         "policyRef e versione", "Tenere chiusi gli ingressi",
         "Rileggere la bozza e ACTIVE con authorization_step.",
         "HUMAN_PUBLISH, If-Match 0, "+(auth["bundleSha256"] if auth else "bundleSha256"))
-    add("gestore moduli", "Installare Semantic e verificare la copia locale", [dispatch(modules["semantic"])],
+    add("gestore moduli", "Installare Semantic e verificare la copia locale", [dispatch(modules["semantic"], profile)],
         "READY e storia SQL esatta", "apply.result", isolate, retry)
     add("gestore moduli", "Installare UDP e Ingestion e verificare rotte private",
-        [dispatch(modules[k]) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
+        [dispatch(modules[k], profile) for k in ("udp","ingestion")], "Entrambi READY e storie esatte",
         "Due apply.result", isolate, retry)
     add("responsabile THS", "Preparare e confermare la scheda CSV prima del catalogo",
         [AUTH+' --active "$ACTIVE"', AUTH+' --active "$ACTIVE" --status "$PROPOSAL_STATUS"'],
@@ -168,7 +178,7 @@ def plan(batch, state, routes=None, folder=None):
         dict(where=f"THS, {authorization_step.POLICY_COUNT_TEXT} voci, proposedHash e revisione", changes=[card["sha256"]] if auth else None))
     add("gestore moduli", "Preparare M8, rileggere il catalogo, reinstallare A2 e avviare MCP",
         ['python3 -B -m tools.analysis_mandate_deploy.fresh "$BATCH/m8-init.json" "$GATEWAY"',
-         BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"])],
+         BUILD.replace('"$A2"', '"$BATCH/a2.json"')+' --semantic-service "$SEMANTIC_SERVICE"', dispatch(modules["mcp"], profile)],
         "M8 pronto, CSV recintato, MCP 204 e maintenance riuscita", "apply.result e maintenance.proof",
         isolate, retry)
     # All client namespaces exist after MCP. The first cycle resumes the
@@ -181,7 +191,7 @@ def plan(batch, state, routes=None, folder=None):
         "Isolare la pubblicazione nuova", "Ripetere la lettura sulle stesse chiavi.")
     add("responsabile CSV", "Verificare worker, poi aprire chatbot e THS e provare la pratica privata fino a UDP",
         [status,
-         *([dispatch(opening)] if opening["inputs"] else []),
+         *([dispatch(opening, profile)] if opening["inputs"] else []),
          'python3 -B -m tools.site_profile.ontopia_check "$BATCH/d213.json" --semantic "$SEMANTIC_SERVICE" '
          '--udp "$UDP_SERVICE" --ingestion "$INGESTION_SERVICE" --source "$SOURCE" --bundle "$BUNDLE" --wait 60'],
         "Worker SUCCEEDED, ACK e lotto visibile", "gateway.plan.opening e outcomeHash",
@@ -214,8 +224,8 @@ def plan(batch, state, routes=None, folder=None):
             if (run/"plan").is_file():
                 proposal = load(run/"plan")
                 rows[5]["approval"] += " / "+digest(proposal)+" / "+proposal["request"]["until"]
-        upcoming["inspect"] = "gh run view "+run.name
-        upcoming["onlyOnRetry"] = "gh run rerun "+run.name+" --failed"
+        upcoming["inspect"] = "gh run view "+run.name+repository(profile)
+        upcoming["onlyOnRetry"] = "gh run rerun "+run.name+repository(profile)+" --failed"
     # These are checks or human interfaces. They must never be treated as an apply.
     for row in rows:
         if row["number"] in (2,4,8,9,12,15,18,19,20):

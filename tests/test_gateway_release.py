@@ -103,13 +103,13 @@ def verify(pair):
     return bundle.verify(raw, ci, {"binding": SECRET})
 
 
-def invoke_client(planned, summary, output, action="release", **extra):
+def invoke_client(planned, summary, output, action="release", *, executor=None, **extra):
     inputs = {key: REQ[key] for key in ("sourceRun", "sourcePr", "sourceCommit", "artifact")}
     env = dict(GITHUB_RUN_ID=REQ["run"], GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=REQ["commit"],
                DISPATCH_INPUTS=json.dumps(dict(inputs, action=action, **extra)), REVIEW_TOKEN=SECRET,
                GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
     with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["client", "invoke"]), \
-            patch("subprocess.run", return_value=Mock(stdout=encoded(planned))):
+            patch("subprocess.run", side_effect=executor, return_value=Mock(returncode=0, stdout=encoded(planned))):
         runpy.run_path(str(ROOT/".github/scripts/gateway-release.py"), run_name="__main__")
 
 
