@@ -323,8 +323,9 @@ class ExternalDiscovery(unittest.TestCase):
         following = dict(view,discoveryVersion=13,columns=[dict(ordinal=2,state="QUEUED")])
         feed.read(following)
         self.assertEqual(feed.visible(following,ordinal)["columns"],[offer])
-        with self.assertRaises(ValueError):
-            feed.read(view)
+        # A late or repeated answer changes nothing, as on the page.
+        self.assertFalse(feed.read(view) or feed.read(following))
+        self.assertEqual(feed.visible(following,ordinal)["columns"],[offer])
         feed.read(dict(view,discoveryVersion=14,columns=[dict(ordinal=ordinal,state="DISMISSED")]))
         with self.assertRaises(ValueError):
             feed.read(dict(view,discoveryVersion=15))

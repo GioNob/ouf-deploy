@@ -310,7 +310,9 @@ class Search:
         self.states = {}
 
     def read(self, view):
-        require(view["discoveryVersion"] > self.position, "Versione THS arretrata")
+        # Two overlapping reads of the page may carry the same snapshot. The page ignores it, and so does this.
+        if view["discoveryVersion"] <= self.position:
+            return False
         for col in view["columns"]:
             ordinal, state = col["ordinal"], col["state"]
             previous = self.states.get(ordinal,"START")
@@ -328,6 +330,7 @@ class Search:
             self.states[ordinal] = stage
             self.columns[ordinal] = col
         self.position = view["discoveryVersion"]
+        return True
 
     def visible(self, view, ordinal):
         require(self.states.get(ordinal)=="OFFER" and self.position==view["discoveryVersion"],
@@ -638,8 +641,8 @@ def review(pilot, ref, card, scenarios, lab, since):
             view = res.json()
             require(view["challengeId"]==ref and view["practiceVersion"]==progress["version"]
                     and view["revision"]==progress["revision"], "Scheda sostituita durante la ricerca")
-            feed.read(view)
-            versions[feed.position] = view
+            if feed.read(view):
+                versions[feed.position] = view
         route.fulfill(status=res.status_code,headers={k:v for k,v in res.headers.items()
             if k.lower() not in ("content-length","transfer-encoding","content-encoding","connection","set-cookie")},
             body=res.content)
