@@ -875,6 +875,15 @@ class Pilot:
         if path.startswith("/trusted-human/semantic/api/") and path.endswith(("/decision","/publish")):
             # No command key. The caller must reconcile the challenge before any other action.
             return send()
+        if path.endswith("/term-plan/advance"):
+            # As the page does: whatever the answer was, the saved plan says how to go on. The old version never returns.
+            try:
+                return send()
+            except TimeoutError as exc:
+                known = re.fullmatch(r"HTTP \d{3}( [A-Z][A-Z0-9_]{1,79})?|HTTP_CONNECTION_FAILED", str(exc))
+                print("Motivo Rileggo il piano dei significati", *([known[0]] if known else []), flush=True)
+                self.pause(5)
+                return dict(self.get(path.rsplit("/",1)[0]), reread=True)
         if path.endswith("/term-plan/decision"):
             # Never repeat a human approval after a lost response.
             try:
@@ -2077,6 +2086,8 @@ class TermPilot(Pilot):
                 self.term_job["hash"] = payload["expectedContentHash"]
             self.remember()
             plan = command(action,payload)
+            if plan.pop("reread",False):
+                continue
             require(plan["version"] > previous or plan.get("reason") == "WAITING"
                     or action == "/decision" and plan["state"] == "READY", "Piano fermo")
             if action == "/decision":

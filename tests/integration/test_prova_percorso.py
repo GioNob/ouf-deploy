@@ -1,5 +1,7 @@
 """Synthetic exchanges only. No sockets or database."""
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 import prova_percorso as pilot
@@ -588,6 +590,21 @@ class PathTest(unittest.TestCase):
         self.assertEqual(upload.kwargs["headers"]["X-Excel-Choice"], "1:3:"+fingerprint)
         self.assertEqual(upload.kwargs["headers"]["X-Content-SHA256"],p.sample.digest)
         self.assertNotIn("X-Confirmed-CSV",upload.kwargs["headers"])
+
+    def test_changed_term_plan_is_read_again_and_the_old_request_is_not_repeated(self):
+        for refusal in ("HTTP 409 CSV_TERM_PLAN_CHANGED","HTTP 503","PRIVATE"):
+            p = pilot.Pilot.__new__(pilot.Pilot)
+            p.base, p.sample = "https://ouf.invalid", pilot.Sample(terms=True)
+            p.ths = Mock(send=Mock(side_effect=TimeoutError(refusal)))
+            p.get, p.pause = Mock(return_value=dict(version=7)), Mock()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                plan = p.post("/trusted-human/onboarding/api/x/term-plan/advance",
+                              dict(csrfHeader="X",csrfToken="y"),dict(expectedVersion=6))
+            self.assertEqual(plan,dict(version=7,reread=True))
+            p.ths.send.assert_called_once()
+            p.get.assert_called_once_with("/trusted-human/onboarding/api/x/term-plan")
+            self.assertEqual(refusal in out.getvalue(),refusal != "PRIVATE")
 
     def test_term_decision_and_wait_are_distinct(self):
         plan = dict(contract="ouf.csv.term-plan.v1",state="READY",version=9,canPublish=True,
