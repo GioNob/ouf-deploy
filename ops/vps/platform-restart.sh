@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 # Claude fills the same delivery pin as the install runbook (D-001).
-C=3e55ee18a58df4d7772d66718c127b335337836e
+C=246197635f82ec511bd06b536b2cf34538a757e5
 held() { printf 'HELD %s\n' "$1" >&2; exit 2; }
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   held PLATFORM_SOURCE_PIN_REQUIRED
